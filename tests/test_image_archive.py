@@ -1,0 +1,76 @@
+import hashlib
+import sqlite3
+from contextlib import closing
+
+import httpx
+
+from ustc_crawler.sync import image_archive
+
+
+def test_image_archive_dry_run_and_resume(tmp_path, monkeypatch):
+    url = "https://news.example.test/photo.png"
+    digest = hashlib.sha256(url.encode()).hexdigest()
+    next_hash = "f" * 64
+    image = tmp_path / "photo.png"
+    body = b"original image"
+    image.write_bytes(body)
+    db = tmp_path / "crawler.sqlite"
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript("""
+            CREATE TABLE articles(url, source_id, publication_type);
+            CREATE TABLE media(url, local_path, size, sha256, mime_type, status);
+            CREATE TABLE article_media(article_url, image_url, created_at);
+            INSERT INTO articles VALUES ('article', 'news', 'news');
+        """)
+        connection.execute(
+            "INSERT INTO media VALUES (?,?,?,?,?,'ok')",
+            (url, str(image), len(body), hashlib.sha256(body).hexdigest(), "image/png"),
+        )
+        connection.execute("INSERT INTO article_media VALUES ('article',?,'2026-12-01')", (url,))
+        connection.commit()
+
+    calls = []
+
+    def respond(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "PUT":
+            assert request.headers["X-Content-SHA256"] == hashlib.sha256(body).hexdigest()
+            assert request.content == body
+            return httpx.Response(200, json={"status": "archived"})
+        if request.url.params.get("after") == digest:
+            return httpx.Response(
+                200,
+                json={
+                    "images": [{"hash": next_hash, "host": "news.example.test", "archived": True}],
+                    "nextAfter": None,
+                },
+            )
+        assert request.url.params.get("limit") == "1"
+        return httpx.Response(
+            200,
+            json={
+                "images": [{"hash": digest, "host": "news.example.test", "archived": False}],
+                "nextAfter": digest,
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        image_archive.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    options = dict(
+        db=str(db),
+        data_dir=str(tmp_path),
+        server="https://life.example.test",
+        secret="fixture",
+        limit=1,
+        inventory=True,
+    )
+    assert image_archive.archive_images(**options, dry_run=True)["local"] == 1
+    assert not (tmp_path / "image-archive.sqlite").exists()
+    assert image_archive.archive_images(**options)["archived"] == 1
+    assert image_archive.archive_images(**options)["present_in_inventory"] == 1
+    assert not image_archive.archive_images(**options).get("archived")
+    assert [method for method, _ in calls] == ["GET", "GET", "PUT", "GET"]
