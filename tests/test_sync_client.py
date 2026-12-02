@@ -8,6 +8,7 @@ import signal
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -693,68 +694,40 @@ class SyncClientTests(unittest.TestCase):
                 sync.close()
                 store.close()
 
-    def test_missing_object_urls_are_refreshed_in_bounded_windows(self) -> None:
-        lock = threading.Lock()
-        plan_count = 0
-        events: list[tuple[str, int]] = []
-        generation_by_sha: dict[str, int] = {}
+    def test_stable_worker_upload_plan_is_reused_across_windows(self) -> None:
+        requests: list[httpx.Request] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal plan_count
+            requests.append(request)
             if request.url.path == "/api/ingestion/publications/batches":
                 return httpx.Response(200, json=self._batch_response(request), request=request)
             if request.url.path == "/api/ingestion/publications/objects/plan":
-                with lock:
-                    plan_count += 1
-                    generation = plan_count
-                    events.append(("plan", generation))
-                response = self._plan_response(request, upload=True)
-                for item in response["objects"]:
-                    generation_by_sha[item["sha256"]] = generation
                 return httpx.Response(
-                    200,
-                    json=response,
-                    request=request,
+                    200, json=self._plan_response(request, upload=True), request=request
                 )
-            if request.url.path.startswith("/api/ingestion/publications/objects/"):
-                with lock:
-                    events.append(("put", generation_by_sha[request.url.path.rsplit("/", 1)[-1]]))
-                return httpx.Response(
-                    200,
-                    json=self._upload_response(request),
-                    request=request,
-                )
-            raise AssertionError(f"unexpected sync request: {request.url}")
+            return httpx.Response(200, json=self._upload_response(request), request=request)
 
         with TemporaryDirectory() as temp:
-            root = Path(temp)
-            store = self._store(root)
+            store = self._store(Path(temp))
             client = httpx.Client(transport=httpx.MockTransport(handler))
+            sync = IngestionSyncClient(
+                store.database,
+                store.data_dir,
+                self.server,
+                self.ingestion_secret,
+                http_client=client,
+            )
             try:
                 store.enqueue_article_for_sync(self._article(1))
                 store.enqueue_article_for_sync(self._article(2))
-                sync = IngestionSyncClient(
-                    store.database,
-                    store.data_dir,
-                    self.server,
-                    self.ingestion_secret,
-                    http_client=client,
-                )
                 summary = sync.sync(options=SyncOptions(object_concurrency=2))
                 self.assertEqual(summary["acked"], 1)
                 self.assertEqual(summary["failed"], 0)
-                self.assertEqual(plan_count, 2)
-                second_plan = events.index(("plan", 2))
-                self.assertEqual(
-                    sum(kind == "put" for kind, _ in events[:second_plan]),
-                    2,
-                )
-                self.assertEqual(
-                    sorted(generation for kind, generation in events if kind == "put"),
-                    [1, 1, 2, 2],
-                )
+                self.assertEqual(sum(r.url.path.endswith("/plan") for r in requests), 1)
+                self.assertEqual(sum(r.method == "PUT" for r in requests), 4)
             finally:
                 sync.close()
+                client.close()
                 store.close()
 
     def test_sync_rejects_batch_size_above_protocol_limit(self) -> None:
@@ -819,7 +792,7 @@ class SyncClientTests(unittest.TestCase):
                     self.ingestion_secret,
                 )
 
-                def deliver(batch, _options):
+                def deliver(batch, _options, _object_executor):
                     nonlocal active, max_active, deliveries
                     with lock:
                         deliveries += 1
@@ -896,7 +869,7 @@ class SyncClientTests(unittest.TestCase):
                     self.ingestion_secret,
                 )
 
-                def deliver(batch, _options):
+                def deliver(batch, _options, _object_executor):
                     sync.outbox.mark_batch(batch.batch_id, status="acked")
                     return DeliveryResult("acked", len(batch.items), 0)
 
@@ -941,7 +914,7 @@ class SyncClientTests(unittest.TestCase):
                     self.ingestion_secret,
                 )
 
-                def fail_once(batch, _options):
+                def fail_once(batch, _options, _object_executor):
                     nonlocal failed, failed_batch_id
                     with lock:
                         should_fail = not failed
@@ -976,7 +949,7 @@ class SyncClientTests(unittest.TestCase):
 
                 seen: list[str] = []
 
-                def retry(batch, _options):
+                def retry(batch, _options, _object_executor):
                     seen.append("replay" if batch.batch_id == failed_batch_id else "new")
                     sync.outbox.mark_batch(batch.batch_id, status="acked")
                     return DeliveryResult("acked", len(batch.items), 0)
@@ -1032,62 +1005,85 @@ class SyncClientTests(unittest.TestCase):
                 sync.close()
                 store.close()
 
-    def test_object_delivery_is_concurrent_but_bounded(self) -> None:
+    def test_object_reads_and_uploads_share_a_global_concurrency_limit(self) -> None:
         lock = threading.Lock()
-        entered = threading.Barrier(3, timeout=5)
+        slots_full = threading.Event()
+        release = threading.Event()
+        plans_ready = threading.Barrier(3, timeout=5)
         active = 0
         max_active = 0
-        put_started = 0
+        read_count = 0
 
         def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal active, max_active, put_started
+            nonlocal active, max_active
             if request.url.path == "/api/ingestion/publications/batches":
                 return httpx.Response(200, json=self._batch_response(request), request=request)
             if request.url.path == "/api/ingestion/publications/objects/plan":
+                plans_ready.wait()
                 return httpx.Response(
-                    200,
-                    json=self._plan_response(request, upload=True),
-                    request=request,
+                    200, json=self._plan_response(request, upload=True), request=request
                 )
-            if request.url.path.startswith("/api/ingestion/publications/objects/"):
+            if request.method == "PUT":
                 with lock:
-                    put_started += 1
-                    barrier_index = put_started
                     active += 1
                     max_active = max(max_active, active)
+                    if active >= 3:
+                        slots_full.set()
                 try:
-                    if barrier_index <= 3:
-                        entered.wait()
+                    self.assertTrue(release.wait(timeout=5), "uploads were not released")
                 finally:
                     with lock:
                         active -= 1
-                return httpx.Response(
-                    200,
-                    json=self._upload_response(request),
-                    request=request,
-                )
+                return httpx.Response(200, json=self._upload_response(request), request=request)
             raise AssertionError(f"unexpected sync request: {request.url}")
 
         with TemporaryDirectory() as temp:
-            root = Path(temp)
-            store = self._store(root)
+            store = self._store(Path(temp))
             client = httpx.Client(transport=httpx.MockTransport(handler))
+            sync = IngestionSyncClient(
+                store.database,
+                store.data_dir,
+                self.server,
+                self.ingestion_secret,
+                http_client=client,
+            )
+            original_read = sync._object_bytes
+
+            def read_object(*args, **kwargs):
+                nonlocal read_count
+                with lock:
+                    read_count += 1
+                return original_read(*args, **kwargs)
+
+            sync._object_bytes = read_object
             try:
-                store.enqueue_article_for_sync(self._article(10))
-                store.enqueue_article_for_sync(self._article(11))
-                sync = IngestionSyncClient(
-                    store.database,
-                    store.data_dir,
-                    self.server,
-                    self.ingestion_secret,
-                    http_client=client,
-                )
-                summary = sync.sync(options=SyncOptions(object_concurrency=3))
-                self.assertEqual(summary["acked"], 1)
+                for number in range(3):
+                    store.enqueue_article_for_sync(self._article(number))
+                with ThreadPoolExecutor(max_workers=1) as runner:
+                    future = runner.submit(
+                        sync.sync,
+                        options=SyncOptions(
+                            batch_size=1, batch_concurrency=3, object_concurrency=3
+                        ),
+                    )
+                    try:
+                        self.assertTrue(slots_full.wait(timeout=5), "upload slots did not fill")
+                        with lock:
+                            # All slots are blocked in PUT; queued objects must
+                            # not have read or retained their body bytes yet.
+                            self.assertEqual(read_count, 3)
+                            self.assertEqual(max_active, 3)
+                    finally:
+                        release.set()
+                    summary = future.result(timeout=5)
+                self.assertEqual(summary["acked"], 3)
                 self.assertEqual(summary["failed"], 0)
+                self.assertEqual(read_count, 6)
                 self.assertEqual(max_active, 3)
             finally:
+                release.set()
                 sync.close()
+                client.close()
                 store.close()
 
     def test_concurrent_object_failures_propagate_in_plan_order(self) -> None:
@@ -1360,11 +1356,10 @@ class SyncClientTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_local_object_mutation_is_rejected_before_put(self) -> None:
-        put_count = 0
+    def test_mutated_object_is_never_uploaded_or_acked(self) -> None:
+        uploaded: list[str] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal put_count
             if request.url.path == "/api/ingestion/publications/batches":
                 return httpx.Response(200, json=self._batch_response(request), request=request)
             if request.url.path == "/api/ingestion/publications/objects/plan":
@@ -1372,7 +1367,9 @@ class SyncClientTests(unittest.TestCase):
                     200, json=self._plan_response(request, upload=True), request=request
                 )
             if request.url.path.startswith("/api/ingestion/publications/objects/"):
-                put_count += 1
+                sha = request.url.path.rsplit("/", 1)[-1]
+                self.assertEqual(hashlib.sha256(request.content).hexdigest(), sha)
+                uploaded.append(sha)
                 return httpx.Response(200, json=self._upload_response(request), request=request)
             raise AssertionError(f"unexpected request: {request.url}")
 
@@ -1384,7 +1381,8 @@ class SyncClientTests(unittest.TestCase):
                 store.enqueue_article_for_sync(self._article(5))
                 with store.database.session_factory() as session:
                     row = session.scalar(select(SyncOutbox))
-                    path = Path(json.loads(row.object_manifest_json)[0]["local_path"])
+                    manifest = json.loads(row.object_manifest_json)[0]
+                    path = Path(manifest["local_path"])
                 path.write_bytes(b"changed after spool")
                 sync = IngestionSyncClient(
                     store.database,
@@ -1395,7 +1393,8 @@ class SyncClientTests(unittest.TestCase):
                 )
                 summary = sync.sync(options=SyncOptions(max_retries=0))
                 self.assertEqual(summary["failed"], 1)
-                self.assertEqual(put_count, 0)
+                self.assertEqual(summary["acked"], 0)
+                self.assertNotIn(manifest["sha256"], uploaded)
                 with store.database.session_factory() as session:
                     batch = session.scalar(select(SyncBatch))
                     self.assertEqual(batch.last_error, "immutable_object_changed")
