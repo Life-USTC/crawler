@@ -1,0 +1,335 @@
+"""Populate the server's URL-addressed R2 archive outside the article write path."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import sqlite3
+import time
+from collections import Counter
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import httpx
+
+from ..models import sanitize_text
+from .client import _server_base
+
+ARCHIVE_PATH = "/api/ingestion/publications/images"
+MAX_BYTES = 10 * 1024**2
+RASTER_TYPES = frozenset(
+    {"image/avif", "image/bmp", "image/gif", "image/jpeg", "image/png", "image/tiff", "image/webp"}
+)
+HASH = re.compile(r"[a-f0-9]{64}")
+RETRY_SECONDS = 24 * 60 * 60
+
+
+@dataclass(frozen=True)
+class LocalImage:
+    path: Path
+    size: int
+    sha256: str
+    content_type: str
+    root: Path
+
+    def verified_body(self) -> bytes | None:
+        try:
+            resolved = self.path.resolve()
+            if not resolved.is_relative_to(self.root) or not resolved.is_file():
+                return None
+            with resolved.open("rb") as image:
+                data = image.read(self.size + 1)
+        except OSError:
+            return None
+        if len(data) != self.size or hashlib.sha256(data).hexdigest() != self.sha256:
+            return None
+        return data
+
+
+def local_images(db: Path, data_dir: Path, source: str | None) -> dict[str, LocalImage]:
+    data_dir = data_dir.resolve()
+    sql = """
+        SELECT m.url, m.local_path, m.size, m.sha256, lower(trim(m.mime_type))
+        FROM media m
+        JOIN article_media am ON am.image_url = m.url
+        JOIN articles a ON a.url = am.article_url
+        WHERE a.publication_type IN ('news','notice')
+          AND m.status = 'ok' AND m.size BETWEEN 1 AND ? AND m.local_path IS NOT NULL
+          AND m.sha256 IS NOT NULL
+    """
+    args: tuple[int | str, ...] = (MAX_BYTES,)
+    if source is not None:
+        sql += " AND a.source_id = ?"
+        args += (source,)
+    sql += " GROUP BY m.url ORDER BY MAX(am.created_at) DESC, m.url"
+    images = {}
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        for url, raw_path, size, sha256, content_type in connection.execute(sql, args):
+            if content_type not in RASTER_TYPES or not HASH.fullmatch(sha256):
+                continue
+            path = Path(raw_path)
+            if not path.is_absolute():
+                path = data_dir.parent / path
+            digest = hashlib.sha256(sanitize_text(url).strip().encode()).hexdigest()
+            images[digest] = LocalImage(path, size, sha256, content_type, data_dir)
+    return images
+
+
+def recent_registered_images(db: Path) -> dict[str, str]:
+    """Read recent accepted URL registrations even when the crawler has no image file."""
+    cutoff = (datetime.now(UTC) - timedelta(days=7)).date().isoformat()
+    images: dict[str, str] = {}
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        rows = connection.execute(
+            "SELECT json_extract(payload_json, '$.imageSources') FROM sync_outbox "
+            "WHERE status='acked' AND created_at>=? ORDER BY created_at DESC LIMIT 1000",
+            (cutoff,),
+        )
+        for (value,) in rows:
+            entries = json.loads(value) if value else None
+            if not isinstance(entries, dict):
+                continue
+            for digest, url in entries.items():
+                if not HASH.fullmatch(digest) or not isinstance(url, str):
+                    continue
+                try:
+                    host = urlsplit(url).hostname
+                except ValueError:
+                    continue
+                if host:
+                    images.setdefault(digest, host)
+    return images
+
+
+def _validate_inventory(payload: Any) -> tuple[list[dict[str, Any]], str | None]:
+    if not isinstance(payload, dict) or not isinstance(payload.get("images"), list):
+        raise ValueError("invalid_image_inventory")
+    after = payload.get("nextAfter")
+    if after is not None and (not isinstance(after, str) or not HASH.fullmatch(after)):
+        raise ValueError("invalid_image_inventory_cursor")
+    for row in payload["images"]:
+        if (
+            not isinstance(row, dict)
+            or not isinstance(row.get("hash"), str)
+            or not HASH.fullmatch(row["hash"])
+            or not isinstance(row.get("host"), str)
+            or not isinstance(row.get("archived"), bool)
+        ):
+            raise ValueError("invalid_image_inventory_item")
+    return payload["images"], after
+
+
+def archive_images(
+    *,
+    db: str,
+    data_dir: str,
+    server: str,
+    secret: str,
+    limit: int,
+    source: str | None = None,
+    inventory: bool = False,
+    recent: bool = False,
+    fetch_missing: bool = False,
+    dry_run: bool = False,
+    restart: bool = False,
+    origin_interval: float = 1,
+) -> dict[str, int | str | None]:
+    """One bounded run. The cursor is persisted only after a complete inventory page."""
+    if limit < 1 or not math.isfinite(origin_interval) or origin_interval < 1:
+        raise ValueError("image archive limit and origin interval must be positive")
+    if fetch_missing and not (inventory or recent):
+        raise ValueError("origin backfill requires the production inventory")
+    origin = _server_base(server)
+    directory = Path(data_dir)
+    images = local_images(Path(db), directory, source)
+    counts: Counter[str] = Counter()
+    state_path = directory / "image-archive.sqlite"
+    state_target = (
+        state_path.resolve().as_uri() + "?mode=ro"
+        if dry_run and state_path.is_file()
+        else ":memory:"
+        if dry_run
+        else str(state_path)
+    )
+    with (
+        closing(sqlite3.connect(state_target, uri=state_target.startswith("file:"))) as db_state,
+        httpx.Client(
+            base_url=origin,
+            headers={"X-Publication-Ingestion-Secret": secret},
+            follow_redirects=False,
+            timeout=20,
+        ) as http,
+    ):
+        if state_target == ":memory:" or not dry_run:
+            db_state.executescript("""
+                CREATE TABLE IF NOT EXISTS result (
+                    server TEXT NOT NULL, hash TEXT NOT NULL, status TEXT NOT NULL,
+                    retry_at REAL NOT NULL, host TEXT NOT NULL,
+                    PRIMARY KEY(server,hash)
+                );
+                CREATE TABLE IF NOT EXISTS checkpoint (
+                    server TEXT PRIMARY KEY, cursor TEXT
+                );
+            """)
+        previous = {
+            row[0]: (row[1], row[2])
+            for row in db_state.execute(
+                "SELECT hash,status,retry_at FROM result WHERE server=?", (origin,)
+            )
+        }
+        checkpoint = db_state.execute(
+            "SELECT cursor FROM checkpoint WHERE server=?", (origin,)
+        ).fetchone()
+        cursor = None if restart or checkpoint is None else checkpoint[0]
+        stats = {"status": "dry_run" if dry_run else "complete", "next_after": cursor}
+        if restart and not dry_run:
+            db_state.execute("DELETE FROM checkpoint WHERE server=?", (origin,))
+            db_state.commit()
+
+        def pending(digest: str) -> bool:
+            status, next_retry = previous.get(digest, ("", 0))
+            return status not in {"archived", "already_archived"} and next_retry <= time.time()
+
+        def remember(digest: str, result: str, host: str) -> None:
+            retry_at = (
+                time.time() + RETRY_SECONDS if result not in {"archived", "already_archived"} else 0
+            )
+            db_state.execute(
+                "INSERT OR REPLACE INTO result VALUES (?,?,?,?,?)",
+                (origin, digest, result, retry_at, host),
+            )
+            db_state.commit()
+            previous[digest] = (result, retry_at)
+
+        last_origin = 0.0
+        blocked_hosts: set[str] = set()
+
+        def upload(digest: str, host: str = "") -> None:
+            nonlocal last_origin
+            local = images.get(digest)
+            if dry_run:
+                counts["local" if local else "needs_origin"] += 1
+                return
+            body = local.verified_body() if local else None
+            if body is None and not (fetch_missing and host):
+                if not inventory:
+                    remember(digest, "retry", host)
+                counts["needs_origin"] += 1
+                return
+            if body is None and host in blocked_hosts:
+                remember(digest, "retry", host)
+                counts["retry"] += 1
+                return
+            try:
+                if body is not None and local is not None:
+                    response = http.put(
+                        f"{ARCHIVE_PATH}/{digest}",
+                        content=body,
+                        headers={
+                            "Content-Type": local.content_type,
+                            "X-Content-SHA256": local.sha256,
+                        },
+                    )
+                else:
+                    time.sleep(max(0, origin_interval - (time.monotonic() - last_origin)))
+                    last_origin = time.monotonic()
+                    response = http.post(f"{ARCHIVE_PATH}/{digest}")
+            except httpx.TransportError:
+                remember(digest, "retry", host)
+                counts["retry"] += 1
+                return
+            if (
+                response.status_code in {401, 403}
+                or 300 <= response.status_code < 400
+                or (response.status_code == 429 and body is not None)
+            ):
+                raise ValueError(f"image_archive_http_{response.status_code}")
+            if response.status_code == 429:
+                # A rate-limited origin should not prevent work for other sources.
+                blocked_hosts.add(host)
+            if response.status_code == 404:
+                result = "not_published"
+            elif response.status_code in {400, 422}:
+                result = "invalid_image"
+            elif response.is_success:
+                value = response.json()
+                result = value.get("status") if isinstance(value, dict) else None
+                if result not in {"archived", "already_archived"}:
+                    raise ValueError("invalid_image_archive_response")
+            else:
+                result = "retry"
+            remember(digest, result, host)
+            counts[result] += 1
+
+        if not inventory:
+            candidates = recent_registered_images(Path(db)) if recent else dict.fromkeys(images, "")
+            for digest, host in candidates.items():
+                if counts.total() >= limit:
+                    break
+                if pending(digest):
+                    upload(digest, host)
+        else:
+            if fetch_missing:
+                retry_rows = db_state.execute(
+                    "SELECT hash,host FROM result WHERE server=? AND status='retry' "
+                    "AND host<>'' AND retry_at<=? ORDER BY retry_at LIMIT ?",
+                    (origin, time.time(), limit),
+                ).fetchall()
+                for digest, host in retry_rows:
+                    upload(digest, host)
+            if restart or checkpoint is None or cursor is not None:
+                for _ in range(max(1, (limit + 59) // 60)):
+                    remaining = limit - (counts.total() - counts["present_in_inventory"])
+                    if remaining <= 0:
+                        break
+                    page_size = min(60, remaining)
+                    params: dict[str, int | str] = {"limit": page_size}
+                    if cursor:
+                        params["after"] = cursor
+                    response = http.get(ARCHIVE_PATH, params=params)
+                    if not response.is_success:
+                        raise ValueError(f"image_archive_inventory_http_{response.status_code}")
+                    rows, next_after = _validate_inventory(response.json())
+                    if len(rows) > page_size or (
+                        next_after is not None and cursor is not None and next_after <= cursor
+                    ):
+                        raise ValueError("image_archive_cursor_did_not_advance")
+                    for row in rows:
+                        if row["archived"]:
+                            counts["present_in_inventory"] += 1
+                        elif pending(row["hash"]):
+                            upload(row["hash"], row["host"])
+                    cursor = next_after
+                    stats["next_after"] = cursor
+                    if not dry_run:
+                        db_state.execute(
+                            "INSERT OR REPLACE INTO checkpoint VALUES (?,?)", (origin, cursor)
+                        )
+                        db_state.commit()
+                    if cursor is None:
+                        break
+        return {**stats, **counts}
+
+
+def run_archive_command(**options: Any) -> dict[str, int | str | None]:
+    try:
+        return archive_images(**options)
+    except (ValueError, httpx.HTTPError, sqlite3.Error) as error:
+        # A transport error can include response URLs. Emit only bounded codes.
+        reason = (
+            str(error)
+            if isinstance(error, ValueError)
+            and str(error).startswith(("image_archive_", "invalid_image_"))
+            else type(error).__name__
+        )
+        return {"status": "failed", "reason": reason}
+
+
+def print_archive_result(summary: dict[str, int | str | None]) -> None:
+    print(json.dumps(summary, sort_keys=True))

@@ -348,6 +348,26 @@ def build_parser() -> argparse.ArgumentParser:
     _sync_connection_args(sync)
     _sync_storage_args(sync)
     sync.add_argument(
+        "--prewarm-images",
+        type=int,
+        default=os.environ.get("USTC_CRAWLER_PREWARM_IMAGES", "0"),
+        help="maximum recent publication images to archive after batch sync (0 disables)",
+    )
+    images = sub.add_parser("archive-images", help="prewarm the publication image archive")
+    _sync_connection_args(images)
+    _sync_storage_args(images)
+    images.add_argument("--limit", type=int, default=60)
+    images.add_argument("--source", help="select one local crawler source")
+    images.add_argument(
+        "--inventory", action="store_true", help="scan current public production images"
+    )
+    images.add_argument(
+        "--fetch-missing", action="store_true", help="allow origin fetches for missing local files"
+    )
+    images.add_argument("--dry-run", action="store_true")
+    images.add_argument("--restart", action="store_true", help="start the inventory scan again")
+    images.add_argument("--origin-interval", type=float, default=1)
+    sync.add_argument(
         "--batch-size",
         type=int,
         default=50,
@@ -463,9 +483,35 @@ def _ingestion_server(parser: argparse.ArgumentParser, args: argparse.Namespace)
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "archive-images":
+        from .sync.image_archive import print_archive_result, run_archive_command
+
+        if args.source and args.inventory:
+            parser.error("--source is for local runs")
+        with _sync_instance_lock(args.data_dir) as acquired:
+            if not acquired:
+                print_archive_result({"status": "skipped", "reason": "sync_already_running"})
+                return 0
+            result = run_archive_command(
+                server=_ingestion_server(parser, args),
+                secret=ingestion_secret_from_environment(),
+                db=args.db,
+                data_dir=args.data_dir,
+                limit=args.limit,
+                source=args.source,
+                inventory=args.inventory,
+                fetch_missing=args.fetch_missing,
+                dry_run=args.dry_run,
+                restart=args.restart,
+                origin_interval=args.origin_interval,
+            )
+            print_archive_result(result)
+            return 2 if result["status"] == "failed" or result.get("retry") else 0
     if args.command == "sync":
         server = _ingestion_server(parser, args)
         secret = ingestion_secret_from_environment()
+        if args.prewarm_images < 0:
+            parser.error("--prewarm-images cannot be negative")
         with _sync_instance_lock(args.data_dir) as acquired:
             if not acquired:
                 # Timer semantics: another sync instance is running, so skip
@@ -509,15 +555,22 @@ def main(argv: list[str] | None = None) -> int:
                             missing_only=args.missing_only,
                         )
                     )
-                    print(
-                        json.dumps(
-                            summary,
-                            ensure_ascii=False,
-                            indent=2,
-                        )
-                    )
                 finally:
                     client.close()
+                result = dict(summary)
+                if args.prewarm_images and not args.missing_only:
+                    from .sync.image_archive import run_archive_command
+
+                    result["image_archive"] = run_archive_command(
+                        server=server,
+                        secret=secret,
+                        db=args.archive_db or args.db,
+                        data_dir=args.data_dir,
+                        limit=args.prewarm_images,
+                        recent=True,
+                        fetch_missing=True,
+                    )
+                print(json.dumps(result, ensure_ascii=False, indent=2))
             finally:
                 store.close()
                 if archive_store is not None:

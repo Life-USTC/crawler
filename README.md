@@ -230,3 +230,25 @@ GitHub Actions 使用锁定依赖执行相同检查。
 - 遵守 `robots.txt`，不提交登录凭据。
 - 登录门槛、403、验证码和不可访问页面只记录状态，不尝试绕过。
 - PDF、Office 等公开文件作为附件归档，不冒充 HTML 文章。
+
+### 公告图片归档
+
+服务端提供图片归档接口后，在现有定时同步任务的环境中设置
+`USTC_CRAWLER_PREWARM_IMAGES=60`，或者调用 `sync --prewarm-images 60`。公告同步
+完成后会从最近七日已确认同步的登记中尝试归档最多 60 张图。优先上传本地文件，缺少
+文件时按限速请求服务端回源。图片归档失败只记录在 `image_archive` 摘要中。
+
+先分来源试跑本地图，再使用生产清单补历史：
+
+```bash
+uv run ustc-crawler archive-images --source news --limit 20 --dry-run
+uv run ustc-crawler archive-images --source news --limit 20
+uv run ustc-crawler archive-images --inventory --limit 60 --dry-run
+uv run ustc-crawler archive-images --inventory --limit 600
+```
+
+`--inventory` 分页检查当前公开版本中的图。命令共用同步锁，并在
+`data/image-archive.sqlite` 记录结果与已完成页的游标。第一轮只上传可验证的本地文件。
+需要补抓原图时，使用 `--inventory --restart --fetch-missing` 开始第二轮，之后去掉
+`--restart` 续跑。`--origin-interval` 可设置两次回源尝试之间的最小秒数，默认 1。
+网络失败会留下重试记录。dry run 不会下载原图或写入 R2。
