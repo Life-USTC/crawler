@@ -11,8 +11,10 @@ import time
 from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -79,6 +81,32 @@ def local_images(db: Path, data_dir: Path, source: str | None) -> dict[str, Loca
     return images
 
 
+def recent_registered_images(db: Path) -> dict[str, str]:
+    """Read recent accepted URL registrations even when the crawler has no image file."""
+    cutoff = (datetime.now(UTC) - timedelta(days=7)).date().isoformat()
+    images: dict[str, str] = {}
+    with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
+        rows = connection.execute(
+            "SELECT json_extract(payload_json, '$.imageSources') FROM sync_outbox "
+            "WHERE status='acked' AND created_at>=? ORDER BY created_at DESC LIMIT 1000",
+            (cutoff,),
+        )
+        for (value,) in rows:
+            entries = json.loads(value) if value else None
+            if not isinstance(entries, dict):
+                continue
+            for digest, url in entries.items():
+                if not HASH.fullmatch(digest) or not isinstance(url, str):
+                    continue
+                try:
+                    host = urlsplit(url).hostname
+                except ValueError:
+                    continue
+                if host:
+                    images.setdefault(digest, host)
+    return images
+
+
 def _validate_inventory(payload: Any) -> tuple[list[dict[str, Any]], str | None]:
     if not isinstance(payload, dict) or not isinstance(payload.get("images"), list):
         raise ValueError("invalid_image_inventory")
@@ -106,6 +134,7 @@ def archive_images(
     limit: int,
     source: str | None = None,
     inventory: bool = False,
+    recent: bool = False,
     fetch_missing: bool = False,
     dry_run: bool = False,
     restart: bool = False,
@@ -114,7 +143,7 @@ def archive_images(
     """One bounded run. The cursor is persisted only after a complete inventory page."""
     if limit < 1 or not math.isfinite(origin_interval) or origin_interval < 1:
         raise ValueError("image archive limit and origin interval must be positive")
-    if fetch_missing and not inventory:
+    if fetch_missing and not (inventory or recent):
         raise ValueError("origin backfill requires the production inventory")
     origin = _server_base(server)
     directory = Path(data_dir)
@@ -239,10 +268,12 @@ def archive_images(
             counts[result] += 1
 
         if not inventory:
-            for digest in (key for key in images if pending(key)):
+            candidates = recent_registered_images(Path(db)) if recent else dict.fromkeys(images, "")
+            for digest, host in candidates.items():
                 if counts.total() >= limit:
                     break
-                upload(digest)
+                if pending(digest):
+                    upload(digest, host)
         else:
             if fetch_missing:
                 retry_rows = db_state.execute(

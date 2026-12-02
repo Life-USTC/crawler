@@ -74,3 +74,39 @@ def test_image_archive_dry_run_and_resume(tmp_path, monkeypatch):
     assert image_archive.archive_images(**options)["present_in_inventory"] == 1
     assert not image_archive.archive_images(**options).get("archived")
     assert [method for method, _ in calls] == ["GET", "GET", "PUT", "GET"]
+
+
+def test_recent_registration_includes_images_without_local_files(tmp_path):
+    import json
+    from datetime import UTC, datetime
+
+    db = tmp_path / "crawler.sqlite"
+    now = datetime.now(UTC).isoformat()
+    entries = {
+        "a" * 64: "https://news.example.test/recent.png",
+        "b" * 64: "https://second.example.test/recent.jpg",
+    }
+    with closing(sqlite3.connect(db)) as connection:
+        connection.execute("CREATE TABLE sync_outbox (status, created_at, payload_json)")
+        connection.executemany(
+            "INSERT INTO sync_outbox VALUES (?,?,?)",
+            [
+                ("acked", now, json.dumps({"imageSources": entries})),
+                (
+                    "pending",
+                    now,
+                    json.dumps({"imageSources": {"c" * 64: "https://queued.test/a.png"}}),
+                ),
+                (
+                    "acked",
+                    "2020-01-01",
+                    json.dumps({"imageSources": {"d" * 64: "https://old.test/a.png"}}),
+                ),
+            ],
+        )
+        connection.commit()
+
+    assert image_archive.recent_registered_images(db) == {
+        "a" * 64: "news.example.test",
+        "b" * 64: "second.example.test",
+    }

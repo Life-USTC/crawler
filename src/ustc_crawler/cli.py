@@ -351,7 +351,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--prewarm-images",
         type=int,
         default=os.environ.get("USTC_CRAWLER_PREWARM_IMAGES", "0"),
-        help="maximum local publication images to archive after batch sync (0 disables)",
+        help="maximum recent publication images to archive after batch sync (0 disables)",
     )
     images = sub.add_parser("archive-images", help="prewarm the publication image archive")
     _sync_connection_args(images)
@@ -567,6 +567,8 @@ def main(argv: list[str] | None = None) -> int:
                         db=args.archive_db or args.db,
                         data_dir=args.data_dir,
                         limit=args.prewarm_images,
+                        recent=True,
+                        fetch_missing=True,
                     )
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             finally:
