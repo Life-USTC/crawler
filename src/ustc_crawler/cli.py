@@ -397,7 +397,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_OBJECT_CONCURRENCY,
         metavar="N",
         help=(
-            "maximum concurrent object uploads/completions "
+            "maximum concurrent object uploads across all batches "
             f"(default: {DEFAULT_OBJECT_CONCURRENCY}, max: {MAX_OBJECT_CONCURRENCY})"
         ),
     )

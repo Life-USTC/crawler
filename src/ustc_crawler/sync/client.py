@@ -332,7 +332,7 @@ class IngestionSyncClient:
                 summary["replayed"] = int(summary["replayed"]) + 1
             else:
                 summary["created"] = int(summary["created"]) + 1
-            future = executor.submit(self._deliver, batch, options)
+            future = executor.submit(self._deliver, batch, options, object_executor)
             in_flight[future] = (sequence, batch.batch_id)
             sequence += 1
 
@@ -366,10 +366,18 @@ class IngestionSyncClient:
 
         try:
             pending_replays = self.outbox.pending_batches()
-            with ThreadPoolExecutor(
-                max_workers=options.batch_concurrency,
-                thread_name_prefix="ustc-sync-batch",
-            ) as executor:
+            # A single upload pool bounds both object reads and HTTP uploads
+            # across all batch workers. Close it after batch workers drain.
+            with (
+                ThreadPoolExecutor(
+                    max_workers=options.object_concurrency,
+                    thread_name_prefix="ustc-sync-object",
+                ) as object_executor,
+                ThreadPoolExecutor(
+                    max_workers=options.batch_concurrency,
+                    thread_name_prefix="ustc-sync-batch",
+                ) as executor,
+            ):
                 # Replay every persisted batch before claiming any new work.
                 # Claims happen only in this coordinator thread; each worker
                 # receives an immutable batch and opens its own DB sessions.
@@ -489,7 +497,9 @@ class IngestionSyncClient:
         else:
             summary["failed"] = int(summary["failed"]) + 1
 
-    def _deliver(self, batch: IngestionBatch, options: SyncOptions) -> DeliveryResult:
+    def _deliver(
+        self, batch: IngestionBatch, options: SyncOptions, object_executor: ThreadPoolExecutor
+    ) -> DeliveryResult:
         self.outbox.mark_batch(batch.batch_id, status="uploading")
         try:
             response = self._post_batch(batch, options)
@@ -526,6 +536,7 @@ class IngestionSyncClient:
                 partial_item_keys=partial_item_keys,
                 needed_objects=needed_objects,
                 options=options,
+                executor=object_executor,
             )
             status = self.outbox.mark_batch_results(
                 batch.batch_id,
@@ -616,6 +627,7 @@ class IngestionSyncClient:
         *,
         item_keys: set[str],
         options: SyncOptions,
+        executor: ThreadPoolExecutor,
         partial_item_keys: set[str] | None = None,
         needed_objects: set[tuple[str, str]] | None = None,
     ) -> None:
@@ -662,68 +674,35 @@ class IngestionSyncClient:
             PublicationObjectPlanRequestItem(kind=kind, sha256=sha256)
             for kind, sha256 in sorted(manifests)
         ]
-        plan_window = min(MAX_OBJECT_PLAN_OBJECTS, options.object_concurrency)
-        with ThreadPoolExecutor(
-            max_workers=options.object_concurrency,
-            thread_name_prefix="ustc-sync-object",
-        ) as executor:
-            # Check existing objects in protocol-sized chunks. Only missing
-            # objects need signed URLs, and any URL that cannot start in the
-            # first concurrency window is refreshed immediately before use.
-            for start in range(0, len(object_items), MAX_OBJECT_PLAN_OBJECTS):
+        for start in range(0, len(object_items), MAX_OBJECT_PLAN_OBJECTS):
+            self._raise_if_stopping()
+            chunk = object_items[start : start + MAX_OBJECT_PLAN_OBJECTS]
+            # Worker upload URLs are stable and authenticated by the machine
+            # credential. Plan each object once, including already-present ones.
+            planned = self._plan_objects(batch_id, chunk, options)
+            missing = sorted(
+                (key, item) for key, item in planned.items() if item.status == "upload_required"
+            )
+            for window_start in range(0, len(missing), options.object_concurrency):
                 self._raise_if_stopping()
-                chunk = object_items[start : start + MAX_OBJECT_PLAN_OBJECTS]
-                initial_plan = self._plan_objects(batch_id, chunk, options)
-                missing = sorted(
-                    key for key, item in initial_plan.items() if item.status == "upload_required"
-                )
-                for window_start in range(0, len(missing), plan_window):
-                    self._raise_if_stopping()
-                    window_keys = missing[window_start : window_start + plan_window]
-                    if window_start == 0:
-                        planned = {key: initial_plan[key] for key in window_keys}
-                    else:
-                        planned = self._plan_objects(
-                            batch_id,
-                            [
-                                PublicationObjectPlanRequestItem(
-                                    kind=kind,
-                                    sha256=sha256,
-                                )
-                                for kind, sha256 in window_keys
-                            ],
-                            options,
-                        )
-
-                    ordered = sorted(planned.items())
-                    bodies: dict[tuple[str, str], bytes] = {}
-                    for key, item in ordered:
-                        if item.status != "upload_required":
-                            continue
-                        if item.upload_url is None:
-                            raise SyncProtocolError("object_upload_url_missing")
-                        for manifest in manifest_groups[key]:
-                            body = self._object_bytes(manifest, batch_id=batch_id)
-                            bodies.setdefault(key, body)
-
-                    pending: dict[tuple[str, str], Future[None]] = {
-                        key: executor.submit(
-                            self._upload_object,
-                            batch_id,
-                            item,
-                            manifests[key],
-                            options,
-                            bodies.get(key),
-                        )
-                        for key, item in ordered
-                    }
-                    for key, _item in ordered:
-                        try:
-                            pending[key].result()
-                        except BaseException:
-                            for remaining in pending.values():
-                                remaining.cancel()
-                            raise
+                window = missing[window_start : window_start + options.object_concurrency]
+                pending = [
+                    executor.submit(
+                        self._upload_object, batch_id, item, manifest_groups[key], options
+                    )
+                    for key, item in window
+                ]
+                try:
+                    # Preserve deterministic error selection in plan order.
+                    for future in pending:
+                        future.result()
+                except BaseException:
+                    for future in pending:
+                        future.cancel()
+                    # The executor is shared: drain this batch's running work
+                    # before recording its failure, without stopping other batches.
+                    wait(pending)
+                    raise
 
     def _plan_objects(
         self,
@@ -761,9 +740,8 @@ class IngestionSyncClient:
         self,
         batch_id: str,
         item: PublicationObjectPlanItem,
-        manifest: LocalObjectManifest,
+        manifests: list[LocalObjectManifest],
         options: SyncOptions,
-        body: bytes | None = None,
     ) -> None:
         self._raise_if_stopping()
         if item.status == "already_present":
@@ -781,8 +759,11 @@ class IngestionSyncClient:
         expected_upload_url = f"{self.server}{upload_path}"
         if item.upload_url != expected_upload_url:
             raise SyncProtocolError("object_upload_url_mismatch")
-        if body is None:
-            body = self._object_bytes(manifest, batch_id=batch_id)
+        # Read only after a slot in the run-level executor is available. All
+        # local aliases must match the immutable digest before uploading bytes.
+        body = self._object_bytes(manifests[0], batch_id=batch_id)
+        for manifest in manifests[1:]:
+            self._object_bytes(manifest, batch_id=batch_id)
         upload = self._api_request(
             "PUT",
             upload_path,
@@ -842,32 +823,28 @@ class IngestionSyncClient:
 
         column = getattr(Article, manifest.kind)
         if self.archive_database is self.database:
-            with self.database.session_factory() as session:
-                rows = session.scalars(
-                    select(column)
-                    .select_from(SyncBatchItem)
-                    .join(Article, Article.url == SyncBatchItem.canonical_url)
-                    .where(SyncBatchItem.batch_id == batch_id, column.is_not(None))
-                ).all()
+            statement = (
+                select(column)
+                .select_from(SyncBatchItem)
+                .join(Article, Article.url == SyncBatchItem.canonical_url)
+                .where(SyncBatchItem.batch_id == batch_id, column.is_not(None))
+            )
         else:
             with self.database.session_factory() as session:
                 urls = session.scalars(
                     select(SyncBatchItem.canonical_url).where(SyncBatchItem.batch_id == batch_id)
                 ).all()
-            with self.archive_database.session_factory() as session:
-                rows = session.scalars(
-                    select(column).where(
-                        Article.url.in_(urls),
-                        column.is_not(None),
-                    )
-                ).all()
-        for value in rows:
-            self._raise_if_stopping()
-            candidate = sanitize_text(str(value)).encode("utf-8")
-            if len(candidate) != manifest.size:
-                continue
-            if hashlib.sha256(candidate).hexdigest() == manifest.sha256:
-                return candidate
+            statement = select(column).where(Article.url.in_(urls), column.is_not(None))
+        with self.archive_database.session_factory() as session:
+            # A missing spool object must not load every article body in its
+            # batch into each upload worker. Keep only the current candidate.
+            for value in session.scalars(statement.execution_options(yield_per=1)):
+                self._raise_if_stopping()
+                candidate = sanitize_text(str(value)).encode("utf-8")
+                if len(candidate) != manifest.size:
+                    continue
+                if hashlib.sha256(candidate).hexdigest() == manifest.sha256:
+                    return candidate
         self._raise_if_stopping()
         raise ImmutableObjectChangedError("immutable_object_changed")
 

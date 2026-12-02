@@ -272,7 +272,7 @@ class InvalidEventTests(SyncHardeningTestCase):
                 )
                 delivered = []
 
-                def deliver(batch, _options):
+                def deliver(batch, _options, _object_executor):
                     delivered.extend(item.canonical_url for item in batch.items)
                     sync.outbox.mark_batch(batch.batch_id, status="acked")
                     return DeliveryResult("acked", len(batch.items), 0)
@@ -830,7 +830,7 @@ class SigtermTests(SyncHardeningTestCase):
                 )
                 delivered: list[str] = []
 
-                def deliver(batch, _options):
+                def deliver(batch, _options, _object_executor):
                     delivered.append(batch.batch_id)
                     if len(delivered) == 1:
                         os.kill(os.getpid(), signal.SIGTERM)
@@ -940,7 +940,7 @@ class ProgressLogTests(SyncHardeningTestCase):
                 )
                 batch_ids: list[str] = []
 
-                def deliver(batch, _options):
+                def deliver(batch, _options, _object_executor):
                     batch_ids.append(batch.batch_id)
                     sync.outbox.mark_batch(batch.batch_id, status="acked")
                     return DeliveryResult("acked", len(batch.items), 0)
