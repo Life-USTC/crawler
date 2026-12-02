@@ -179,6 +179,7 @@ def archive_images(
             previous[digest] = (result, retry_at)
 
         last_origin = 0.0
+        blocked_hosts: set[str] = set()
 
         def upload(digest: str, host: str = "") -> None:
             nonlocal last_origin
@@ -191,6 +192,10 @@ def archive_images(
                 if not inventory:
                     remember(digest, "retry", host)
                 counts["needs_origin"] += 1
+                return
+            if body is None and host in blocked_hosts:
+                remember(digest, "retry", host)
+                counts["retry"] += 1
                 return
             try:
                 if body is not None and local is not None:
@@ -210,8 +215,15 @@ def archive_images(
                 remember(digest, "retry", host)
                 counts["retry"] += 1
                 return
-            if response.status_code in {401, 403, 429} or 300 <= response.status_code < 400:
+            if (
+                response.status_code in {401, 403}
+                or 300 <= response.status_code < 400
+                or (response.status_code == 429 and body is not None)
+            ):
                 raise ValueError(f"image_archive_http_{response.status_code}")
+            if response.status_code == 429:
+                # A rate-limited origin should not prevent work for other sources.
+                blocked_hosts.add(host)
             if response.status_code == 404:
                 result = "not_published"
             elif response.status_code in {400, 422}:
