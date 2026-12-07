@@ -422,7 +422,14 @@ def archive_images(
                 return
 
             in_flight: dict[Future[httpx.Response], tuple[str, str]] = {}
+            origin_jobs: list[tuple[str, str]] = []
             serial_jobs: list[tuple[str, str]] = []
+            for digest, host in jobs:
+                host = host.lower().rstrip(".")
+                if digest in images or not host:
+                    serial_jobs.append((digest, host))
+                else:
+                    origin_jobs.append((digest, host))
 
             def drain() -> None:
                 done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
@@ -444,15 +451,24 @@ def archive_images(
                         record_response(digest, host, response)
 
             with ThreadPoolExecutor(max_workers=origin_workers) as executor:
-                for digest, host in jobs:
-                    host = host.lower().rstrip(".")
-                    if digest in images or not host:
-                        serial_jobs.append((digest, host))
-                        continue
-                    while len(in_flight) == origin_workers or any(
-                        active_host == host for _, active_host in in_flight.values()
-                    ):
+                while origin_jobs:
+                    if len(in_flight) == origin_workers:
                         drain()
+                        continue
+                    active_hosts = {host for _, host in in_flight.values()}
+                    # Keep each host's queue ordered while filling slots from other hosts.
+                    ready = next(
+                        (
+                            index
+                            for index, (_, host) in enumerate(origin_jobs)
+                            if host not in active_hosts
+                        ),
+                        None,
+                    )
+                    if ready is None:
+                        drain()
+                        continue
+                    digest, host = origin_jobs.pop(ready)
                     if not in_cooldown(digest, host):
                         in_flight[executor.submit(origin_post, digest, host)] = (digest, host)
                         overlap_counts["same_host_requests"] += 1
