@@ -381,6 +381,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="overlap two distinct origin hosts in inventory backfill",
     )
+    images.add_argument(
+        "--origin-global-interval",
+        type=float,
+        help="separate start interval across origin hosts when overlapping requests",
+    )
     sync.add_argument(
         "--batch-size",
         type=int,
@@ -521,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
                 restart=args.restart,
                 origin_interval=args.origin_interval,
                 overlap_origins=args.overlap_origins,
+                origin_global_interval=args.origin_global_interval,
             )
             print_archive_result(result)
             return 2 if result["status"] == "failed" or result.get("retry") else 0

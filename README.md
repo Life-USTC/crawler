@@ -257,6 +257,8 @@ uv run ustc-crawler archive-images --inventory --limit 600
 
 历史补抓可加 `--overlap-origins`，在保持回源起步间隔的同时，最多并行处理两个不同主机。
 遇到跨主机跳转或旧版服务端时，等待在途请求结束后串行补抓。并行请求断线时，暂缓访问同一主机。
+使用 `--origin-interval 2 --origin-global-interval 1.5` 可分别设置同一主机和不同主机的起步间隔。
+启用较短的全局间隔时，串行回源前后均留出完整的同主机间隔。
 
 已归档图片较多时，可用 `--inventory-page-size 40 --limit 20` 每页检查 40 项，
 单批仍最多处理 20 张待归档图片。达到上限时会从本批最后一项已处理的记录续跑。

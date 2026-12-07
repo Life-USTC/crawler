@@ -163,6 +163,44 @@ def _origin_retry_at(value: str | None, now: float) -> float:
     return now + ORIGIN_COOLDOWN_SECONDS
 
 
+class _OriginRequestPacer:
+    def __init__(self, interval: float, global_interval: float | None):
+        self._interval = interval
+        self._global_interval = interval if global_interval is None else global_interval
+        self._separate_hosts = self._global_interval < interval
+        self._lock = Lock()
+        self._last_started = -math.inf
+        self._last_finished = -math.inf
+        self._last_unrestricted_finish = -math.inf
+        self._last_host_start: dict[str, float] = {}
+
+    def start(self, host: str) -> None:
+        with self._lock:
+            ready_at = self._last_started + self._global_interval
+            if self._separate_hosts:
+                if host:
+                    ready_at = max(
+                        ready_at,
+                        self._last_host_start.get(host, -math.inf) + self._interval,
+                        self._last_unrestricted_finish + self._interval,
+                    )
+                else:
+                    # An unrestricted redirect can contact any of the preceding hosts.
+                    ready_at = max(ready_at, self._last_finished + self._interval)
+            time.sleep(max(0, ready_at - time.monotonic()))
+            self._last_started = time.monotonic()
+            if self._separate_hosts and host:
+                self._last_host_start[host] = self._last_started
+
+    def finish(self, host: str) -> None:
+        if self._separate_hosts:
+            finished_at = time.monotonic()
+            with self._lock:
+                self._last_finished = max(self._last_finished, finished_at)
+                if not host:
+                    self._last_unrestricted_finish = finished_at
+
+
 def archive_images(
     *,
     db: str,
@@ -180,6 +218,7 @@ def archive_images(
     restart: bool = False,
     origin_interval: float = 1,
     overlap_origins: bool = False,
+    origin_global_interval: float | None = None,
 ) -> dict[str, int | str | None]:
     """One bounded run. Persist the cursor after each processed inventory batch."""
     if limit < 1 or not math.isfinite(origin_interval) or origin_interval < 1:
@@ -188,6 +227,12 @@ def archive_images(
         raise ValueError("origin backfill requires the production inventory")
     if overlap_origins and not (inventory and fetch_missing):
         raise ValueError("invalid_image_origin_overlap_requires_fetching_inventory")
+    if origin_global_interval is not None and (
+        not overlap_origins
+        or not math.isfinite(origin_global_interval)
+        or origin_global_interval < 1
+    ):
+        raise ValueError("invalid_image_origin_global_interval")
     if inventory_page_size is not None and (
         not inventory or not 1 <= inventory_page_size <= MAX_INVENTORY_PAGE_SIZE
     ):
@@ -267,8 +312,7 @@ def archive_images(
             db_state.commit()
             previous[digest] = (result, retry_at)
 
-        last_origin = 0.0
-        origin_start_lock = Lock()
+        origin_pacer = _OriginRequestPacer(origin_interval, origin_global_interval)
         cooldowns = (
             {}
             if dry_run
@@ -281,16 +325,17 @@ def archive_images(
         )
 
         def origin_post(digest: str, same_host: str = "") -> httpx.Response:
-            nonlocal last_origin
-            with origin_start_lock:
-                time.sleep(max(0, origin_interval - (time.monotonic() - last_origin)))
-                last_origin = time.monotonic()
             path = f"{ARCHIVE_PATH}/{digest}"
-            if same_host:
-                return http.post(
-                    f"{path}/same-host", headers={"X-Publication-Archive-Origin-Host": same_host}
-                )
-            return http.post(path)
+            origin_pacer.start(same_host)
+            try:
+                if same_host:
+                    return http.post(
+                        f"{path}/same-host",
+                        headers={"X-Publication-Archive-Origin-Host": same_host},
+                    )
+                return http.post(path)
+            finally:
+                origin_pacer.finish(same_host)
 
         def in_cooldown(digest: str, host: str) -> bool:
             cooldown = cooldowns.get(host.lower().rstrip("."), 0)
