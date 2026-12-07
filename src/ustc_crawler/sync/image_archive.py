@@ -12,6 +12,7 @@ from collections import Counter
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -29,6 +30,7 @@ RASTER_TYPES = frozenset(
 )
 HASH = re.compile(r"[a-f0-9]{64}")
 RETRY_SECONDS = 24 * 60 * 60
+ORIGIN_COOLDOWN_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -142,6 +144,23 @@ def _validate_inventory(
     return rows, next_after
 
 
+def _origin_retry_at(value: str | None, now: float) -> float:
+    if value:
+        value = value.strip()
+        try:
+            if value.isascii() and value.isdecimal():
+                seconds = float(value)
+                if math.isfinite(seconds) and seconds > 0:
+                    return now + seconds
+            else:
+                deadline = parsedate_to_datetime(value)
+                if deadline.tzinfo is not None and deadline.timestamp() > now:
+                    return deadline.timestamp()
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return now + ORIGIN_COOLDOWN_SECONDS
+
+
 def archive_images(
     *,
     db: str,
@@ -204,6 +223,10 @@ def archive_images(
                 CREATE TABLE IF NOT EXISTS checkpoint (
                     server TEXT PRIMARY KEY, cursor TEXT
                 );
+                CREATE TABLE IF NOT EXISTS origin_cooldown (
+                    server TEXT NOT NULL, host TEXT NOT NULL, retry_at REAL NOT NULL,
+                    PRIMARY KEY(server,host)
+                );
             """)
         previous = {
             row[0]: (row[1], row[2])
@@ -224,10 +247,13 @@ def archive_images(
             status, next_retry = previous.get(digest, ("", 0))
             return status not in {"archived", "already_archived"} and next_retry <= time.time()
 
-        def remember(digest: str, result: str, host: str) -> None:
-            retry_at = (
-                time.time() + RETRY_SECONDS if result not in {"archived", "already_archived"} else 0
-            )
+        def remember(digest: str, result: str, host: str, retry_at: float | None = None) -> None:
+            if retry_at is None:
+                retry_at = (
+                    time.time() + RETRY_SECONDS
+                    if result not in {"archived", "already_archived"}
+                    else 0
+                )
             db_state.execute(
                 "INSERT OR REPLACE INTO result VALUES (?,?,?,?,?)",
                 (origin, digest, result, retry_at, host),
@@ -236,7 +262,16 @@ def archive_images(
             previous[digest] = (result, retry_at)
 
         last_origin = 0.0
-        blocked_hosts: set[str] = set()
+        cooldowns = (
+            {}
+            if dry_run
+            else dict(
+                db_state.execute(
+                    "SELECT host,retry_at FROM origin_cooldown WHERE server=? AND retry_at>?",
+                    (origin, time.time()),
+                )
+            )
+        )
 
         def upload(digest: str, host: str = "") -> None:
             nonlocal last_origin
@@ -250,8 +285,10 @@ def archive_images(
                     remember(digest, "retry", host)
                 counts["needs_origin"] += 1
                 return
-            if body is None and host in blocked_hosts:
-                remember(digest, "retry", host)
+            host_key = host.lower().rstrip(".")
+            cooldown = cooldowns.get(host_key, 0)
+            if body is None and cooldown > time.time():
+                remember(digest, "retry", host, retry_at=cooldown)
                 counts["retry"] += 1
                 return
             try:
@@ -279,8 +316,12 @@ def archive_images(
             ):
                 raise ValueError(f"image_archive_http_{response.status_code}")
             if response.status_code == 429:
-                # A rate-limited origin should not prevent work for other sources.
-                blocked_hosts.add(host)
+                retry_at = _origin_retry_at(response.headers.get("Retry-After"), time.time())
+                cooldowns[host_key] = retry_at
+                db_state.execute(
+                    "INSERT OR REPLACE INTO origin_cooldown VALUES (?,?,?)",
+                    (origin, host_key, retry_at),
+                )
             if response.status_code == 404:
                 result = "not_published"
             elif response.status_code in {400, 422}:
