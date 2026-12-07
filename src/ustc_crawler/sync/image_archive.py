@@ -219,6 +219,7 @@ def archive_images(
     origin_interval: float = 1,
     overlap_origins: bool = False,
     origin_global_interval: float | None = None,
+    origin_concurrency: int | None = None,
 ) -> dict[str, int | str | None]:
     """One bounded run. Persist the cursor after each processed inventory batch."""
     if limit < 1 or not math.isfinite(origin_interval) or origin_interval < 1:
@@ -227,6 +228,8 @@ def archive_images(
         raise ValueError("origin backfill requires the production inventory")
     if overlap_origins and not (inventory and fetch_missing):
         raise ValueError("invalid_image_origin_overlap_requires_fetching_inventory")
+    if origin_concurrency is not None and (not overlap_origins or origin_concurrency not in (2, 3)):
+        raise ValueError("invalid_image_origin_concurrency")
     if origin_global_interval is not None and (
         not overlap_origins
         or not math.isfinite(origin_global_interval)
@@ -240,6 +243,7 @@ def archive_images(
     if inventory_through is not None and (not inventory or not HASH.fullmatch(inventory_through)):
         raise ValueError("invalid_image_inventory_bound")
     origin = _server_base(server)
+    origin_workers = origin_concurrency if origin_concurrency is not None else 2
     checkpoint_key = (
         f"{origin}#inventory-through={inventory_through}" if inventory_through else origin
     )
@@ -438,13 +442,13 @@ def archive_images(
                     else:
                         record_response(digest, host, response)
 
-            with ThreadPoolExecutor(max_workers=2) as executor:
+            with ThreadPoolExecutor(max_workers=origin_workers) as executor:
                 for digest, host in jobs:
                     host = host.lower().rstrip(".")
                     if digest in images or not host:
                         serial_jobs.append((digest, host))
                         continue
-                    while len(in_flight) == 2 or any(
+                    while len(in_flight) == origin_workers or any(
                         active_host == host for _, active_host in in_flight.values()
                     ):
                         drain()

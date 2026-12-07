@@ -4,7 +4,7 @@ import time
 from contextlib import closing
 from datetime import UTC, datetime
 from email.utils import format_datetime
-from threading import Event, Lock
+from threading import Barrier, Event, Lock
 
 import httpx
 import pytest
@@ -359,6 +359,84 @@ def test_overlapping_origins_preserve_pacing_cooldown_and_serial_fallback(
         assert db.execute("SELECT status FROM result WHERE hash=?", (keys[2],)).fetchone() == (
             "retry",
         )
+
+
+def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(tmp_path, monkeypatch):
+    keys = [digit * 64 for digit in "abcde"]
+    hosts = [
+        "a.example.test",
+        "b.example.test",
+        "c.example.test",
+        "c.example.test",
+        "d.example.test",
+    ]
+    rows = [
+        {"hash": key, "host": host, "archived": False}
+        for key, host in zip(keys, hosts, strict=True)
+    ]
+    first_three = Barrier(3)
+    active = set()
+    serial = []
+    started = []
+    lock = Lock()
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"images": rows, "nextAfter": None})
+        parts = request.url.path.split("/")
+        if parts[-1] != "same-host":
+            with lock:
+                assert not active
+                serial.append(parts[-1])
+            return httpx.Response(200, json={"status": "archived"})
+        key = parts[-2]
+        host = request.headers["X-Publication-Archive-Origin-Host"]
+        assert host == hosts[keys.index(key)]
+        with lock:
+            assert host not in active and len(active) < 3
+            active.add(host)
+            started.append((host, time.monotonic()))
+        try:
+            if key in keys[:3]:
+                first_three.wait(5)
+            if key == keys[2]:
+                return httpx.Response(409)
+            return httpx.Response(200, json={"status": "archived"})
+        finally:
+            with lock:
+                active.remove(host)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        image_archive.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(image_archive, "local_images", lambda *_: {})
+    result = image_archive.archive_images(
+        db=str(tmp_path / "source.sqlite"),
+        data_dir=str(tmp_path),
+        server="https://life.example.test",
+        secret="fixture",
+        limit=5,
+        inventory=True,
+        fetch_missing=True,
+        overlap_origins=True,
+        origin_interval=2,
+        origin_global_interval=1,
+        origin_concurrency=3,
+    )
+    assert result == {
+        "status": "complete",
+        "next_after": None,
+        "archived": 5,
+        "same_host_requests": 5,
+        "serial_origin_fallbacks": 1,
+    }
+    assert serial == [keys[2]]
+    assert all(right[1] - left[1] >= 0.99 for left, right in zip(started, started[1:]))
+    repeated = [when for host, when in started if host == hosts[2]]
+    assert repeated[1] - repeated[0] >= 1.99
 
 
 def test_bounded_inventory_preserves_the_full_scan_checkpoint(tmp_path, monkeypatch):
