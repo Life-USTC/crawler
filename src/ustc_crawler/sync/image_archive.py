@@ -57,31 +57,64 @@ class LocalImage:
         return data
 
 
-def local_images(db: Path, data_dir: Path, source: str | None) -> dict[str, LocalImage]:
+def local_images(
+    db: Path,
+    data_dir: Path,
+    source: str | None,
+    previous: dict[str, tuple[str, float]] | None = None,
+) -> dict[str, LocalImage]:
+    """Load local images in recency order, or for a server-ordered inventory scan."""
     data_dir = data_dir.resolve()
+    path_base = data_dir.parent
     sql = """
         SELECT m.url, m.local_path, m.size, m.sha256, lower(trim(m.mime_type))
         FROM media m
-        JOIN article_media am ON am.image_url = m.url
-        JOIN articles a ON a.url = am.article_url
-        WHERE a.publication_type IN ('news','notice')
-          AND m.status = 'ok' AND m.size BETWEEN 1 AND ? AND m.local_path IS NOT NULL
+    """
+    media_filter = """
+        m.status = 'ok' AND m.size BETWEEN 1 AND ? AND m.local_path IS NOT NULL
           AND m.sha256 IS NOT NULL
     """
+    article_filter = "a.publication_type IN ('news','notice')"
+    if previous is None:
+        sql += f"""
+            JOIN article_media am ON am.image_url = m.url
+            JOIN articles a ON a.url = am.article_url
+            WHERE {media_filter} AND {article_filter}
+        """
+    else:
+        sql += f"""
+            WHERE {media_filter}
+              AND m.url IN (
+                SELECT am.image_url
+                FROM article_media am
+                JOIN articles a ON a.url = am.article_url
+                WHERE {article_filter}
+        """
     args: tuple[int | str, ...] = (MAX_BYTES,)
     if source is not None:
         sql += " AND a.source_id = ?"
         args += (source,)
-    sql += " GROUP BY m.url ORDER BY MAX(am.created_at) DESC, m.url"
+    sql += " GROUP BY m.url ORDER BY MAX(am.created_at) DESC, m.url" if previous is None else ")"
+    completed = {"archived", "already_archived"}
     images = {}
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         for url, raw_path, size, sha256, content_type in connection.execute(sql, args):
             if content_type not in RASTER_TYPES or not HASH.fullmatch(sha256):
                 continue
-            path = Path(raw_path)
-            if not path.is_absolute():
-                path = data_dir.parent / path
             digest = hashlib.sha256(sanitize_text(url).strip().encode()).hexdigest()
+            if previous is not None:
+                if previous.get(digest, ("", 0))[0] in completed:
+                    continue
+                if digest in images:
+                    # Legacy URL variants can normalize to the same archive key.
+                    # Use the original ordering to select the same file in that case.
+                    images.clear()
+                    return {
+                        key: image
+                        for key, image in local_images(db, data_dir, source).items()
+                        if previous.get(key, ("", 0))[0] not in completed
+                    }
+            path = path_base / raw_path
             images[digest] = LocalImage(path, size, sha256, content_type, data_dir)
     return images
 
@@ -249,7 +282,8 @@ def archive_images(
         f"{origin}#inventory-through={inventory_through}" if inventory_through else origin
     )
     directory = Path(data_dir)
-    images = local_images(Path(db), directory, source)
+    if not inventory:
+        images = local_images(Path(db), directory, source)
     counts: Counter[str] = Counter()
     state_path = directory / "image-archive.sqlite"
     state_target = (
@@ -289,6 +323,8 @@ def archive_images(
                 "SELECT hash,status,retry_at FROM result WHERE server=?", (origin,)
             )
         }
+        if inventory:
+            images = local_images(Path(db), directory, source, previous)
         checkpoint = db_state.execute(
             "SELECT cursor FROM checkpoint WHERE server=?", (checkpoint_key,)
         ).fetchone()
