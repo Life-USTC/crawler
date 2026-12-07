@@ -228,7 +228,9 @@ def archive_images(
         raise ValueError("origin backfill requires the production inventory")
     if overlap_origins and not (inventory and fetch_missing):
         raise ValueError("invalid_image_origin_overlap_requires_fetching_inventory")
-    if origin_concurrency is not None and (not overlap_origins or origin_concurrency not in (2, 3)):
+    if origin_concurrency is not None and (
+        not overlap_origins or origin_concurrency not in (2, 3, 4)
+    ):
         raise ValueError("invalid_image_origin_concurrency")
     if origin_global_interval is not None and (
         not overlap_origins

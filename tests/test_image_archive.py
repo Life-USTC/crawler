@@ -361,23 +361,20 @@ def test_overlapping_origins_preserve_pacing_cooldown_and_serial_fallback(
         )
 
 
-@pytest.mark.parametrize("global_interval", [1, 0.85])
-def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(
-    tmp_path, monkeypatch, global_interval
+@pytest.mark.parametrize(("origin_concurrency", "global_interval"), [(3, 1), (3, 0.85), (4, 0.85)])
+def test_origin_slots_retain_host_exclusion_and_serial_fallback(
+    tmp_path, monkeypatch, origin_concurrency, global_interval
 ):
-    keys = [digit * 64 for digit in "abcde"]
-    hosts = [
-        "a.example.test",
-        "b.example.test",
-        "c.example.test",
-        "c.example.test",
-        "d.example.test",
-    ]
+    keys = [digit * 64 for digit in "abcdef"[: origin_concurrency + 2]]
+    primary_hosts = [f"origin-{index}.example.test" for index in range(origin_concurrency)]
+    retry_host = primary_hosts[-1]
+    fallback_key = keys[origin_concurrency - 1]
+    hosts = [*primary_hosts, retry_host, "next.example.test"]
     rows = [
         {"hash": key, "host": host, "archived": False}
         for key, host in zip(keys, hosts, strict=True)
     ]
-    first_three = Barrier(3)
+    first_wave = Barrier(origin_concurrency)
     active = set()
     serial = []
     started = []
@@ -398,13 +395,13 @@ def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(
         host = request.headers["X-Publication-Archive-Origin-Host"]
         assert host == hosts[keys.index(key)]
         with lock:
-            assert host not in active and len(active) < 3
+            assert host not in active and len(active) < origin_concurrency
             active.add(host)
             started.append((host, time.monotonic()))
         try:
-            if key in keys[:3]:
-                first_three.wait(5)
-            if key == keys[2]:
+            if key in keys[:origin_concurrency]:
+                first_wave.wait(5)
+            if key == fallback_key:
                 return httpx.Response(409)
             return httpx.Response(200, json={"status": "archived"})
         finally:
@@ -424,27 +421,42 @@ def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(
         data_dir=str(tmp_path),
         server="https://life.example.test",
         secret="fixture",
-        limit=5,
+        limit=len(keys),
         inventory=True,
         fetch_missing=True,
         overlap_origins=True,
         origin_interval=2,
         origin_global_interval=global_interval,
-        origin_concurrency=3,
+        origin_concurrency=origin_concurrency,
     )
     assert result == {
         "status": "complete",
         "next_after": None,
-        "archived": 5,
-        "same_host_requests": 5,
+        "archived": len(keys),
+        "same_host_requests": len(keys),
         "serial_origin_fallbacks": 1,
     }
-    assert serial == [keys[2]]
+    assert serial == [fallback_key]
     assert all(
         right[1] - left[1] >= global_interval - 0.01 for left, right in zip(started, started[1:])
     )
-    repeated = [when for host, when in started if host == hosts[2]]
+    repeated = [when for host, when in started if host == retry_host]
     assert repeated[1] - repeated[0] >= 1.99
+
+
+def test_rejects_five_concurrent_origins(tmp_path):
+    with pytest.raises(ValueError, match="invalid_image_origin_concurrency"):
+        image_archive.archive_images(
+            db=str(tmp_path / "source.sqlite"),
+            data_dir=str(tmp_path),
+            server="https://life.example.test",
+            secret="fixture",
+            limit=5,
+            inventory=True,
+            fetch_missing=True,
+            overlap_origins=True,
+            origin_concurrency=5,
+        )
 
 
 @pytest.mark.parametrize(("host_interval", "global_interval"), [(2, 0.84), (1.99, 0.85)])

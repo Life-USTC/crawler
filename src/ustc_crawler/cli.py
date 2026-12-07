@@ -384,7 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
     images.add_argument(
         "--origin-concurrency",
         type=int,
-        help="maximum concurrent origin hosts with --overlap-origins (2–3, default 2)",
+        help="maximum concurrent origin hosts with --overlap-origins (2–4, default 2)",
     )
     images.add_argument(
         "--origin-global-interval",
