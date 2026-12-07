@@ -379,7 +379,12 @@ def build_parser() -> argparse.ArgumentParser:
     images.add_argument(
         "--overlap-origins",
         action="store_true",
-        help="overlap two distinct origin hosts in inventory backfill",
+        help="overlap distinct origin hosts in inventory backfill",
+    )
+    images.add_argument(
+        "--origin-concurrency",
+        type=int,
+        help="maximum concurrent origin hosts with --overlap-origins (2–3, default 2)",
     )
     images.add_argument(
         "--origin-global-interval",
@@ -527,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
                 origin_interval=args.origin_interval,
                 overlap_origins=args.overlap_origins,
                 origin_global_interval=args.origin_global_interval,
+                origin_concurrency=args.origin_concurrency,
             )
             print_archive_result(result)
             return 2 if result["status"] == "failed" or result.get("retry") else 0

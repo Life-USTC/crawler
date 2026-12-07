@@ -255,7 +255,8 @@ uv run ustc-crawler archive-images --inventory --limit 600
 源站返回 429 时，同一源站会根据 `Retry-After` 跨批次延后回源。
 缺少有效等待时间时使用 60 秒。
 
-历史补抓可加 `--overlap-origins`，在保持回源起步间隔的同时，最多并行处理两个不同主机。
+历史补抓可加 `--overlap-origins`，在保持回源起步间隔的同时，默认最多并行处理两个不同主机。
+可用 `--origin-concurrency 3` 提高到三个不同主机。
 遇到跨主机跳转或旧版服务端时，等待在途请求结束后串行补抓。并行请求断线时，暂缓访问同一主机。
 使用 `--origin-interval 2 --origin-global-interval 1.5` 可分别设置同一主机和不同主机的起步间隔。
 启用较短的全局间隔时，串行回源前后均留出完整的同主机间隔。
