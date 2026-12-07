@@ -362,6 +362,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--inventory", action="store_true", help="scan current public production images"
     )
     images.add_argument(
+        "--inventory-page-size",
+        type=int,
+        help="entries to inspect per inventory page (1–60), independently of the work limit",
+    )
+    images.add_argument(
         "--fetch-missing", action="store_true", help="allow origin fetches for missing local files"
     )
     images.add_argument("--dry-run", action="store_true")
@@ -500,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 source=args.source,
                 inventory=args.inventory,
+                inventory_page_size=args.inventory_page_size,
                 fetch_missing=args.fetch_missing,
                 dry_run=args.dry_run,
                 restart=args.restart,

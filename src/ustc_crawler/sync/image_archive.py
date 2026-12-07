@@ -22,6 +22,7 @@ from ..models import sanitize_text
 from .client import _server_base
 
 ARCHIVE_PATH = "/api/ingestion/publications/images"
+MAX_INVENTORY_PAGE_SIZE = 60
 MAX_BYTES = 10 * 1024**2
 RASTER_TYPES = frozenset(
     {"image/avif", "image/bmp", "image/gif", "image/jpeg", "image/png", "image/tiff", "image/webp"}
@@ -107,13 +108,21 @@ def recent_registered_images(db: Path) -> dict[str, str]:
     return images
 
 
-def _validate_inventory(payload: Any) -> tuple[list[dict[str, Any]], str | None]:
+def _validate_inventory(
+    payload: Any, *, after: str | None, limit: int
+) -> tuple[list[dict[str, Any]], str | None]:
     if not isinstance(payload, dict) or not isinstance(payload.get("images"), list):
         raise ValueError("invalid_image_inventory")
-    after = payload.get("nextAfter")
-    if after is not None and (not isinstance(after, str) or not HASH.fullmatch(after)):
+    next_after = payload.get("nextAfter")
+    if next_after is not None and (
+        not isinstance(next_after, str) or not HASH.fullmatch(next_after)
+    ):
         raise ValueError("invalid_image_inventory_cursor")
-    for row in payload["images"]:
+    rows = payload["images"]
+    if len(rows) > limit:
+        raise ValueError("image_archive_invalid_inventory_page_length")
+    previous = after
+    for row in rows:
         if (
             not isinstance(row, dict)
             or not isinstance(row.get("hash"), str)
@@ -122,7 +131,15 @@ def _validate_inventory(payload: Any) -> tuple[list[dict[str, Any]], str | None]
             or not isinstance(row.get("archived"), bool)
         ):
             raise ValueError("invalid_image_inventory_item")
-    return payload["images"], after
+        if previous is not None and row["hash"] <= previous:
+            raise ValueError("image_archive_cursor_did_not_advance")
+        previous = row["hash"]
+    if next_after is not None and (
+        (after is not None and next_after <= after)
+        or (previous is not None and next_after < previous)
+    ):
+        raise ValueError("image_archive_cursor_did_not_advance")
+    return rows, next_after
 
 
 def archive_images(
@@ -134,17 +151,22 @@ def archive_images(
     limit: int,
     source: str | None = None,
     inventory: bool = False,
+    inventory_page_size: int | None = None,
     recent: bool = False,
     fetch_missing: bool = False,
     dry_run: bool = False,
     restart: bool = False,
     origin_interval: float = 1,
 ) -> dict[str, int | str | None]:
-    """One bounded run. The cursor is persisted only after a complete inventory page."""
+    """One bounded run. Persist the cursor after each processed inventory batch."""
     if limit < 1 or not math.isfinite(origin_interval) or origin_interval < 1:
         raise ValueError("image archive limit and origin interval must be positive")
     if fetch_missing and not (inventory or recent):
         raise ValueError("origin backfill requires the production inventory")
+    if inventory_page_size is not None and (
+        not inventory or not 1 <= inventory_page_size <= MAX_INVENTORY_PAGE_SIZE
+    ):
+        raise ValueError("invalid_image_inventory_page_size")
     origin = _server_base(server)
     directory = Path(data_dir)
     images = local_images(Path(db), directory, source)
@@ -284,27 +306,33 @@ def archive_images(
                 for digest, host in retry_rows:
                     upload(digest, host)
             if restart or checkpoint is None or cursor is not None:
-                for _ in range(max(1, (limit + 59) // 60)):
+                max_page_size = inventory_page_size or MAX_INVENTORY_PAGE_SIZE
+                for _ in range((limit + max_page_size - 1) // max_page_size):
                     remaining = limit - (counts.total() - counts["present_in_inventory"])
                     if remaining <= 0:
                         break
-                    page_size = min(60, remaining)
+                    page_size = inventory_page_size or min(max_page_size, remaining)
                     params: dict[str, int | str] = {"limit": page_size}
                     if cursor:
                         params["after"] = cursor
                     response = http.get(ARCHIVE_PATH, params=params)
                     if not response.is_success:
                         raise ValueError(f"image_archive_inventory_http_{response.status_code}")
-                    rows, next_after = _validate_inventory(response.json())
-                    if len(rows) > page_size or (
-                        next_after is not None and cursor is not None and next_after <= cursor
-                    ):
-                        raise ValueError("image_archive_cursor_did_not_advance")
+                    rows, next_after = _validate_inventory(
+                        response.json(), after=cursor, limit=page_size
+                    )
+                    processed = cursor
                     for row in rows:
                         if row["archived"]:
                             counts["present_in_inventory"] += 1
                         elif pending(row["hash"]):
+                            if remaining == 0:
+                                # The page may include more missing images than the batch budget.
+                                next_after = processed
+                                break
                             upload(row["hash"], row["host"])
+                            remaining -= 1
+                        processed = row["hash"]
                     cursor = next_after
                     stats["next_after"] = cursor
                     if not dry_run:

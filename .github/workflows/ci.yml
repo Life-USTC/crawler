@@ -24,9 +24,20 @@ jobs:
         with:
           repository: Life-USTC/server
           path: server
-      - name: Verify shared ingestion fixture
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: server/.bun-version
+      - name: Install locked server dependencies
+        working-directory: server
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Validate the crawler fixture against the server ingestion schema
+        working-directory: server
         run: |
-          python -c 'import json, pathlib; left=json.loads(pathlib.Path("crawler/tests/fixtures/ingestion_batch.json").read_text()); right=json.loads(pathlib.Path("server/tests/fixtures/publication-batch.json").read_text()); assert left == right'
+          bun -e '
+            import { publicationIngestionBatchRequestSchema } from "./src/lib/api/schemas/request-publication-ingestion-schemas";
+            const batch = await Bun.file("../crawler/tests/fixtures/ingestion_batch.json").json();
+            publicationIngestionBatchRequestSchema.parse(batch);
+          '
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

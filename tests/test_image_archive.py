@@ -3,6 +3,7 @@ import sqlite3
 from contextlib import closing
 
 import httpx
+import pytest
 
 from ustc_crawler.sync import image_archive
 
@@ -74,6 +75,73 @@ def test_image_archive_dry_run_and_resume(tmp_path, monkeypatch):
     assert image_archive.archive_images(**options)["present_in_inventory"] == 1
     assert not image_archive.archive_images(**options).get("archived")
     assert [method for method, _ in calls] == ["GET", "GET", "PUT", "GET"]
+
+
+def test_inventory_resumes_at_next_pending_image_on_terminal_page(tmp_path, monkeypatch):
+    keys = [digit * 64 for digit in "abcdef"]
+    rows = [
+        {"hash": key, "host": "news.example.test", "archived": index in {0, 2, 4}}
+        for index, key in enumerate(keys)
+    ]
+    requested_after = []
+    archived = []
+
+    def respond(request):
+        if request.method == "POST":
+            archived.append(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json={"status": "archived"})
+        assert request.url.params.get("limit") == "6"
+        after = request.url.params.get("after")
+        requested_after.append(after)
+        return httpx.Response(
+            200,
+            json={
+                "images": [row for row in rows if after is None or row["hash"] > after],
+                "nextAfter": None,
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        image_archive.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(image_archive, "local_images", lambda *_: {})
+    monkeypatch.setattr(image_archive.time, "sleep", lambda _: None)
+    options = dict(
+        db=str(tmp_path / "crawler.sqlite"),
+        data_dir=str(tmp_path),
+        server="https://life.example.test",
+        secret="fixture",
+        limit=2,
+        inventory=True,
+        inventory_page_size=6,
+        fetch_missing=True,
+    )
+    first = image_archive.archive_images(**options)
+    assert first == {
+        "status": "complete",
+        "next_after": keys[4],
+        "archived": 2,
+        "present_in_inventory": 3,
+    }
+    assert archived == [keys[1], keys[3]]
+    assert image_archive.archive_images(**options)["next_after"] is None
+    assert archived == [keys[1], keys[3], keys[5]]
+    assert image_archive.archive_images(**options) == {"status": "complete", "next_after": None}
+    assert requested_after == [None, keys[4]]
+
+
+def test_inventory_rejects_out_of_order_rows():
+    payload = {
+        "images": [
+            {"hash": char * 64, "archived": False, "host": "news.example.test"} for char in "ba"
+        ],
+        "nextAfter": None,
+    }
+    with pytest.raises(ValueError, match="image_archive_cursor_did_not_advance"):
+        image_archive._validate_inventory(payload, after=None, limit=2)
 
 
 def test_recent_registration_includes_images_without_local_files(tmp_path):
