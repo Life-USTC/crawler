@@ -95,17 +95,25 @@ def local_images(
         sql += " AND a.source_id = ?"
         args += (source,)
     sql += " GROUP BY m.url ORDER BY MAX(am.created_at) DESC, m.url" if previous is None else ")"
+    completed = {"archived", "already_archived"}
     images = {}
     with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as connection:
         for url, raw_path, size, sha256, content_type in connection.execute(sql, args):
             if content_type not in RASTER_TYPES or not HASH.fullmatch(sha256):
                 continue
             digest = hashlib.sha256(sanitize_text(url).strip().encode()).hexdigest()
-            if previous is not None and previous.get(digest, ("", 0))[0] in {
-                "archived",
-                "already_archived",
-            }:
-                continue
+            if previous is not None:
+                if previous.get(digest, ("", 0))[0] in completed:
+                    continue
+                if digest in images:
+                    # Legacy URL variants can normalize to the same archive key.
+                    # Use the original ordering to select the same file in that case.
+                    images.clear()
+                    return {
+                        key: image
+                        for key, image in local_images(db, data_dir, source).items()
+                        if previous.get(key, ("", 0))[0] not in completed
+                    }
             path = path_base / raw_path
             images[digest] = LocalImage(path, size, sha256, content_type, data_dir)
     return images

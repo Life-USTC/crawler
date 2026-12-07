@@ -127,6 +127,40 @@ def test_inventory_local_images_skip_completed_images_and_keep_retry_files(tmp_p
     }
 
 
+def test_inventory_local_images_keep_legacy_alias_selection(tmp_path):
+    db = tmp_path / "crawler.sqlite"
+    canonical = "https://news.example.test/photo.png"
+    legacy = "https://news.example.test/\ufeffphoto.png"
+    completed = "https://news.example.test/complete.png"
+    key = hashlib.sha256(canonical.encode()).hexdigest()
+    completed_key = hashlib.sha256(completed.encode()).hexdigest()
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript("""
+            CREATE TABLE articles(url, source_id, publication_type);
+            CREATE TABLE media(url PRIMARY KEY, local_path, size, sha256, mime_type, status);
+            CREATE TABLE article_media(article_url, image_url, created_at);
+            INSERT INTO articles VALUES ('news', 'selected', 'news');
+        """)
+        connection.executemany(
+            "INSERT INTO media VALUES (?,?,1,?,'image/png','ok')",
+            [
+                (canonical, "canonical.png", "a" * 64),
+                (legacy, "legacy.png", "b" * 64),
+                (completed, "completed.png", "c" * 64),
+            ],
+        )
+        connection.executemany(
+            "INSERT INTO article_media VALUES ('news',?,?)",
+            [(canonical, "2026-09-01"), (legacy, "2026-09-02"), (completed, "2026-09-03")],
+        )
+        connection.commit()
+
+    ordered = image_archive.local_images(db, tmp_path, "selected")
+    assert ordered[key].path.name == "canonical.png"
+    previous = {completed_key: ("archived", 0)}
+    assert image_archive.local_images(db, tmp_path, "selected", previous) == {key: ordered[key]}
+
+
 def test_inventory_resumes_at_next_pending_image_on_terminal_page(tmp_path, monkeypatch):
     keys = [digit * 64 for digit in "abcdef"]
     rows = [
