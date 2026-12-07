@@ -389,7 +389,7 @@ def build_parser() -> argparse.ArgumentParser:
     images.add_argument(
         "--origin-global-interval",
         type=float,
-        help="separate start interval across origin hosts when overlapping requests",
+        help="start interval across origin hosts (minimum 1s, or 0.85s with at least 2s per host)",
     )
     sync.add_argument(
         "--batch-size",

@@ -233,7 +233,8 @@ def archive_images(
     if origin_global_interval is not None and (
         not overlap_origins
         or not math.isfinite(origin_global_interval)
-        or origin_global_interval < 1
+        or origin_global_interval < 0.85
+        or (origin_global_interval < 1 and origin_interval < 2)
     ):
         raise ValueError("invalid_image_origin_global_interval")
     if inventory_page_size is not None and (
