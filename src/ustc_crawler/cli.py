@@ -376,6 +376,11 @@ def build_parser() -> argparse.ArgumentParser:
     images.add_argument("--dry-run", action="store_true")
     images.add_argument("--restart", action="store_true", help="start the inventory scan again")
     images.add_argument("--origin-interval", type=float, default=1)
+    images.add_argument(
+        "--overlap-origins",
+        action="store_true",
+        help="overlap two distinct origin hosts in inventory backfill",
+    )
     sync.add_argument(
         "--batch-size",
         type=int,
@@ -515,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run,
                 restart=args.restart,
                 origin_interval=args.origin_interval,
+                overlap_origins=args.overlap_origins,
             )
             print_archive_result(result)
             return 2 if result["status"] == "failed" or result.get("retry") else 0

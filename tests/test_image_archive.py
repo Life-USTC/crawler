@@ -1,8 +1,10 @@
 import hashlib
 import sqlite3
+import time
 from contextlib import closing
 from datetime import UTC, datetime
 from email.utils import format_datetime
+from threading import Event, Lock
 
 import httpx
 import pytest
@@ -209,6 +211,102 @@ def test_origin_retry_after_accepts_http_date_and_falls_back_on_invalid_header()
     deadline = format_datetime(datetime.fromtimestamp(now + 180, UTC), usegmt=True)
     assert image_archive._origin_retry_at(deadline, now) == now + 180
     assert image_archive._origin_retry_at("unavailable", now) == now + 60
+
+
+@pytest.mark.parametrize("connection_lost", [False, True])
+def test_overlapping_origins_preserve_pacing_cooldown_and_serial_fallback(
+    tmp_path, monkeypatch, connection_lost
+):
+    keys = [digit * 64 for digit in "abcde"]
+    hosts = [
+        "slow.example.test",
+        "old.example.test",
+        "SLOW.Example.Test.",
+        "redirect.example.test",
+        "ok.example.test",
+    ]
+    inventory_rows = [
+        {"hash": key, "host": host, "archived": False}
+        for key, host in zip(keys, hosts, strict=True)
+    ]
+    first_waiting = Event()
+    second_started = Event()
+    active: set[str] = set()
+    seen: list[tuple[str, float]] = []
+    serial: list[str] = []
+    lock = Lock()
+
+    def respond(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"images": inventory_rows, "nextAfter": None})
+        parts = request.url.path.split("/")
+        if parts[-1] != "same-host":
+            with lock:
+                assert not active
+                seen.append((parts[-1], time.monotonic()))
+                serial.append(parts[-1])
+            return httpx.Response(200, json={"status": "archived"})
+        key = parts[-2]
+        host = request.headers["X-Publication-Archive-Origin-Host"]
+        assert host == hosts[keys.index(key)].lower().rstrip(".")
+        with lock:
+            assert host not in active and len(active) < 2
+            active.add(host)
+            seen.append((key, time.monotonic()))
+        try:
+            if key == keys[0]:
+                first_waiting.set()
+                assert second_started.wait(5)
+                if connection_lost:
+                    raise httpx.ReadError("fixture connection lost", request=request)
+                return httpx.Response(429, headers={"Retry-After": "120"})
+            if key == keys[1]:
+                assert first_waiting.is_set() and hosts[0] in active
+                second_started.set()
+                return httpx.Response(404)
+            if key == keys[3]:
+                return httpx.Response(409)
+            assert key == keys[4]
+            return httpx.Response(200, json={"status": "archived"})
+        finally:
+            with lock:
+                active.remove(host)
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        image_archive.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(image_archive, "local_images", lambda *_: {})
+    result = image_archive.archive_images(
+        db=str(tmp_path / "source.sqlite"),
+        data_dir=str(tmp_path),
+        server="https://life.example.test",
+        secret="fixture",
+        limit=5,
+        inventory=True,
+        fetch_missing=True,
+        overlap_origins=True,
+    )
+    assert result == {
+        "status": "complete",
+        "next_after": None,
+        "archived": 3,
+        "retry": 2,
+        "same_host_requests": 4,
+        "serial_origin_fallbacks": 2,
+    }
+    assert set(serial) == {keys[1], keys[3]}
+    assert keys[2] not in {key for key, _ in seen}
+    assert all(second - first >= 0.99 for (_, first), (_, second) in zip(seen, seen[1:]))
+    with closing(sqlite3.connect(tmp_path / "image-archive.sqlite")) as db:
+        assert db.execute("SELECT cursor FROM checkpoint").fetchone() == (None,)
+        cooldown = db.execute("SELECT host,retry_at FROM origin_cooldown").fetchone()
+        assert cooldown[0] == hosts[0] and cooldown[1] > time.time()
+        assert db.execute("SELECT status FROM result WHERE hash=?", (keys[2],)).fetchone() == (
+            "retry",
+        )
 
 
 def test_bounded_inventory_preserves_the_full_scan_checkpoint(tmp_path, monkeypatch):
