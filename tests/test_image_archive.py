@@ -81,6 +81,52 @@ def test_image_archive_dry_run_and_resume(tmp_path, monkeypatch):
     assert [method for method, _ in calls] == ["GET", "GET", "PUT", "GET"]
 
 
+def test_inventory_local_images_skip_completed_images_and_keep_retry_files(tmp_path):
+    db = tmp_path / "crawler.sqlite"
+    labels = ("old", "retry", "recent", "other", "non_public")
+    urls = {label: f"https://news.example.test/{label}.png" for label in labels}
+    keys = {label: hashlib.sha256(url.encode()).hexdigest() for label, url in urls.items()}
+    with closing(sqlite3.connect(db)) as connection:
+        connection.executescript("""
+            CREATE TABLE articles(url, source_id, publication_type);
+            CREATE TABLE media(url PRIMARY KEY, local_path, size, sha256, mime_type, status);
+            CREATE TABLE article_media(article_url, image_url, created_at);
+            INSERT INTO articles VALUES ('news', 'selected', 'news');
+            INSERT INTO articles VALUES ('notice', 'other', 'notice');
+            INSERT INTO articles VALUES ('private', 'selected', 'other');
+        """)
+        connection.executemany(
+            "INSERT INTO media VALUES (?,?,1,?,'image/png','ok')",
+            [(url, f"{label}.png", "a" * 64) for label, url in urls.items()],
+        )
+        connection.executemany(
+            "INSERT INTO article_media VALUES (?,?,?)",
+            [
+                ("news", urls["old"], "2026-12-01"),
+                ("news", urls["retry"], "2026-12-02"),
+                ("news", urls["recent"], "2026-12-03"),
+                ("notice", urls["other"], "2026-12-04"),
+                ("private", urls["non_public"], "2026-12-05"),
+                ("notice", urls["retry"], "2026-12-06"),
+            ],
+        )
+        connection.commit()
+
+    previous = {
+        keys["old"]: ("archived", 0),
+        keys["recent"]: ("already_archived", 0),
+        keys["retry"]: ("retry", 1),
+    }
+    ordered = image_archive.local_images(db, tmp_path, "selected")
+    assert list(ordered) == [keys["recent"], keys["retry"], keys["old"]]
+    remaining = image_archive.local_images(db, tmp_path, "selected", previous)
+    assert remaining == {keys["retry"]: ordered[keys["retry"]]}
+    assert set(image_archive.local_images(db, tmp_path, None, previous)) == {
+        keys["retry"],
+        keys["other"],
+    }
+
+
 def test_inventory_resumes_at_next_pending_image_on_terminal_page(tmp_path, monkeypatch):
     keys = [digit * 64 for digit in "abcdef"]
     rows = [
