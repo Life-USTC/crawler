@@ -9,11 +9,13 @@ import re
 import sqlite3
 import time
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -177,12 +179,15 @@ def archive_images(
     dry_run: bool = False,
     restart: bool = False,
     origin_interval: float = 1,
+    overlap_origins: bool = False,
 ) -> dict[str, int | str | None]:
     """One bounded run. Persist the cursor after each processed inventory batch."""
     if limit < 1 or not math.isfinite(origin_interval) or origin_interval < 1:
         raise ValueError("image archive limit and origin interval must be positive")
     if fetch_missing and not (inventory or recent):
         raise ValueError("origin backfill requires the production inventory")
+    if overlap_origins and not (inventory and fetch_missing):
+        raise ValueError("invalid_image_origin_overlap_requires_fetching_inventory")
     if inventory_page_size is not None and (
         not inventory or not 1 <= inventory_page_size <= MAX_INVENTORY_PAGE_SIZE
     ):
@@ -239,6 +244,7 @@ def archive_images(
         ).fetchone()
         cursor = None if restart or checkpoint is None else checkpoint[0]
         stats = {"status": "dry_run" if dry_run else "complete", "next_after": cursor}
+        overlap_counts: Counter[str] = Counter()
         if restart and not dry_run:
             db_state.execute("DELETE FROM checkpoint WHERE server=?", (checkpoint_key,))
             db_state.commit()
@@ -262,6 +268,7 @@ def archive_images(
             previous[digest] = (result, retry_at)
 
         last_origin = 0.0
+        origin_start_lock = Lock()
         cooldowns = (
             {}
             if dry_run
@@ -273,55 +280,46 @@ def archive_images(
             )
         )
 
-        def upload(digest: str, host: str = "") -> None:
+        def origin_post(digest: str, same_host: str = "") -> httpx.Response:
             nonlocal last_origin
-            local = images.get(digest)
-            if dry_run:
-                counts["local" if local else "needs_origin"] += 1
-                return
-            body = local.verified_body() if local else None
-            if body is None and not (fetch_missing and host):
-                if not inventory:
-                    remember(digest, "retry", host)
-                counts["needs_origin"] += 1
-                return
-            host_key = host.lower().rstrip(".")
-            cooldown = cooldowns.get(host_key, 0)
-            if body is None and cooldown > time.time():
+            with origin_start_lock:
+                time.sleep(max(0, origin_interval - (time.monotonic() - last_origin)))
+                last_origin = time.monotonic()
+            path = f"{ARCHIVE_PATH}/{digest}"
+            if same_host:
+                return http.post(
+                    f"{path}/same-host", headers={"X-Publication-Archive-Origin-Host": same_host}
+                )
+            return http.post(path)
+
+        def in_cooldown(digest: str, host: str) -> bool:
+            cooldown = cooldowns.get(host.lower().rstrip("."), 0)
+            if cooldown > time.time():
                 remember(digest, "retry", host, retry_at=cooldown)
                 counts["retry"] += 1
-                return
-            try:
-                if body is not None and local is not None:
-                    response = http.put(
-                        f"{ARCHIVE_PATH}/{digest}",
-                        content=body,
-                        headers={
-                            "Content-Type": local.content_type,
-                            "X-Content-SHA256": local.sha256,
-                        },
-                    )
-                else:
-                    time.sleep(max(0, origin_interval - (time.monotonic() - last_origin)))
-                    last_origin = time.monotonic()
-                    response = http.post(f"{ARCHIVE_PATH}/{digest}")
-            except httpx.TransportError:
-                remember(digest, "retry", host)
-                counts["retry"] += 1
-                return
+                return True
+            return False
+
+        def pause_origin(host: str, retry_at: float) -> None:
+            host_key = host.lower().rstrip(".")
+            cooldowns[host_key] = retry_at
+            db_state.execute(
+                "INSERT OR REPLACE INTO origin_cooldown VALUES (?,?,?)",
+                (origin, host_key, retry_at),
+            )
+
+        def record_response(
+            digest: str, host: str, response: httpx.Response, *, local_upload: bool = False
+        ) -> None:
             if (
                 response.status_code in {401, 403}
                 or 300 <= response.status_code < 400
-                or (response.status_code == 429 and body is not None)
+                or (response.status_code == 429 and local_upload)
             ):
                 raise ValueError(f"image_archive_http_{response.status_code}")
             if response.status_code == 429:
                 retry_at = _origin_retry_at(response.headers.get("Retry-After"), time.time())
-                cooldowns[host_key] = retry_at
-                db_state.execute(
-                    "INSERT OR REPLACE INTO origin_cooldown VALUES (?,?,?)",
-                    (origin, host_key, retry_at),
-                )
+                pause_origin(host, retry_at)
             if response.status_code == 404:
                 result = "not_published"
             elif response.status_code in {400, 422}:
@@ -336,6 +334,85 @@ def archive_images(
             remember(digest, result, host)
             counts[result] += 1
 
+        def upload(digest: str, host: str = "") -> None:
+            local = images.get(digest)
+            if dry_run:
+                counts["local" if local else "needs_origin"] += 1
+                return
+            body = local.verified_body() if local else None
+            if body is None and not (fetch_missing and host):
+                if not inventory:
+                    remember(digest, "retry", host)
+                counts["needs_origin"] += 1
+                return
+            if body is None and in_cooldown(digest, host):
+                return
+            try:
+                if body is not None and local is not None:
+                    response = http.put(
+                        f"{ARCHIVE_PATH}/{digest}",
+                        content=body,
+                        headers={
+                            "Content-Type": local.content_type,
+                            "X-Content-SHA256": local.sha256,
+                        },
+                    )
+                else:
+                    response = origin_post(digest)
+            except httpx.TransportError:
+                remember(digest, "retry", host)
+                counts["retry"] += 1
+                return
+            record_response(digest, host, response, local_upload=body is not None)
+
+        def upload_inventory_jobs(jobs: list[tuple[str, str]]) -> None:
+            if not overlap_origins or dry_run or len(jobs) < 2:
+                for digest, host in jobs:
+                    upload(digest, host)
+                return
+
+            in_flight: dict[Future[httpx.Response], tuple[str, str]] = {}
+            serial_jobs: list[tuple[str, str]] = []
+
+            def drain() -> None:
+                done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                for future in done:
+                    digest, host = in_flight.pop(future)
+                    try:
+                        response = future.result()
+                    except httpx.TransportError:
+                        # The Worker may still be fetching after a connection failure.
+                        pause_origin(host, time.time() + ORIGIN_COOLDOWN_SECONDS)
+                        remember(digest, "retry", host)
+                        counts["retry"] += 1
+                        continue
+                    if response.status_code in {404, 405, 409}:
+                        # Older deployments can lack the same-host route.
+                        serial_jobs.append((digest, host))
+                        overlap_counts["serial_origin_fallbacks"] += 1
+                    else:
+                        record_response(digest, host, response)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                for digest, host in jobs:
+                    host = host.lower().rstrip(".")
+                    if digest in images or not host:
+                        serial_jobs.append((digest, host))
+                        continue
+                    while len(in_flight) == 2 or any(
+                        active_host == host for _, active_host in in_flight.values()
+                    ):
+                        drain()
+                    if not in_cooldown(digest, host):
+                        in_flight[executor.submit(origin_post, digest, host)] = (digest, host)
+                        overlap_counts["same_host_requests"] += 1
+                while in_flight:
+                    drain()
+
+            # A local miss or an allowed cross-host redirect can use any registered origin.
+            for digest, host in serial_jobs:
+                upload(digest, host)
+
         if not inventory:
             candidates = recent_registered_images(Path(db)) if recent else dict.fromkeys(images, "")
             for digest, host in candidates.items():
@@ -344,6 +421,8 @@ def archive_images(
                 if pending(digest):
                     upload(digest, host)
         else:
+            if overlap_origins and not dry_run:
+                overlap_counts.update(same_host_requests=0, serial_origin_fallbacks=0)
             if fetch_missing:
                 retry_rows = db_state.execute(
                     "SELECT hash,host FROM result WHERE server=? AND status='retry' "
@@ -351,8 +430,7 @@ def archive_images(
                     "ORDER BY retry_at LIMIT ?",
                     (origin, time.time(), inventory_through, inventory_through, limit),
                 ).fetchall()
-                for digest, host in retry_rows:
-                    upload(digest, host)
+                upload_inventory_jobs(retry_rows)
             if restart or checkpoint is None or cursor is not None:
                 max_page_size = inventory_page_size or MAX_INVENTORY_PAGE_SIZE
                 for _ in range((limit + max_page_size - 1) // max_page_size):
@@ -370,6 +448,7 @@ def archive_images(
                         response.json(), after=cursor, limit=page_size
                     )
                     processed = cursor
+                    jobs = []
                     for row in rows:
                         if inventory_through is not None and row["hash"] > inventory_through:
                             next_after = None
@@ -381,9 +460,10 @@ def archive_images(
                                 # The page may include more missing images than the batch budget.
                                 next_after = processed
                                 break
-                            upload(row["hash"], row["host"])
+                            jobs.append((row["hash"], row["host"]))
                             remaining -= 1
                         processed = row["hash"]
+                    upload_inventory_jobs(jobs)
                     if (
                         inventory_through is not None
                         and next_after is not None
@@ -400,7 +480,7 @@ def archive_images(
                         db_state.commit()
                     if cursor is None:
                         break
-        return {**stats, **counts}
+        return {**stats, **counts, **overlap_counts}
 
 
 def run_archive_command(**options: Any) -> dict[str, int | str | None]:
