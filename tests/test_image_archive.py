@@ -272,8 +272,8 @@ def test_overlapping_origins_preserve_pacing_cooldown_and_serial_fallback(
     keys = [digit * 64 for digit in "abcde"]
     hosts = [
         "slow.example.test",
-        "old.example.test",
         "SLOW.Example.Test.",
+        "old.example.test",
         "redirect.example.test",
         "ok.example.test",
     ]
@@ -312,7 +312,7 @@ def test_overlapping_origins_preserve_pacing_cooldown_and_serial_fallback(
                 if connection_lost:
                     raise httpx.ReadError("fixture connection lost", request=request)
                 return httpx.Response(429, headers={"Retry-After": "120"})
-            if key == keys[1]:
+            if key == keys[2]:
                 assert first_waiting.is_set() and hosts[0] in active
                 second_started.set()
                 return httpx.Response(404)
@@ -349,14 +349,14 @@ def test_overlapping_origins_preserve_pacing_cooldown_and_serial_fallback(
         "same_host_requests": 4,
         "serial_origin_fallbacks": 2,
     }
-    assert set(serial) == {keys[1], keys[3]}
-    assert keys[2] not in {key for key, _ in seen}
+    assert set(serial) == {keys[2], keys[3]}
+    assert keys[1] not in {key for key, _ in seen}
     assert all(second - first >= 0.99 for (_, first), (_, second) in zip(seen, seen[1:]))
     with closing(sqlite3.connect(tmp_path / "image-archive.sqlite")) as db:
         assert db.execute("SELECT cursor FROM checkpoint").fetchone() == (None,)
         cooldown = db.execute("SELECT host,retry_at FROM origin_cooldown").fetchone()
         assert cooldown[0] == hosts[0] and cooldown[1] > time.time()
-        assert db.execute("SELECT status FROM result WHERE hash=?", (keys[2],)).fetchone() == (
+        assert db.execute("SELECT status FROM result WHERE hash=?", (keys[1],)).fetchone() == (
             "retry",
         )
 
