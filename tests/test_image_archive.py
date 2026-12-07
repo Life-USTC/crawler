@@ -213,6 +213,58 @@ def test_origin_retry_after_accepts_http_date_and_falls_back_on_invalid_header()
     assert image_archive._origin_retry_at("unavailable", now) == now + 60
 
 
+def test_distinct_origin_pacing_preserves_host_and_unrestricted_gaps(monkeypatch):
+    now = 100.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(image_archive.time, "monotonic", lambda: now)
+    monkeypatch.setattr(image_archive.time, "sleep", advance)
+    pacer = image_archive._OriginRequestPacer(2, 1.5)
+
+    pacer.start("a.example.test")
+    assert now == 100
+    advance(0.25)
+    pacer.finish("a.example.test")
+    pacer.start("b.example.test")
+    assert now == 101.5
+    advance(0.25)
+    pacer.finish("b.example.test")
+    pacer.start("b.example.test")
+    assert now == 103.5
+    advance(0.5)
+    pacer.finish("b.example.test")
+
+    pacer.start("")
+    assert now == 106
+    advance(0.75)
+    pacer.finish("")
+    pacer.start("a.example.test")
+    assert now == 108.75
+
+
+@pytest.mark.parametrize("global_interval,expected_interval", [(None, 2), (2, 2), (3, 3)])
+def test_default_or_slower_global_pacing_uses_start_times(
+    monkeypatch, global_interval, expected_interval
+):
+    now = 100.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(image_archive.time, "monotonic", lambda: now)
+    monkeypatch.setattr(image_archive.time, "sleep", advance)
+    pacer = image_archive._OriginRequestPacer(2, global_interval)
+    pacer.start("")
+    advance(1)
+    pacer.finish("")
+    pacer.start("example.test")
+    assert now == 100 + expected_interval
+
+
 @pytest.mark.parametrize("connection_lost", [False, True])
 def test_overlapping_origins_preserve_pacing_cooldown_and_serial_fallback(
     tmp_path, monkeypatch, connection_lost
