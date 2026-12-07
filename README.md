@@ -255,3 +255,6 @@ uv run ustc-crawler archive-images --inventory --limit 600
 
 已归档图片较多时，可用 `--inventory-page-size 40 --limit 20` 每页检查 40 项，
 单批仍最多处理 20 张待归档图片。达到上限时会从本批最后一项已处理的记录续跑。
+
+补扫历史清单的开头时，可用 `--inventory-through <图片哈希>` 指定最后一项。
+补扫按这个上界保存独立游标，和完整清单的扫描共用图片处理记录及同步锁。

@@ -152,6 +152,7 @@ def archive_images(
     source: str | None = None,
     inventory: bool = False,
     inventory_page_size: int | None = None,
+    inventory_through: str | None = None,
     recent: bool = False,
     fetch_missing: bool = False,
     dry_run: bool = False,
@@ -167,7 +168,12 @@ def archive_images(
         not inventory or not 1 <= inventory_page_size <= MAX_INVENTORY_PAGE_SIZE
     ):
         raise ValueError("invalid_image_inventory_page_size")
+    if inventory_through is not None and (not inventory or not HASH.fullmatch(inventory_through)):
+        raise ValueError("invalid_image_inventory_bound")
     origin = _server_base(server)
+    checkpoint_key = (
+        f"{origin}#inventory-through={inventory_through}" if inventory_through else origin
+    )
     directory = Path(data_dir)
     images = local_images(Path(db), directory, source)
     counts: Counter[str] = Counter()
@@ -206,12 +212,12 @@ def archive_images(
             )
         }
         checkpoint = db_state.execute(
-            "SELECT cursor FROM checkpoint WHERE server=?", (origin,)
+            "SELECT cursor FROM checkpoint WHERE server=?", (checkpoint_key,)
         ).fetchone()
         cursor = None if restart or checkpoint is None else checkpoint[0]
         stats = {"status": "dry_run" if dry_run else "complete", "next_after": cursor}
         if restart and not dry_run:
-            db_state.execute("DELETE FROM checkpoint WHERE server=?", (origin,))
+            db_state.execute("DELETE FROM checkpoint WHERE server=?", (checkpoint_key,))
             db_state.commit()
 
         def pending(digest: str) -> bool:
@@ -300,8 +306,9 @@ def archive_images(
             if fetch_missing:
                 retry_rows = db_state.execute(
                     "SELECT hash,host FROM result WHERE server=? AND status='retry' "
-                    "AND host<>'' AND retry_at<=? ORDER BY retry_at LIMIT ?",
-                    (origin, time.time(), limit),
+                    "AND host<>'' AND retry_at<=? AND (? IS NULL OR hash<=?) "
+                    "ORDER BY retry_at LIMIT ?",
+                    (origin, time.time(), inventory_through, inventory_through, limit),
                 ).fetchall()
                 for digest, host in retry_rows:
                     upload(digest, host)
@@ -323,6 +330,9 @@ def archive_images(
                     )
                     processed = cursor
                     for row in rows:
+                        if inventory_through is not None and row["hash"] > inventory_through:
+                            next_after = None
+                            break
                         if row["archived"]:
                             counts["present_in_inventory"] += 1
                         elif pending(row["hash"]):
@@ -333,11 +343,18 @@ def archive_images(
                             upload(row["hash"], row["host"])
                             remaining -= 1
                         processed = row["hash"]
+                    if (
+                        inventory_through is not None
+                        and next_after is not None
+                        and next_after >= inventory_through
+                    ):
+                        next_after = None
                     cursor = next_after
                     stats["next_after"] = cursor
                     if not dry_run:
                         db_state.execute(
-                            "INSERT OR REPLACE INTO checkpoint VALUES (?,?)", (origin, cursor)
+                            "INSERT OR REPLACE INTO checkpoint VALUES (?,?)",
+                            (checkpoint_key, cursor),
                         )
                         db_state.commit()
                     if cursor is None:

@@ -144,6 +144,75 @@ def test_inventory_rejects_out_of_order_rows():
         image_archive._validate_inventory(payload, after=None, limit=2)
 
 
+def test_bounded_inventory_preserves_the_full_scan_checkpoint(tmp_path, monkeypatch):
+    origin = "https://life.example.test"
+    keys = [char * 64 for char in "abcdef"]
+    host = "news.example.test"
+    posts = []
+    queries = []
+
+    def respond(request):
+        if request.method == "POST":
+            posts.append(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json={"status": "archived"})
+        after = request.url.params.get("after")
+        queries.append(after)
+        return httpx.Response(
+            200,
+            json={
+                "images": [
+                    {"hash": key, "host": host, "archived": False}
+                    for key in keys
+                    if after is None or key > after
+                ],
+                "nextAfter": None,
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        image_archive.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(image_archive, "local_images", lambda *_: {})
+    monkeypatch.setattr(image_archive.time, "sleep", lambda _: None)
+    options = dict(
+        db=str(tmp_path / "source.sqlite"),
+        data_dir=str(tmp_path),
+        server=origin,
+        secret="fixture",
+        limit=2,
+    )
+    image_archive.archive_images(**options)
+    state = tmp_path / "image-archive.sqlite"
+    with closing(sqlite3.connect(state)) as db:
+        with db:
+            db.execute("INSERT INTO checkpoint VALUES (?,?)", (origin, keys[4]))
+            db.executemany(
+                "INSERT INTO result VALUES (?,?,'retry',0,?)",
+                [(origin, key, host) for key in (keys[1], keys[5])],
+            )
+    bounded = dict(
+        inventory=True, inventory_page_size=6, fetch_missing=True, inventory_through=keys[3]
+    )
+    assert image_archive.archive_images(**options, **bounded)["next_after"] == keys[1]
+    assert image_archive.archive_images(**options, **bounded)["next_after"] is None
+    assert image_archive.archive_images(**options, **bounded) == {
+        "status": "complete",
+        "next_after": None,
+    }
+    assert queries == [None, keys[1]]
+    assert posts == [keys[i] for i in (1, 0, 2, 3)]
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute("SELECT cursor FROM checkpoint WHERE server=?", (origin,)).fetchone() == (
+            keys[4],
+        )
+        assert db.execute("SELECT status FROM result WHERE hash=?", (keys[5],)).fetchone() == (
+            "retry",
+        )
+
+
 def test_recent_registration_includes_images_without_local_files(tmp_path):
     import json
     from datetime import UTC, datetime
