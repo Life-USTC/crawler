@@ -1,6 +1,8 @@
 import hashlib
 import sqlite3
 from contextlib import closing
+from datetime import UTC, datetime
+from email.utils import format_datetime
 
 import httpx
 import pytest
@@ -142,6 +144,71 @@ def test_inventory_rejects_out_of_order_rows():
     }
     with pytest.raises(ValueError, match="image_archive_cursor_did_not_advance"):
         image_archive._validate_inventory(payload, after=None, limit=2)
+
+
+def test_origin_backoff_persists_across_inventory_batches(tmp_path, monkeypatch):
+    keys = [char * 64 for char in "abcde"]
+    hosts = ["slow.example.test", "other.example.test"] * 2 + ["slow.example.test"]
+    posted = []
+    now = 1_800_000_000
+
+    def respond(request):
+        if request.method == "POST":
+            key = request.url.path.rsplit("/", 1)[-1]
+            posted.append(key)
+            if key == keys[0]:
+                return httpx.Response(429, headers={"Retry-After": "120"})
+            return httpx.Response(200, json={"status": "archived"})
+        after = request.url.params.get("after")
+        limit = int(request.url.params["limit"])
+        keys_and_hosts = [(key, host) for key, host in zip(keys, hosts) if not after or key > after]
+        page = keys_and_hosts[:limit]
+        return httpx.Response(
+            200,
+            json={
+                "images": [{"hash": key, "host": host, "archived": False} for key, host in page],
+                "nextAfter": page[-1][0] if len(keys_and_hosts) > limit else None,
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        image_archive.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(image_archive, "local_images", lambda *_: {})
+    monkeypatch.setattr(image_archive.time, "sleep", lambda _: None)
+    monkeypatch.setattr(image_archive.time, "time", lambda: now)
+    options = dict(
+        db=str(tmp_path / "source.sqlite"),
+        data_dir=str(tmp_path),
+        server="https://life.example.test",
+        secret="fixture",
+        limit=2,
+        inventory=True,
+        fetch_missing=True,
+    )
+    assert image_archive.archive_images(**options)["retry"] == 1
+    assert posted == keys[:2]
+    now += 60
+    second = image_archive.archive_images(**options)
+    assert second["retry"] == 1
+    assert second["archived"] == 1
+    assert second["next_after"] == keys[3]
+    assert posted == [keys[i] for i in (0, 1, 3)]
+    now += 61
+    third = image_archive.archive_images(**options)
+    assert third["archived"] == 2
+    assert third["next_after"] is None
+    assert posted == [keys[i] for i in (0, 1, 3, 2, 4)]
+
+
+def test_origin_retry_after_accepts_http_date_and_falls_back_on_invalid_header():
+    now = 1_800_000_000
+    deadline = format_datetime(datetime.fromtimestamp(now + 180, UTC), usegmt=True)
+    assert image_archive._origin_retry_at(deadline, now) == now + 180
+    assert image_archive._origin_retry_at("unavailable", now) == now + 60
 
 
 def test_bounded_inventory_preserves_the_full_scan_checkpoint(tmp_path, monkeypatch):
