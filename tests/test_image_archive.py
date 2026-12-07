@@ -361,7 +361,10 @@ def test_overlapping_origins_preserve_pacing_cooldown_and_serial_fallback(
         )
 
 
-def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(tmp_path, monkeypatch):
+@pytest.mark.parametrize("global_interval", [1, 0.85])
+def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(
+    tmp_path, monkeypatch, global_interval
+):
     keys = [digit * 64 for digit in "abcde"]
     hosts = [
         "a.example.test",
@@ -378,6 +381,7 @@ def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(tmp_path, 
     active = set()
     serial = []
     started = []
+    finished = []
     lock = Lock()
 
     def respond(request):
@@ -387,6 +391,7 @@ def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(tmp_path, 
         if parts[-1] != "same-host":
             with lock:
                 assert not active
+                assert time.monotonic() - max(finished) >= 1.99
                 serial.append(parts[-1])
             return httpx.Response(200, json={"status": "archived"})
         key = parts[-2]
@@ -405,6 +410,7 @@ def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(tmp_path, 
         finally:
             with lock:
                 active.remove(host)
+                finished.append(time.monotonic())
 
     client = httpx.Client
     monkeypatch.setattr(
@@ -423,7 +429,7 @@ def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(tmp_path, 
         fetch_missing=True,
         overlap_origins=True,
         origin_interval=2,
-        origin_global_interval=1,
+        origin_global_interval=global_interval,
         origin_concurrency=3,
     )
     assert result == {
@@ -434,9 +440,28 @@ def test_third_origin_slot_retains_host_exclusion_and_serial_fallback(tmp_path, 
         "serial_origin_fallbacks": 1,
     }
     assert serial == [keys[2]]
-    assert all(right[1] - left[1] >= 0.99 for left, right in zip(started, started[1:]))
+    assert all(
+        right[1] - left[1] >= global_interval - 0.01 for left, right in zip(started, started[1:])
+    )
     repeated = [when for host, when in started if host == hosts[2]]
     assert repeated[1] - repeated[0] >= 1.99
+
+
+@pytest.mark.parametrize(("host_interval", "global_interval"), [(2, 0.84), (1.99, 0.85)])
+def test_rejects_unsupported_subsecond_origin_pacing(tmp_path, host_interval, global_interval):
+    with pytest.raises(ValueError, match="invalid_image_origin_global_interval"):
+        image_archive.archive_images(
+            db=str(tmp_path / "source.sqlite"),
+            data_dir=str(tmp_path),
+            server="https://life.example.test",
+            secret="fixture",
+            limit=5,
+            inventory=True,
+            fetch_missing=True,
+            overlap_origins=True,
+            origin_interval=host_interval,
+            origin_global_interval=global_interval,
+        )
 
 
 def test_bounded_inventory_preserves_the_full_scan_checkpoint(tmp_path, monkeypatch):
