@@ -251,7 +251,8 @@ uv run ustc-crawler archive-images --inventory --limit 600
 `data/image-archive.sqlite` 记录结果与已完成页的游标。第一轮只上传可验证的本地文件。
 需要补抓原图时，使用 `--inventory --restart --fetch-missing` 开始第二轮，之后去掉
 `--restart` 续跑。`--origin-interval` 可设置两次回源尝试之间的最小秒数，默认 1。
-网络失败会留下重试记录。dry run 不会下载原图或写入 R2。
+网络失败会留下重试记录。带有已知源站的未发布记录也会在等待期满后回查，以补录重新公开的图片。
+dry run 不会下载原图或写入 R2。
 源站返回 429 时，同一源站会根据 `Retry-After` 跨批次延后回源。
 缺少有效等待时间时使用 60 秒。
 
