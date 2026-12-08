@@ -526,8 +526,10 @@ def archive_images(
             if overlap_origins and not dry_run:
                 overlap_counts.update(same_host_requests=0, serial_origin_fallbacks=0)
             if fetch_missing:
+                # A publication can become public again behind the saved cursor.
                 retry_rows = db_state.execute(
-                    "SELECT hash,host FROM result WHERE server=? AND status='retry' "
+                    "SELECT hash,host FROM result WHERE server=? "
+                    "AND status IN ('retry','not_published') "
                     "AND host<>'' AND retry_at<=? AND (? IS NULL OR hash<=?) "
                     "ORDER BY retry_at LIMIT ?",
                     (origin, time.time(), inventory_through, inventory_through, limit),

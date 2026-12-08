@@ -286,6 +286,87 @@ def test_origin_backoff_persists_across_inventory_batches(tmp_path, monkeypatch)
     assert posted == [keys[i] for i in (0, 1, 3, 2, 4)]
 
 
+def test_inventory_rechecks_republished_image_behind_cursor(tmp_path, monkeypatch):
+    origin = "https://life.example.test"
+    host = "news.example.test"
+    old_key, following_key = ("a" * 64, "b" * 64)
+    hostless_key = "0" * 64
+    now = 1_800_000_000
+    posts = []
+    cursors = []
+
+    def respond(request):
+        if request.method == "POST":
+            key = request.url.path.rsplit("/", 1)[-1]
+            assert key == old_key
+            posts.append(key)
+            if len(posts) == 1:
+                return httpx.Response(404)
+            return httpx.Response(200, json={"status": "archived"})
+        after = request.url.params.get("after")
+        cursors.append(after)
+        if after is None:
+            return httpx.Response(
+                200,
+                json={
+                    "images": [{"hash": old_key, "host": host, "archived": False}],
+                    "nextAfter": old_key,
+                },
+            )
+        assert after == old_key
+        return httpx.Response(
+            200,
+            json={
+                "images": [{"hash": following_key, "host": host, "archived": True}],
+                "nextAfter": None,
+            },
+        )
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        image_archive.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(image_archive, "local_images", lambda *_: {})
+    monkeypatch.setattr(image_archive.time, "time", lambda: now)
+    options = dict(
+        db=str(tmp_path / "source.sqlite"),
+        data_dir=str(tmp_path),
+        server=origin,
+        secret="fixture",
+        limit=1,
+        inventory=True,
+        fetch_missing=True,
+    )
+    first = image_archive.archive_images(**options)
+    assert first["not_published"] == 1
+    assert first["next_after"] == old_key
+
+    state = tmp_path / "image-archive.sqlite"
+    with closing(sqlite3.connect(state)) as db, db:
+        db.execute(
+            "INSERT INTO result VALUES (?,?,'not_published',0,'')",
+            (origin, hostless_key),
+        )
+    now += image_archive.RETRY_SECONDS - 1
+    second = image_archive.archive_images(**options)
+    assert second["present_in_inventory"] == 1
+    assert second["next_after"] is None
+    assert posts == [old_key]
+
+    now += 1
+    assert image_archive.archive_images(**options).get("archived") == 1
+    assert image_archive.archive_images(**options) == {"status": "complete", "next_after": None}
+    assert posts == [old_key, old_key]
+    assert cursors == [None, old_key]
+    with closing(sqlite3.connect(state)) as db:
+        assert db.execute(
+            "SELECT status,retry_at,host FROM result WHERE hash=?",
+            (hostless_key,),
+        ).fetchone() == ("not_published", 0, "")
+
+
 def test_origin_retry_after_accepts_http_date_and_falls_back_on_invalid_header():
     now = 1_800_000_000
     deadline = format_datetime(datetime.fromtimestamp(now + 180, UTC), usegmt=True)
