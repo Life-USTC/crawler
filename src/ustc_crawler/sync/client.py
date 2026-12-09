@@ -475,7 +475,7 @@ class IngestionSyncClient:
                 if interrupted
                 or int(summary["failed"])
                 or int(summary["failed_events"])
-                or int(summary["failed_backlog"])
+                or int(summary["pending"])
                 else "healthy"
             )
             self._finish_run(
