@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 
 from alembic import command
 
-ALEMBIC_HEAD = "0006_sync_revision_policy"
+ALEMBIC_HEAD = "0007_sync_outbox_batch_index"
 
 
 def _config(database_path: Path) -> Config:

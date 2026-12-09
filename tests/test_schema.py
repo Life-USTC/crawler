@@ -38,9 +38,40 @@ class SchemaIndexTests(unittest.TestCase):
         self.assertIn("media_article_url_idx", indexes)
         self.assertIn("article_media_image_idx", indexes)
         self.assertIn("sync_batches_status_idx", indexes)
+        self.assertIn("sync_outbox_batch_idx", indexes)
         self.assertIn("failures_url_idx", indexes)
         self.assertIn("revision_policy", columns)
         self.assertEqual(default, ("'observedAt'",))
+
+    def test_upgrade_indexes_existing_outbox_batch_lookups(self) -> None:
+        with TemporaryDirectory() as temp:
+            db_path = Path(temp) / "crawler.sqlite"
+            store = Store(db_path, Path(temp) / "data")
+            store.close()
+            connection = sqlite3.connect(db_path)
+            try:
+                connection.execute("DROP INDEX IF EXISTS sync_outbox_batch_idx")
+                connection.execute(
+                    "UPDATE alembic_version SET version_num='0006_sync_revision_policy'"
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+            upgrade_database(db_path)
+            connection = sqlite3.connect(db_path)
+            try:
+                plan = connection.execute(
+                    "EXPLAIN QUERY PLAN SELECT * FROM sync_outbox WHERE batch_id = ?",
+                    ("existing-batch",),
+                ).fetchall()
+            finally:
+                connection.close()
+
+        self.assertTrue(
+            any("SEARCH sync_outbox USING INDEX sync_outbox_batch_idx" in row[3] for row in plan),
+            plan,
+        )
 
     def test_frontier_pending_index_is_partial(self) -> None:
         with TemporaryDirectory() as temp:
