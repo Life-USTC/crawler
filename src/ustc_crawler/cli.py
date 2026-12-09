@@ -365,8 +365,12 @@ def build_parser() -> argparse.ArgumentParser:
     _sync_storage_args(images)
     images.add_argument("--limit", type=int, default=60)
     images.add_argument("--source", help="select one local crawler source")
-    images.add_argument(
+    archive_selection = images.add_mutually_exclusive_group()
+    archive_selection.add_argument(
         "--inventory", action="store_true", help="scan current public production images"
+    )
+    archive_selection.add_argument(
+        "--retry-only", action="store_true", help="retry due transient archive failures"
     )
     images.add_argument(
         "--inventory-page-size",
@@ -531,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 source=args.source,
                 inventory=args.inventory,
+                retry_only=args.retry_only,
                 inventory_page_size=args.inventory_page_size,
                 inventory_through=args.inventory_through,
                 fetch_missing=args.fetch_missing,
