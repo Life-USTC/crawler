@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,6 +44,8 @@ MIN_DUPLICATE_BODY_BYTES = 2048
 # content hash within their source, catching the same article republished
 # under multiple columns with distinct URLs and page chrome.
 MIN_DEDUP_BODY_TEXT_CHARS = 200
+SECONDARY_CRAWL_INTERVAL_SECONDS = 24 * 60 * 60
+DISCOVERY_CRAWL_INTERVAL_SECONDS = 7 * SECONDARY_CRAWL_INTERVAL_SECONDS
 
 
 def _parse_since(value: str) -> datetime | None:
@@ -104,6 +107,7 @@ class CrawlOptions:
     incremental: bool = False
     source_ids: list[str] = field(default_factory=list)
     failure_report: str = ""
+    secondary_sources: int = 0
 
 
 def _decode(body: bytes, headers: dict[str, str]) -> str:
@@ -208,10 +212,12 @@ class AsyncCrawler:
         self.store.close()
 
     def prepare(self) -> None:
+        secondary = self.options.secondary_sources
         sources, directory_url = load_config(
-            self.options.config_path, include_supplemental=self.options.include_supplemental
+            self.options.config_path,
+            include_supplemental=self.options.include_supplemental or bool(secondary),
         )
-        if self.options.include_units:
+        if self.options.include_units or secondary:
             units_file = Path(self.options.units_path)
             if not units_file.exists():
                 discover_units(directory_url, units_file)
@@ -219,15 +225,41 @@ class AsyncCrawler:
         eligible_sources = {
             source.id: source
             for source in sources
-            if not source.discovery_only or self.options.include_supplemental
+            if not source.discovery_only or self.options.include_supplemental or secondary
         }
         selected = set(self.options.source_ids) if self.options.source_ids else set()
         self.configured_sources = eligible_sources
-        self.sources = {
-            source_id: source
-            for source_id, source in eligible_sources.items()
-            if not selected or source_id in selected
-        }
+        if secondary:
+            primary, _ = load_config(self.options.config_path)
+            primary_ids = {source.id for source in primary if not source.discovery_only}
+            now = time.time()
+            due = []
+            for source in eligible_sources.values():
+                if source.id in primary_ids:
+                    continue
+                seeds = [normalize_url(seed) for seed in source.seed_urls if seed]
+                owned_seeds = [seed for seed in seeds if self._source_for_url(seed) == source]
+                if not owned_seeds:
+                    continue
+                last_attempt = self.store.last_seed_attempt(source.id, owned_seeds)
+                interval = (
+                    DISCOVERY_CRAWL_INTERVAL_SECONDS
+                    if source.discovery_only
+                    else SECONDARY_CRAWL_INTERVAL_SECONDS
+                )
+                if now - last_attempt >= interval:
+                    due.append((last_attempt, source.id))
+            self.sources = {
+                source_id: eligible_sources[source_id] for _, source_id in sorted(due)[:secondary]
+            }
+            if not self.sources:
+                return
+        else:
+            self.sources = {
+                source_id: source
+                for source_id, source in eligible_sources.items()
+                if not selected or source_id in selected
+            }
         source_config_revision = hashlib.sha256(
             json.dumps(
                 [
@@ -793,11 +825,20 @@ class AsyncCrawler:
             finally:
                 self.queue.task_done()
 
-    async def run(self) -> dict[str, int]:
+    async def run(self) -> dict[str, int | list[str]]:
         workers: list[asyncio.Task[None]] = []
         completed = False
         try:
             self.prepare()
+            if not self.sync_run_started:
+                completed = True
+                return {
+                    "processed": 0,
+                    "articles": 0,
+                    "media": 0,
+                    "errors": 0,
+                    "secondary_sources": [],
+                }
             await self._seed_queue()
             workers = [
                 asyncio.create_task(self._worker()) for _ in range(max(1, self.options.concurrency))
@@ -806,7 +847,7 @@ class AsyncCrawler:
             for _ in workers:
                 await self.queue.put(self._stop_item)
             await asyncio.gather(*workers)
-            result = {
+            result: dict[str, int | list[str]] = {
                 "processed": self.processed,
                 "articles": self.articles,
                 "media": self.media,
@@ -814,6 +855,8 @@ class AsyncCrawler:
                 "expected_unavailable_pages": self.failure_diagnostics.expected_sources.total(),
                 **self.store.stats(),
             }
+            if self.options.secondary_sources:
+                result["secondary_sources"] = list(self.sources)
             self.store.finish_sync_run(
                 self.sync_run_id,
                 status="completed",
@@ -845,10 +888,10 @@ class AsyncCrawler:
             self.failure_diagnostics.summary(completed=completed)
 
 
-def run_crawl(options: CrawlOptions) -> dict[str, int]:
+def run_crawl(options: CrawlOptions) -> dict[str, int | list[str]]:
     crawler = AsyncCrawler(options)
 
-    async def runner() -> dict[str, int]:
+    async def runner() -> dict[str, int | list[str]]:
         try:
             return await crawler.run()
         finally:
