@@ -383,17 +383,18 @@ jobs:
             *) echo "::error::Crawl did not complete: ${CRAWL_EXIT:-unavailable}"; result=1 ;;
           esac
           if [ "$FAILED" != 0 ]; then
-            echo "::warning::Historical failed backlog: $FAILED events; synchronization is degraded"
-            echo "Health: degraded ($FAILED historical failed events)" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "Health: healthy" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Historical failed backlog: $FAILED events"
           fi
+          echo "Historical failed events: ${FAILED:-unavailable}" >> "$GITHUB_STEP_SUMMARY"
+          sync_health=healthy
           for key in SYNC_EXIT PENDING UNFINISHED; do
             if [ "${!key}" != 0 ]; then
               echo "::error::$key=${!key:-unavailable}; synchronization is incomplete"
               result=1
+              sync_health=degraded
             fi
           done
+          echo "Health: $sync_health" >> "$GITHUB_STEP_SUMMARY"
           exit "$result"
 
       - name: Upload sync diagnostics
