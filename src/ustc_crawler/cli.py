@@ -159,6 +159,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="limit crawl to one or more source IDs (repeatable); default is all sources",
     )
+    crawl.add_argument(
+        "--secondary-sources",
+        type=int,
+        default=0,
+        metavar="N",
+        help="incrementally crawl at most N due unit or supplemental sources",
+    )
     crawl.add_argument("--max-pages", type=int, default=0, help="0 means unlimited")
     crawl.add_argument("--max-pages-per-source", type=int, default=0, help="0 means unlimited")
     crawl.add_argument("--max-depth", type=int, default=0, help="0 means unlimited")
@@ -679,6 +686,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"database": args.db, "status": "upgraded"}, ensure_ascii=False))
         return 0
     if args.command == "crawl":
+        if args.secondary_sources < 0:
+            parser.error("--secondary-sources must be nonnegative")
+        if args.secondary_sources and (not args.incremental or args.source):
+            parser.error("--secondary-sources requires --incremental and excludes --source")
         options = CrawlOptions(
             config_path=args.config,
             db_path=args.db,
@@ -698,6 +709,7 @@ def main(argv: list[str] | None = None) -> int:
             incremental=args.incremental,
             source_ids=args.source,
             failure_report=args.failure_report or "",
+            secondary_sources=args.secondary_sources,
         )
         try:
             with _sigterm_as_keyboard_interrupt():
