@@ -81,6 +81,88 @@ def test_image_archive_dry_run_and_resume(tmp_path, monkeypatch):
     assert [method for method, _ in calls] == ["GET", "GET", "PUT", "GET"]
 
 
+def test_retry_only_uses_due_failures_and_records_distinct_origin_results(tmp_path, monkeypatch):
+    origin = "https://life.example.test"
+    state = tmp_path / "image-archive.sqlite"
+    now = time.time()
+    responses = {
+        "a": httpx.Response(422, json={"code": "response_too_large"}),
+        "b": httpx.Response(422, json={"code": "upstream_status", "upstreamStatus": 404}),
+        "c": httpx.Response(422, json={"code": "content_type"}),
+        "d": httpx.Response(422, json={"error": "legacy origin failure"}),
+        "e": httpx.Response(502),
+        "f": httpx.Response(200, json={"status": "archived"}),
+    }
+    with closing(sqlite3.connect(state)) as connection:
+        connection.executescript("""
+            CREATE TABLE result (server TEXT, hash TEXT, status TEXT, retry_at REAL, host TEXT,
+                                 PRIMARY KEY(server,hash));
+            CREATE TABLE checkpoint (server TEXT PRIMARY KEY, cursor TEXT);
+            CREATE TABLE origin_cooldown (server TEXT, host TEXT, retry_at REAL,
+                                          PRIMARY KEY(server,host));
+        """)
+        connection.execute("INSERT INTO checkpoint VALUES (?,?)", (origin, "f" * 64))
+        connection.execute(
+            "INSERT INTO origin_cooldown VALUES (?,?,?)", (origin, "cooled.example.test", now + 60)
+        )
+        connection.executemany(
+            "INSERT INTO result VALUES (?,?,?,?,?)",
+            [(origin, key * 64, "retry", now - 20, "example.test") for key in responses]
+            + [
+                (origin, "0" * 64, "retry", now - 40, "cooled.example.test"),
+                (origin, "1" * 64, "retry", now + 60, "example.test"),
+                (origin, "2" * 64, "invalid_image", now - 60, "example.test"),
+                (origin, "3" * 64, "not_published", now - 60, "example.test"),
+                ("https://other.example.test", "4" * 64, "retry", now - 60, "example.test"),
+            ],
+        )
+        connection.commit()
+
+    calls = []
+
+    def respond(request):
+        assert request.method == "POST"
+        key = request.url.path.rsplit("/", 1)[-1][0]
+        calls.append(key)
+        return responses[key]
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        image_archive.httpx,
+        "Client",
+        lambda **kwargs: client(**kwargs, transport=httpx.MockTransport(respond)),
+    )
+    monkeypatch.setattr(image_archive._OriginRequestPacer, "start", lambda *_: None)
+    options = dict(
+        db=str(tmp_path / "unused.sqlite"),
+        data_dir=str(tmp_path),
+        server=origin,
+        secret="fixture",
+        retry_only=True,
+    )
+    assert image_archive.archive_images(**options, limit=2, dry_run=True)["needs_origin"] == 2
+    assert not calls
+    result = image_archive.archive_images(**options, limit=6)
+    assert calls == list(responses)
+    assert all(
+        result[key] == 1
+        for key in (
+            "too_large",
+            "origin_http_404",
+            "invalid_image",
+            "origin_unavailable",
+            "retry",
+            "archived",
+        )
+    )
+    assert image_archive.archive_images(**options, limit=6) == {
+        "status": "complete",
+        "next_after": None,
+    }
+    with closing(sqlite3.connect(state)) as connection:
+        assert connection.execute("SELECT cursor FROM checkpoint").fetchone() == ("f" * 64,)
+
+
 def test_inventory_local_images_skip_completed_images_and_keep_retry_files(tmp_path):
     db = tmp_path / "crawler.sqlite"
     labels = ("old", "retry", "recent", "other", "non_public")

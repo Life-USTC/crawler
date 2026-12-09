@@ -246,6 +246,7 @@ def archive_images(
     inventory_page_size: int | None = None,
     inventory_through: str | None = None,
     recent: bool = False,
+    retry_only: bool = False,
     fetch_missing: bool = False,
     dry_run: bool = False,
     restart: bool = False,
@@ -257,7 +258,10 @@ def archive_images(
     """One bounded run. Persist the cursor after each processed inventory batch."""
     if limit < 1 or not math.isfinite(origin_interval) or origin_interval < 1:
         raise ValueError("image archive limit and origin interval must be positive")
-    if fetch_missing and not (inventory or recent):
+    if retry_only and (inventory or recent or source is not None or restart):
+        raise ValueError("invalid_image_retry_selection")
+    fetch_missing = fetch_missing or retry_only
+    if fetch_missing and not (inventory or recent or retry_only):
         raise ValueError("origin backfill requires the production inventory")
     if overlap_origins and not (inventory and fetch_missing):
         raise ValueError("invalid_image_origin_overlap_requires_fetching_inventory")
@@ -282,7 +286,8 @@ def archive_images(
         f"{origin}#inventory-through={inventory_through}" if inventory_through else origin
     )
     directory = Path(data_dir)
-    if not inventory:
+    images: dict[str, LocalImage] = {}
+    if not (inventory or retry_only):
         images = local_images(Path(db), directory, source)
     counts: Counter[str] = Counter()
     state_path = directory / "image-archive.sqlite"
@@ -316,18 +321,24 @@ def archive_images(
                     server TEXT NOT NULL, host TEXT NOT NULL, retry_at REAL NOT NULL,
                     PRIMARY KEY(server,host)
                 );
+                CREATE INDEX IF NOT EXISTS result_retry_due ON result(server,retry_at,hash)
+                WHERE status='retry' AND host<>'';
             """)
-        previous = {
-            row[0]: (row[1], row[2])
-            for row in db_state.execute(
-                "SELECT hash,status,retry_at FROM result WHERE server=?", (origin,)
-            )
-        }
+        previous = {}
+        if not retry_only:
+            previous = {
+                row[0]: (row[1], row[2])
+                for row in db_state.execute(
+                    "SELECT hash,status,retry_at FROM result WHERE server=?", (origin,)
+                )
+            }
         if inventory:
             images = local_images(Path(db), directory, source, previous)
-        checkpoint = db_state.execute(
-            "SELECT cursor FROM checkpoint WHERE server=?", (checkpoint_key,)
-        ).fetchone()
+        checkpoint = None
+        if not retry_only:
+            checkpoint = db_state.execute(
+                "SELECT cursor FROM checkpoint WHERE server=?", (checkpoint_key,)
+            ).fetchone()
         cursor = None if restart or checkpoint is None else checkpoint[0]
         stats = {"status": "dry_run" if dry_run else "complete", "next_after": cursor}
         overlap_counts: Counter[str] = Counter()
@@ -409,7 +420,26 @@ def archive_images(
             if response.status_code == 404:
                 result = "not_published"
             elif response.status_code in {400, 422}:
-                result = "invalid_image"
+                try:
+                    details = response.json()
+                except ValueError:
+                    details = None
+                code = details.get("code") if isinstance(details, dict) else None
+                upstream = details.get("upstreamStatus") if isinstance(details, dict) else None
+                if code == "response_too_large":
+                    result = "too_large"
+                elif code == "redirect_disallowed":
+                    result = "origin_redirect_disallowed"
+                elif (
+                    code == "upstream_status"
+                    and isinstance(upstream, int)
+                    and upstream in (403, 404, 410)
+                ):
+                    result = f"origin_http_{upstream}"
+                elif code == "content_type" or response.status_code == 400:
+                    result = "invalid_image"
+                else:
+                    result = "origin_unavailable"
             elif response.is_success:
                 value = response.json()
                 result = value.get("status") if isinstance(value, dict) else None
@@ -515,7 +545,23 @@ def archive_images(
             for digest, host in serial_jobs:
                 upload(digest, host)
 
-        if not inventory:
+        if retry_only:
+            now = time.time()
+            retry_rows = db_state.execute(
+                """
+                SELECT r.hash, r.host FROM result r
+                WHERE r.server=? AND r.status='retry' AND r.host<>'' AND r.retry_at<=?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM origin_cooldown c
+                      WHERE c.server=r.server AND c.host=r.host AND c.retry_at>?
+                  )
+                ORDER BY r.retry_at,r.hash LIMIT ?
+                """,
+                (origin, now, now, limit),
+            ).fetchall()
+            for digest, host in retry_rows:
+                upload(digest, host)
+        elif not inventory:
             candidates = recent_registered_images(Path(db)) if recent else dict.fromkeys(images, "")
             for digest, host in candidates.items():
                 if counts.total() >= limit:
