@@ -1,4 +1,5 @@
 # Python and tooling
+.agent-work/
 .venv/
 __pycache__/
 *.py[cod]
