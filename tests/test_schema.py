@@ -1,10 +1,14 @@
 import sqlite3
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from alembic import command
 from ustc_crawler.db import upgrade_database
+from ustc_crawler.db.migrations import _config
 from ustc_crawler.store import Store
+from ustc_crawler.web import DashboardStore
 
 
 def _indexes(db_path: Path) -> dict[str, tuple[str, str | None]]:
@@ -37,11 +41,62 @@ class SchemaIndexTests(unittest.TestCase):
         self.assertIn("pages_sha256_idx", indexes)
         self.assertIn("media_article_url_idx", indexes)
         self.assertIn("article_media_image_idx", indexes)
+        self.assertIn("assets_source_url_idx", indexes)
         self.assertIn("sync_batches_status_idx", indexes)
         self.assertIn("sync_outbox_batch_idx", indexes)
         self.assertIn("failures_url_idx", indexes)
         self.assertIn("revision_policy", columns)
         self.assertEqual(default, ("'observedAt'",))
+
+    def test_attachment_index_preserves_an_existing_archive_and_supports_sync_pages(self) -> None:
+        with TemporaryDirectory() as temp:
+            data = Path(temp) / "data"
+            db_path = data / "crawler.sqlite"
+            article = "https://example.test/news/1"
+            source = "https://example.test/notice/1"
+            with closing(Store(db_path, data)) as store:
+                for i, owner in enumerate([article, source, source, article + "0"]):
+                    store.save_asset(
+                        url=f"https://example.test/{i}.pdf",
+                        source_url=owner,
+                        body=f"file {i}".encode(),
+                        mime_type="application/pdf",
+                        error="unavailable" if i == 2 else "",
+                    )
+                expected = store.asset_paths_for_article(article, source)
+                self.assertEqual(len(expected), 2)
+
+            command.downgrade(_config(db_path), "0007_sync_outbox_batch_index")
+            self.assertNotIn("assets_source_url_idx", _indexes(db_path))
+            with self.assertRaisesRegex(RuntimeError, "db-upgrade"):
+                DashboardStore(db_path, data)
+            upgrade_database(db_path)
+            with closing(Store(db_path, data)) as store:
+                self.assertEqual(store.asset_paths_for_article(article, source), expected)
+            with closing(DashboardStore(db_path, data)) as dashboard:
+                downloads = dashboard.article_attachments(
+                    {"url": article, "source_page_url": source}
+                )
+                self.assertEqual(list(downloads), list(expected))
+
+            with closing(sqlite3.connect(db_path)) as connection:
+                for count in (2, 200):  # One article or 100 articles plus source-page aliases.
+                    owners = [article, source] + [
+                        f"https://example.test/{i}" for i in range(count - 2)
+                    ]
+                    placeholders = ",".join("?" for _ in owners)
+                    plan = connection.execute(
+                        "EXPLAIN QUERY PLAN SELECT * FROM assets "
+                        f"WHERE source_url IN ({placeholders}) AND status=? ORDER BY url",
+                        (*owners, "ok"),
+                    ).fetchall()
+                    self.assertTrue(
+                        any(
+                            "SEARCH assets USING INDEX assets_source_url_idx" in row[3]
+                            for row in plan
+                        ),
+                        plan,
+                    )
 
     def test_upgrade_indexes_existing_outbox_batch_lookups(self) -> None:
         with TemporaryDirectory() as temp:

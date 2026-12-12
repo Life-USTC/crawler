@@ -207,6 +207,8 @@ class Asset(Base):
         Text, nullable=False, default="[]", server_default="[]"
     )
 
+    __table_args__ = (Index("assets_source_url_idx", "source_url"),)
+
 
 class Run(Base):
     __tablename__ = "runs"

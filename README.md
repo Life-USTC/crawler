@@ -27,6 +27,11 @@ data/                    本地运行数据，不提交 Git
 
 需要 Python 3.13 和 [uv](https://docs.astral.sh/uv/)。
 
+已有本地归档时，更新代码后请在抓取、同步或预览前运行
+`uv run ustc-crawler db-upgrade`。自定义数据库可追加 `--db 路径`。
+此命令会为旧归档补建附件来源索引。只读预览不会自动升级数据库。
+首次抓取会直接创建最新结构。
+
 ```bash
 uv sync --locked
 uv run ustc-crawler discover-ustc
