@@ -83,7 +83,11 @@ uv run python scripts/validate_source_samples.py
 uv run ustc-crawler serve
 ```
 
-预览默认地址为 <http://127.0.0.1:8765/>。主要 API：
+预览默认地址为 <http://127.0.0.1:8765/>。文章详情页在正文中保留本地配图，
+其余图片列在文末。「本地附件」只列出本文或来源页已成功归档、且文件仍在本地的
+公开附件。点击正文中对应的链接也会直接下载本地副本。其他外部链接仍会访问原站。
+
+主要 API：
 
 - `/api/summary`
 - `/api/news?type=news|notice`

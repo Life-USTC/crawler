@@ -8,10 +8,12 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import urlopen
 
+from bs4 import BeautifulSoup
+
 from tests.support import store_core
 from ustc_crawler.models import SourceConfig
 from ustc_crawler.store import Store
-from ustc_crawler.web import DashboardHTTPServer, DashboardStore, _safe_article_html
+from ustc_crawler.web import DashboardHTTPServer, DashboardStore, _safe_article_html, render_article
 
 
 class DashboardTests(unittest.TestCase):
@@ -393,6 +395,20 @@ class DashboardTests(unittest.TestCase):
             with urlopen(f"{base}/article?url={url}") as response:
                 rendered = response.read().decode("utf-8")
                 self.assertIn('<div class="article-body"><p>正文</p>', rendered)
+                page = BeautifulSoup(rendered, "html.parser")
+                self.assertEqual(
+                    [h.get_text(strip=True) for h in page.find_all("h1")], ["测试新闻"]
+                )
+                link = page.select_one("article a[download]")
+                self.assertIn("assignment.pdf", link.get_text())
+                self.assertIn("3 B", link.get_text())
+            with urlopen(base + link["href"]) as response:
+                self.assertIn("attachment", response.headers["Content-Disposition"])
+                self.assertEqual(response.read(), b"PDF")
+            with urlopen(f"{base}/api/article?url={url}") as response:
+                payload = json.load(response)
+                self.assertNotIn("attachments", payload)
+                self.assertEqual(len(payload["images"]), 1)
             with urlopen(
                 f"{base}/media?path={quote('data/media/aa/image.png', safe='')}"
             ) as response:
@@ -401,10 +417,95 @@ class DashboardTests(unittest.TestCase):
                 f"{base}/asset?path={quote('data/assets/aa/assignment.pdf', safe='')}"
             ) as response:
                 self.assertEqual(response.read(), b"PDF")
+                self.assertEqual(response.headers.get_filename(), "assignment.pdf")
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+    def test_local_downloads_follow_source_page_and_exclude_unavailable_files(self) -> None:
+        url = "https://news.example.test/article/1"
+        source = "https://news.example.test/original"
+        store = Store(self.db_path, self.data_dir)
+        db = store_core(store)
+        filename = "春季 <安排>.pdf"
+        path = "/files/" + quote(filename) + "?signature=unused"
+        db.execute(
+            "UPDATE articles SET source_page_url=?, body_html=? WHERE url=?",
+            (source, f'<p><a href="{path}&amp;utm_source=list#page=2">开放安排</a></p>', url),
+        )
+        for name, owner in [
+            (path, source),
+            ("/missing.pdf", url),
+            ("/failed.pdf", url),
+            ("/restricted.pdf", source),
+            ("/outside.pdf", source),
+            ("/unrelated.pdf", "https://news.example.test/other"),
+        ]:
+            local = store.save_asset(
+                url="https://news.example.test" + name,
+                source_url=owner,
+                body=name.encode(),
+                mime_type="application/pdf",
+            )
+            if name == "/missing.pdf":
+                local.unlink()
+            elif name == "/failed.pdf":
+                db.execute("UPDATE assets SET status='error' WHERE local_path=?", (str(local),))
+            elif name == "/restricted.pdf":
+                db.execute(
+                    "UPDATE assets SET access_mode='login_required' WHERE local_path=?",
+                    (str(local),),
+                )
+            elif name == "/outside.pdf":
+                local.unlink()
+                local.symlink_to(self.db_path)
+        db.commit()
+        store.close()
+        dashboard = DashboardStore(self.db_path, self.data_dir)
+        article = dashboard.article(url)
+        rendered = render_article(article, dashboard.article_attachments(article))
+        self.assertNotIn(str(self.data_dir), rendered)
+        self.assertNotIn("signature=unused", rendered)
+        page = BeautifulSoup(rendered, "html.parser")
+        downloads = page.select(".attachments a[download]")
+        self.assertEqual([item["download"] for item in downloads], ["assignment.pdf", filename])
+        self.assertIn(filename, downloads[1].get_text())
+        inline = page.select_one(".article-body a")
+        self.assertEqual(inline["href"], downloads[1]["href"])
+        self.assertEqual(inline["download"], filename)
+        self.assertNotIn("target", inline.attrs)
+        dashboard.close()
+
+    def test_gallery_only_contains_images_absent_from_the_sanitized_body(self) -> None:
+        dashboard = DashboardStore(self.db_path, self.data_dir)
+        article = dashboard.article("https://news.example.test/article/1")
+        article["body_html"] = (
+            '<p><img src="/image.png?utm_source=list" alt="正文配图"></p>'
+            '<template><img src="/extra.png"></template>'
+        )
+        article["images"].append(
+            {
+                "image_url": "https://news.example.test/extra.png",
+                "local_path": "data/media/aa/extra.png",
+                "alt": "更多配图",
+            }
+        )
+        page = BeautifulSoup(render_article(article), "html.parser")
+        self.assertEqual([img["alt"] for img in page.select(".article-body img")], ["正文配图"])
+        self.assertEqual([img["alt"] for img in page.select(".image-grid img")], ["更多配图"])
+        self.assertIsNone(page.select_one(".attachments"))
+        dashboard.close()
+
+    def test_reader_avoids_repeating_the_summary_when_it_is_the_body(self) -> None:
+        article = {"title": "标题", "summary": "仅有摘要"}
+        page = BeautifulSoup(render_article(article), "html.parser")
+        self.assertEqual(page.select_one(".article-body").get_text(), "仅有摘要")
+        self.assertIsNone(page.select_one(".article-summary"))
+        article["body_html"] = "<h1>第一节</h1><p>另有正文</p>"
+        page = BeautifulSoup(render_article(article), "html.parser")
+        self.assertEqual(page.select_one(".article-summary").get_text(), "仅有摘要")
+        self.assertEqual(page.select_one(".article-body h2").get_text(), "第一节")
 
     def test_sanitizer_handles_detached_descendants(self) -> None:
         rendered = _safe_article_html(
@@ -422,6 +523,7 @@ class DashboardTests(unittest.TestCase):
                 "url": "https://news.example.test/article/1",
                 "body_html": (
                     "<p><a href='javascript:alert(1)'>点击</a>"
+                    "<a href='https://[malformed/'>文件</a>"
                     "<a href='data:text/html,<script>1</script>'>下载</a></p>"
                 ),
                 "images": [],
@@ -431,6 +533,7 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("data:text/html", rendered)
         self.assertNotIn("<a", rendered)
         self.assertIn("点击", rendered)
+        self.assertIn("文件", rendered)
         self.assertIn("下载", rendered)
 
     def test_sanitizer_strips_event_handler_attributes(self) -> None:

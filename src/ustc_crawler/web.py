@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import mimetypes
+from dataclasses import dataclass
 from datetime import date, timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,10 +16,18 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
+from .canonicalize import normalize_url
 from .db import ALEMBIC_HEAD
 from .publication import publication_type_sql
 
 _publication_type_sql = publication_type_sql
+
+
+@dataclass(frozen=True, slots=True)
+class ArticleAttachment:
+    name: str
+    href: str
+    size: int
 
 
 class DashboardStore:
@@ -262,6 +271,41 @@ class DashboardStore:
         row["images"] = images
         return row
 
+    def article_attachments(self, article: dict[str, object]) -> dict[str, ArticleAttachment]:
+        """Map source links to downloads only for a visible article in the HTML reader."""
+        rows = self._fetchall(
+            """
+            SELECT url, local_path, size FROM assets
+            WHERE source_url IN (?, ?) AND status='ok' AND access_mode='public'
+              AND local_path <> ''
+            ORDER BY url
+            """,
+            (article["url"], article.get("source_page_url") or article["url"]),
+        )
+        attachments: dict[str, ArticleAttachment] = {}
+        root = (self.data_dir / "assets").resolve()
+        for row in rows:
+            path = self.local_path(str(row["local_path"]), "assets")
+            if path is None:
+                continue
+            url = normalize_url(str(row["url"]))
+            if not url:
+                continue
+            filename = Path(unquote(urlsplit(url).path).replace("\\", "/")).name
+            if (
+                not filename.isprintable()
+                or not filename
+                or Path(filename).suffix.lower() != path.suffix.lower()
+            ):
+                filename = f"附件 {len(attachments) + 1}{path.suffix}"
+            relative = "assets/" + path.relative_to(root).as_posix()
+            attachments[url] = ArticleAttachment(
+                name=filename,
+                href="/asset?path=" + quote(relative, safe="") + "&download=1",
+                size=int(row["size"]),
+            )
+        return attachments
+
     def local_path(self, value: str, kind: str) -> Path | None:
         """Resolve only files inside data/media or data/assets."""
         raw = Path(unquote(value))
@@ -295,11 +339,16 @@ def _truncate(value: object, length: int = 180) -> str:
     return text if len(text) <= length else f"{text[: length - 1]}…"
 
 
-def _layout(title: str, content: str, active: str = "/") -> str:
+def _layout(title: str, content: str, active: str = "/", *, reader: bool = False) -> str:
     def nav_link(path: str, label: str) -> str:
         class_name = ' class="active"' if active == path else ""
         return f'<a href="{path}"{class_name}>{label}</a>'
 
+    brand = (
+        '<a class="brand" href="/">USTC Crawl Explorer</a>'
+        if reader
+        else '<div><h1>USTC Crawl Explorer</h1><p class="subtitle">公开站点新闻、文章和文档的本地只读浏览器。</p></div>'
+    )
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -383,15 +432,34 @@ def _layout(title: str, content: str, active: str = "/") -> str:
     button {{ background: var(--blue); color: var(--primary-ink); border-color: var(--blue); cursor: pointer; font-weight: 650; }}
     button:hover {{ background: color-mix(in srgb, var(--blue) 88%, black); }}
     .pager {{ display: flex; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--muted); font-size: 13px; }}
-    .article {{ max-width: 900px; }}
-    .article h1 {{ font-size: clamp(27px, 4vw, 40px); }}
-    .article-meta {{ display: flex; flex-wrap: wrap; gap: 12px 20px; margin: 12px 0 24px; padding-bottom: 15px; color: var(--muted); border-bottom: 1px solid var(--line); font-size: 13px; }}
-    .article-body {{ overflow-wrap: anywhere; color: #26364f; font-size: 16px; line-height: 1.82; }}
-    .article-body p {{ margin: 0 0 1em; }} .article-body h2, .article-body h3, .article-body h4 {{ margin: 1.4em 0 .55em; }}
+    .reader {{ max-width: 868px; --muted: #56565f; }}
+    .reader header {{ align-items: center; flex-flow: row wrap; gap: 12px 20px; padding-bottom: 16px; }}
+    .reader .brand {{ color: var(--ink); font-weight: 750; font-size: 18px; letter-spacing: -.025em; }}
+    .reader a:focus-visible {{ outline: 2px solid var(--link); outline-offset: 3px; }}
+    .article {{ overflow-wrap: anywhere; }}
+    .article h1 {{ margin: 10px 0; font-size: clamp(25px, 4vw, 34px); line-height: 1.35; text-wrap: balance; }}
+    .article-source, .article-meta {{ display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; color: var(--muted); font-size: 14px; }}
+    .article-source strong {{ color: var(--ink); }}
+    .article-meta {{ border-bottom: 1px solid var(--line); padding-bottom: 18px; margin-bottom: 22px; }}
+    .article-meta a {{ margin-left: auto; }}
+    .article-summary {{ margin: 0 0 20px; padding-left: 14px; border-left: 3px solid var(--link); color: var(--muted); font-size: 16px; line-height: 1.7; }}
+    .article-body {{ font-size: 17px; line-height: 1.85; }}
+    .article-body a {{ text-decoration: underline; text-underline-offset: .18em; }}
+    .article-body p {{ margin: 0 0 1em; text-wrap: pretty; }} .article-body h2, .article-body h3, .article-body h4 {{ margin: 1.4em 0 .55em; }}
+    .article-body figure {{ margin-inline: 0; }}
     .article-body img {{ display: block; max-width: 100%; height: auto; margin: 1em auto; }}
-    .article-body table {{ width: 100%; border-collapse: collapse; margin: 1em 0; }} .article-body th, .article-body td {{ border: 1px solid var(--line); padding: 7px; text-align: left; vertical-align: top; }}
+    .article-body table {{ min-width: 0; display: block; overflow-x: auto; margin: 1em 0; }}
+    .article-body th, .article-body td {{ border: 1px solid var(--line); padding: 7px; text-align: left; vertical-align: top; }}
     .article-body blockquote {{ margin: 1em 0; padding: .6em 1em; border-left: 3px solid var(--line); color: var(--muted); }}
     .article-body pre {{ overflow-x: auto; padding: 12px; background: var(--wash); }}
+    .attachments {{ margin-top: 28px; }}
+    .attachments h2 {{ font-size: 17px; }}
+    .attachments ul {{ margin: 10px 0 0; padding: 0; border: 1px solid var(--line); border-radius: var(--radius); list-style: none; }}
+    .attachments li + li {{ border-top: 1px solid var(--line); }}
+    .attachments a {{ display: flex; gap: 12px; align-items: center; padding: 14px 16px; font-weight: 600; }}
+    .attachments a:hover {{ background: var(--wash); }}
+    .attachments small {{ margin-left: auto; white-space: nowrap; color: var(--muted); font-weight: 400; }}
+    .attachments svg {{ flex: none; }}
     .image-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin: 26px 0; }}
     .image-grid figure {{ margin: 0; }} .image-grid img {{ display: block; width: 100%; max-height: 180px; object-fit: cover; background: var(--wash); }}
     figcaption {{ padding-top: 5px; color: var(--muted); font-size: 12px; }}
@@ -405,11 +473,11 @@ def _layout(title: str, content: str, active: str = "/") -> str:
   </style>
 </head>
 <body>
-  <div class="shell">
+  <div class="shell{" reader" if reader else ""}">
     <header>
-      <div><h1>USTC Crawl Explorer</h1><p class="subtitle">公开站点新闻、文章和文档的本地只读浏览器。</p></div>
+      {brand}
       <nav>
-        {nav_link("/", "概览")}{nav_link("/news", "新闻与通知")}{nav_link("/sources", "来源")}
+        {nav_link("/", "概览")}{nav_link("/news", "返回新闻与通知" if reader else "新闻与通知")}{nav_link("/sources", "来源")}
       </nav>
     </header>
     <main>{content}</main>
@@ -604,38 +672,94 @@ def render_sources(store: DashboardStore) -> str:
     return _layout("来源", content, "/sources")
 
 
-def render_article(article: dict[str, object]) -> str:
-    images = article.get("images") or []
-    image_html = ""
-    if images:
-        figures = []
-        for image in images:
-            if not isinstance(image, dict) or not image.get("local_path"):
-                continue
-            path = quote(str(image["local_path"]), safe="")
-            caption = image.get("caption") or image.get("alt") or image.get("title") or ""
-            figures.append(
-                f'<figure><img loading="lazy" src="/media?path={path}" alt="{_escape(image.get("alt"))}"><figcaption>{_escape(caption)}</figcaption></figure>'
-            )
-        if figures:
-            image_html = '<div class="image-grid">' + "".join(figures) + "</div>"
-    body_html = _safe_article_html(article)
-    body = str(article.get("body_text") or article.get("summary") or "暂无正文。")
-    body_markup = body_html or f"<p>{_escape(body)}</p>"
+def _render_gallery(article: dict[str, object], inline_paths: set[str]) -> str:
+    figures = []
+    for image in article.get("images") or []:
+        if not isinstance(image, dict) or not image.get("local_path"):
+            continue
+        path = str(image["local_path"])
+        if path in inline_paths:
+            continue
+        caption = image.get("caption") or image.get("alt") or image.get("title") or ""
+        figures.append(
+            f'<figure><img loading="lazy" src="/media?path={quote(path, safe="")}" '
+            f'alt="{_escape(image.get("alt"))}"><figcaption>{_escape(caption)}</figcaption></figure>'
+        )
+    return '<div class="image-grid">' + "".join(figures) + "</div>" if figures else ""
+
+
+def _file_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024**2:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / 1024**2:.1f} MiB"
+
+
+def _render_attachments(attachments: dict[str, ArticleAttachment]) -> str:
+    if not attachments:
+        return ""
+    links = "".join(
+        f'<li><a href="{_escape(file.href)}" download="{_escape(file.name)}">'
+        f'<span><span class="sr-only">下载 </span>{_escape(file.name)}</span>'
+        f"<small>{_file_size(file.size)}</small>"
+        '<svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" '
+        'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
+        '<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg></a></li>'
+        for file in attachments.values()
+    )
+    return (
+        '<section class="attachments" aria-labelledby="attachments-title">'
+        f'<h2 id="attachments-title">本地附件（{len(attachments)}）</h2><ul>{links}</ul></section>'
+    )
+
+
+def render_article(
+    article: dict[str, object], attachments: dict[str, ArticleAttachment] | None = None
+) -> str:
+    attachments = attachments or {}
+    inline_paths: set[str] = set()
+    body = _safe_article_html(article, inline_paths=inline_paths, attachments=attachments)
+    summary = str(article.get("summary") or "").strip()
+    text = str(article.get("body_text") or "").strip()
+    if not body:
+        text = text or summary
+        body = f"<p>{_escape(text or '暂无正文。')}</p>"
+    if text.startswith(summary):
+        summary = ""
+    title = str(article.get("title") or "未命名文章")
+    published = (
+        f"发布于 {article['published_at']}" if article.get("published_at") else "未记录发布时间"
+    )
+    notice = article.get("publication_type") == "notice"
     content = f"""
-      <article class="article section" style="margin-top:0">
-        <p class="small"><a href="/news">← 返回新闻与通知</a></p>
-        <h1>{_escape(article.get("title") or "未命名文章")}</h1>
-        <div class="article-meta"><span class="tag {_escape(article.get("publication_type") or "news")}">{"通知" if article.get("publication_type") == "notice" else "新闻"}</span><span>{_escape(article.get("source_name"))}</span><span>发布时间：{_escape(article.get("published_at") or "未记录")}</span>{f"<span>作者：{_escape(article.get('author'))}</span>" if article.get("author") else ""}{f"<span>栏目：{_escape(article.get('category'))}</span>" if article.get("category") else ""}<a href="{_escape(article.get("url"))}" target="_blank" rel="noreferrer">查看原文 ↗</a></div>
-        {f'<p class="subtitle">{_escape(article.get("summary"))}</p>' if article.get("summary") else ""}
-        {image_html}
-        <div class="article-body">{body_markup}</div>
+      <article class="article">
+        <div class="article-source">
+          <span class="tag {"notice" if notice else "news"}">{"通知" if notice else "新闻"}</span>
+          <strong>{_escape(article.get("source_name"))}</strong>
+          {f"<span>{_escape(article['category'])}</span>" if article.get("category") else ""}
+        </div>
+        <h1>{_escape(title)}</h1>
+        <div class="article-meta">
+          <span>{_escape(published)}</span>
+          {f"<span>作者：{_escape(article['author'])}</span>" if article.get("author") else ""}
+          <a href="{_escape(article.get("url"))}" target="_blank" rel="noreferrer">查看原文 ↗</a>
+        </div>
+        {f'<p class="article-summary">{_escape(summary)}</p>' if summary else ""}
+        <div class="article-body">{body}</div>
+        {_render_gallery(article, inline_paths)}
+        {_render_attachments(attachments)}
       </article>
     """
-    return _layout(str(article.get("title") or "文章"), content, "/news")
+    return _layout(title, content, "/news", reader=True)
 
 
-def _safe_article_html(article: dict[str, object]) -> str:
+def _safe_article_html(
+    article: dict[str, object],
+    *,
+    inline_paths: set[str] | None = None,
+    attachments: dict[str, ArticleAttachment] | None = None,
+) -> str:
     """Render the stored content HTML without executing source-site markup."""
 
     raw = str(article.get("body_html") or "")
@@ -678,7 +802,7 @@ def _safe_article_html(article: dict[str, object]) -> str:
         "ul",
     }
     image_paths = {
-        str(item.get("image_url")): str(item.get("local_path"))
+        normalize_url(str(item.get("image_url"))): str(item.get("local_path"))
         for item in article.get("images") or []
         if isinstance(item, dict) and item.get("image_url") and item.get("local_path")
     }
@@ -710,19 +834,29 @@ def _safe_article_html(article: dict[str, object]) -> str:
         for attribute in list(node.attrs):
             if attribute not in {"alt", "title", "colspan", "rowspan", "class", "href", "src"}:
                 del node.attrs[attribute]
-        if name == "a":
+        if name == "h1":
+            node.name = "h2"
+        elif name == "a":
             href = str(node.get("href") or "")
-            absolute = urljoin(str(article.get("url") or ""), href)
-            scheme = urlsplit(absolute).scheme.lower()
+            try:
+                absolute = urljoin(str(article.get("url") or ""), href)
+                scheme = urlsplit(absolute).scheme.lower()
+            except ValueError:
+                node.unwrap()
+                continue
             if not (absolute.startswith("#") or scheme in {"http", "https", "mailto"}):
                 node.unwrap()
+                continue
+            if attachments and (file := attachments.get(normalize_url(absolute))):
+                node["href"] = file.href
+                node["download"] = file.name
                 continue
             node["href"] = absolute
             node["target"] = "_blank"
             node["rel"] = "noreferrer"
         elif name == "img":
-            source = urljoin(str(article.get("url") or ""), str(node.get("src") or ""))
-            local_path = image_paths.get(source)
+            source = normalize_url(str(node.get("src") or ""), str(article.get("url") or ""))
+            local_path = image_paths.get(source) if source else None
             if not local_path:
                 node.decompose()
                 continue
@@ -730,6 +864,8 @@ def _safe_article_html(article: dict[str, object]) -> str:
                 key: value for key, value in node.attrs.items() if key in {"alt", "title"}
             }
             node["src"] = "/media?path=" + quote(local_path, safe="")
+            if inline_paths is not None:
+                inline_paths.add(local_path)
     return "".join(str(child) for child in container.contents).strip()
 
 
@@ -777,7 +913,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if article is None:
             self._error(HTTPStatus.NOT_FOUND, "找不到这篇文章")
         else:
-            self._html(render_article(article))
+            self._html(render_article(article, self.server.store.article_attachments(article)))
 
     def _api_article(self, params: dict[str, list[str]]) -> None:
         url = params.get("url", [""])[0]
@@ -811,7 +947,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(path.stat().st_size))
         if attachment:
-            self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+            # Let the reader's download attribute supply the original name instead of a digest.
+            disposition = "attachment"
+            if params.get("download") != ["1"]:
+                disposition += f"; filename*=UTF-8''{quote(path.name, safe='')}"
+            self.send_header("Content-Disposition", disposition)
         self.end_headers()
         with path.open("rb") as handle:
             copyfileobj(handle, self.wfile)
