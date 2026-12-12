@@ -401,6 +401,18 @@ class Store:
         self._core.execute("UPDATE frontier SET status='pending' WHERE status='processing'")
         self._core.commit()
 
+    def last_seed_attempt(self, source_id: str, seed_urls: list[str]) -> int:
+        """Return the last recorded attempt at a configured seed, in UTC seconds."""
+        if not seed_urls:
+            return 0
+        placeholders = ",".join("?" for _ in seed_urls)
+        row = self._core.execute(
+            f"""SELECT MAX(unixepoch(fetched_at)) AS attempted
+                FROM frontier WHERE source_id=? AND url IN ({placeholders})""",
+            (source_id, *seed_urls),
+        ).fetchone()
+        return int(row["attempted"] or 0)
+
     def reset_seeds_and_listings(self, source_seeds: dict[str, set[str]]) -> int:
         """Re-enqueue seed URLs and news/course listing pages for incremental recrawl.
 

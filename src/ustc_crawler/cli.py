@@ -159,6 +159,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="limit crawl to one or more source IDs (repeatable); default is all sources",
     )
+    crawl.add_argument(
+        "--secondary-sources",
+        type=int,
+        default=0,
+        metavar="N",
+        help="incrementally crawl at most N due unit or supplemental sources",
+    )
     crawl.add_argument("--max-pages", type=int, default=0, help="0 means unlimited")
     crawl.add_argument("--max-pages-per-source", type=int, default=0, help="0 means unlimited")
     crawl.add_argument("--max-depth", type=int, default=0, help="0 means unlimited")
@@ -358,8 +365,21 @@ def build_parser() -> argparse.ArgumentParser:
     _sync_storage_args(images)
     images.add_argument("--limit", type=int, default=60)
     images.add_argument("--source", help="select one local crawler source")
-    images.add_argument(
+    archive_selection = images.add_mutually_exclusive_group()
+    archive_selection.add_argument(
         "--inventory", action="store_true", help="scan current public production images"
+    )
+    archive_selection.add_argument(
+        "--retry-only", action="store_true", help="retry due transient archive failures"
+    )
+    images.add_argument(
+        "--inventory-page-size",
+        type=int,
+        help="entries to inspect per inventory page (1–60), independently of the work limit",
+    )
+    images.add_argument(
+        "--inventory-through",
+        help="scan through this image hash with a separate resumable checkpoint",
     )
     images.add_argument(
         "--fetch-missing", action="store_true", help="allow origin fetches for missing local files"
@@ -367,6 +387,21 @@ def build_parser() -> argparse.ArgumentParser:
     images.add_argument("--dry-run", action="store_true")
     images.add_argument("--restart", action="store_true", help="start the inventory scan again")
     images.add_argument("--origin-interval", type=float, default=1)
+    images.add_argument(
+        "--overlap-origins",
+        action="store_true",
+        help="overlap distinct origin hosts in inventory backfill",
+    )
+    images.add_argument(
+        "--origin-concurrency",
+        type=int,
+        help="maximum concurrent origin hosts with --overlap-origins (2–3, default 2)",
+    )
+    images.add_argument(
+        "--origin-global-interval",
+        type=float,
+        help="start interval across origin hosts (minimum 1s, or 0.85s with at least 2s per host)",
+    )
     sync.add_argument(
         "--batch-size",
         type=int,
@@ -500,10 +535,16 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 source=args.source,
                 inventory=args.inventory,
+                retry_only=args.retry_only,
+                inventory_page_size=args.inventory_page_size,
+                inventory_through=args.inventory_through,
                 fetch_missing=args.fetch_missing,
                 dry_run=args.dry_run,
                 restart=args.restart,
                 origin_interval=args.origin_interval,
+                overlap_origins=args.overlap_origins,
+                origin_global_interval=args.origin_global_interval,
+                origin_concurrency=args.origin_concurrency,
             )
             print_archive_result(result)
             return 2 if result["status"] == "failed" or result.get("retry") else 0
@@ -650,6 +691,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"database": args.db, "status": "upgraded"}, ensure_ascii=False))
         return 0
     if args.command == "crawl":
+        if args.secondary_sources < 0:
+            parser.error("--secondary-sources must be nonnegative")
+        if args.secondary_sources and (not args.incremental or args.source):
+            parser.error("--secondary-sources requires --incremental and excludes --source")
         options = CrawlOptions(
             config_path=args.config,
             db_path=args.db,
@@ -669,6 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             incremental=args.incremental,
             source_ids=args.source,
             failure_report=args.failure_report or "",
+            secondary_sources=args.secondary_sources,
         )
         try:
             with _sigterm_as_keyboard_interrupt():

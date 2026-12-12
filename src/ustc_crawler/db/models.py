@@ -310,7 +310,10 @@ class SyncOutbox(Base):
     created_at: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
     updated_at: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
 
-    __table_args__ = (Index("sync_outbox_status_idx", "status", "created_at"),)
+    __table_args__ = (
+        Index("sync_outbox_status_idx", "status", "created_at"),
+        Index("sync_outbox_batch_idx", "batch_id"),
+    )
 
 
 class SyncBatchItem(Base):

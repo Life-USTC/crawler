@@ -1,8 +1,10 @@
 import asyncio
+import json
 import unittest
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from tests.support import store_core
 from ustc_crawler.crawl import (
@@ -14,6 +16,84 @@ from ustc_crawler.crawl import (
 )
 from ustc_crawler.models import ArticleDocument, FetchResponse, ImageRef, PageDocument, SourceConfig
 from ustc_crawler.store import Store
+
+
+class SecondaryCrawlTests(unittest.IsolatedAsyncioTestCase):
+    async def test_due_sources_rotate_after_seed_attempts_and_keep_catalog_ownership(self) -> None:
+        with TemporaryDirectory() as temp:
+            directory = Path(temp)
+            config = directory / "sources.yaml"
+            config.write_text(
+                """
+sources:
+  - {id: primary, name: Primary, allowed_hosts: [primary.example.test],
+     seed_urls: [https://primary.example.test/]}
+supplemental_sources:
+  - {id: secondary, name: Secondary, allowed_hosts: [secondary.example.test],
+     seed_urls: [https://secondary.example.test/]}
+  - {id: discovery, name: Discovery, discovery_only: true, allowed_hosts: [discovery.example.test],
+     seed_urls: [https://discovery.example.test/]}
+""",
+                encoding="utf-8",
+            )
+            units = directory / "units.json"
+            units.write_text(
+                json.dumps(
+                    {
+                        "units": [
+                            {
+                                "host": "unit.example.test",
+                                "name": "Unit",
+                                "url": "https://unit.example.test/",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            options = CrawlOptions(
+                config_path=str(config),
+                units_path=str(units),
+                db_path=str(directory / "crawler.sqlite"),
+                data_dir=temp,
+                incremental=True,
+                secondary_sources=1,
+            )
+            attempted = datetime(2026, 12, 10, tzinfo=UTC)
+            with patch("ustc_crawler.crawl.time.time", return_value=attempted.timestamp()):
+                for source_id, host in (
+                    ("discovery", "discovery"),
+                    ("secondary", "secondary"),
+                    ("unit-unit-example-test", "unit"),
+                ):
+                    crawler = AsyncCrawler(options)
+                    try:
+                        crawler.prepare()
+                        self.assertEqual(list(crawler.sources), [source_id])
+                        self.assertIn("primary", crawler.configured_sources)
+                        self.assertTrue(crawler.configured_sources["discovery"].discovery_only)
+                        with patch(
+                            "ustc_crawler.store.utc_now", return_value=attempted.isoformat()
+                        ):
+                            crawler.store.mark_done(f"https://{host}.example.test/", "HTTP 503")
+                    finally:
+                        await crawler.close()
+                complete = AsyncCrawler(options)
+                try:
+                    self.assertEqual((await complete.run())["secondary_sources"], [])
+                finally:
+                    await complete.close()
+            options.secondary_sources = 4
+            next_day = attempted + timedelta(days=1)
+            with patch("ustc_crawler.crawl.time.time", return_value=next_day.timestamp()):
+                next_round = AsyncCrawler(options)
+                try:
+                    next_round.prepare()
+                    self.assertEqual(
+                        list(next_round.sources), ["secondary", "unit-unit-example-test"]
+                    )
+                finally:
+                    await next_round.close()
 
 
 class SinceHelpersTests(unittest.TestCase):

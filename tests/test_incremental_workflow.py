@@ -264,6 +264,9 @@ def test_historical_failed_events_and_crawl_item_errors_do_not_mask_success(tmp_
     assert (tmp_path / "saved").exists()
     assert run.step("diagnostics").outputs["failed"] == "1"
     assert run.step("crawl").outputs["exit_code"] == "2"
+    summary = (tmp_path / "summary").read_text()
+    assert "Historical failed events: 1" in summary
+    assert "Health: healthy" in summary
     assert (
         json.loads(run.artifacts["Upload sync diagnostics"]["crawl-failures.json"])
         == current_failures

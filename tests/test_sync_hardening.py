@@ -284,10 +284,14 @@ class InvalidEventTests(SyncHardeningTestCase):
                     self.assertEqual(summary["acked"], 1)
                     self.assertEqual(summary["failed_events"], 5)
                     self.assertEqual(summary["failed"], 0)
+                    self.assertEqual(summary["health"], "degraded")
                     self.assertEqual(cli._failure_exit_code(summary), 2)
                     with store.database.session_factory() as session:
                         self.assertEqual(session.get(SyncRun, summary["runId"]).errors, 5)
-                    self.assertEqual(sync.sync()["failed_events"], 0)
+                    later_summary = sync.sync()
+                    self.assertEqual(later_summary["failed_events"], 0)
+                    self.assertEqual(later_summary["failed_backlog"], 5)
+                    self.assertEqual(later_summary["health"], "healthy")
                 finally:
                     sync.close()
             finally:
