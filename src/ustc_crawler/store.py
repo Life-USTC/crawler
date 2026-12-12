@@ -8,11 +8,13 @@ import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import batched
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from .canonicalize import host_matches, looks_like_asset, looks_like_binary, normalize_url
@@ -172,32 +174,39 @@ class Store:
         self.database.close()
 
     def add_source(self, source: SourceConfig) -> None:
-        self._core.execute(
-            """INSERT INTO sources(id,name,organization_level,allowed_hosts,blocked_hosts,seed_urls,aliases,discovery_only,max_images_per_page,created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(id) DO UPDATE SET name=excluded.name,
-                 organization_level=excluded.organization_level, allowed_hosts=excluded.allowed_hosts,
-                 blocked_hosts=excluded.blocked_hosts,
-                 seed_urls=excluded.seed_urls, aliases=excluded.aliases, discovery_only=excluded.discovery_only,
-                 max_images_per_page=excluded.max_images_per_page""",
-            (
-                source.id,
-                source.name,
-                source.organization_level,
-                json.dumps(source.allowed_hosts, ensure_ascii=False),
-                json.dumps(source.blocked_hosts, ensure_ascii=False),
-                json.dumps(source.seed_urls, ensure_ascii=False),
-                json.dumps(source.aliases, ensure_ascii=False),
-                int(source.discovery_only),
-                source.max_images_per_page,
-                utc_now(),
-            ),
-        )
-        self._core.commit()
+        self.add_sources([source])
 
     def add_sources(self, sources: Iterable[SourceConfig]) -> None:
-        for source in sources:
-            self.add_source(source)
+        """Register one consistent configuration, preserving each source's creation time."""
+        created = utc_now()
+        rows = [
+            {
+                "id": source.id,
+                "name": source.name,
+                "organization_level": source.organization_level,
+                "allowed_hosts": json.dumps(source.allowed_hosts, ensure_ascii=False),
+                "blocked_hosts": json.dumps(source.blocked_hosts, ensure_ascii=False),
+                "seed_urls": json.dumps(source.seed_urls, ensure_ascii=False),
+                "aliases": json.dumps(source.aliases, ensure_ascii=False),
+                "discovery_only": int(source.discovery_only),
+                "max_images_per_page": source.max_images_per_page,
+                "created_at": created,
+            }
+            for source in sources
+        ]
+        if not rows:
+            return
+        insert = sqlite_insert(Source.__table__)
+        updates = {key: insert.excluded[key] for key in rows[0] if key not in {"id", "created_at"}}
+        upsert = insert.on_conflict_do_update(
+            index_elements=[Source.id],
+            set_=updates,
+            where=or_(
+                *(Source.__table__.c[key].is_distinct_from(value) for key, value in updates.items())
+            ),
+        )
+        with self.database.session_factory.begin() as session:
+            session.execute(upsert, rows)
 
     def source_descriptor(self, source_id: str):
         """Return the persisted source snapshot used by ingestion batches."""
@@ -403,15 +412,20 @@ class Store:
 
     def last_seed_attempt(self, source_id: str, seed_urls: list[str]) -> int:
         """Return the last recorded attempt at a configured seed, in UTC seconds."""
-        if not seed_urls:
-            return 0
-        placeholders = ",".join("?" for _ in seed_urls)
-        row = self._core.execute(
-            f"""SELECT MAX(unixepoch(fetched_at)) AS attempted
-                FROM frontier WHERE source_id=? AND url IN ({placeholders})""",
-            (source_id, *seed_urls),
-        ).fetchone()
-        return int(row["attempted"] or 0)
+        return self.last_seed_attempts(dict.fromkeys(seed_urls, source_id)).get(source_id, 0)
+
+    def last_seed_attempts(self, owners: dict[str, str]) -> dict[str, int]:
+        """Find each source's latest attempt, ignoring seeds that have changed owners."""
+        attempts = dict.fromkeys(owners.values(), 0)
+        with self.database.session_factory() as session:
+            for urls in batched(owners, 500):
+                query = select(
+                    Frontier.url, Frontier.source_id, func.unixepoch(Frontier.fetched_at)
+                ).where(Frontier.url.in_(urls))
+                for url, source_id, attempted in session.execute(query):
+                    if attempted is not None and owners[url] == source_id:
+                        attempts[source_id] = max(attempts[source_id], attempted)
+        return attempts
 
     def reset_seeds_and_listings(self, source_seeds: dict[str, set[str]]) -> int:
         """Re-enqueue seed URLs and news/course listing pages for incremental recrawl.

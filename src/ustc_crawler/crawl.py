@@ -233,22 +233,26 @@ class AsyncCrawler:
             primary, _ = load_config(self.options.config_path)
             primary_ids = {source.id for source in primary if not source.discovery_only}
             now = time.time()
-            due = []
+            owners = {}
             for source in eligible_sources.values():
                 if source.id in primary_ids:
                     continue
-                seeds = [normalize_url(seed) for seed in source.seed_urls if seed]
-                owned_seeds = [seed for seed in seeds if self._source_for_url(seed) == source]
-                if not owned_seeds:
-                    continue
-                last_attempt = self.store.last_seed_attempt(source.id, owned_seeds)
+                for seed in source.seed_urls:
+                    if not seed:
+                        continue
+                    url = normalize_url(seed)
+                    if self._source_for_url(url) == source:
+                        owners[url] = source.id
+
+            due = []
+            for source_id, last_attempt in self.store.last_seed_attempts(owners).items():
                 interval = (
                     DISCOVERY_CRAWL_INTERVAL_SECONDS
-                    if source.discovery_only
+                    if eligible_sources[source_id].discovery_only
                     else SECONDARY_CRAWL_INTERVAL_SECONDS
                 )
                 if now - last_attempt >= interval:
-                    due.append((last_attempt, source.id))
+                    due.append((last_attempt, source_id))
             self.sources = {
                 source_id: eligible_sources[source_id] for _, source_id in sorted(due)[:secondary]
             }
