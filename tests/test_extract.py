@@ -181,6 +181,13 @@ class ExtractTests(unittest.TestCase):
         for source, description, expected in (
             ("unit-math-ustc-edu-cn", "中国科学技术大学", "欢迎报名"),
             ("unit-math-ustc-edu-cn", "中国科学技术大学数学论坛", "中国科学技术大学数学论坛"),
+            ("hospital", "中国科学技术大学医院", "欢迎报名"),
+            ("hospital", "中国科学技术大学医院义诊", "中国科学技术大学医院义诊"),
+            ("unit-env-ustc-edu-cn", "学校描述", "欢迎报名"),
+            ("unit-sz-ustc-edu-cn", "中国科学技术大学,苏州高等研究院,", "欢迎报名"),
+            ("supercomputing", "国科学技术大学", "欢迎报名"),
+            ("supercomputing", "中国科学技术大学", "中国科学技术大学"),
+            ("news", "中国科学技术大学医院", "中国科学技术大学医院"),
             ("supplemental-young", "中国科学技术大学", "中国科学技术大学"),
             ("news", "科大校团委", "科大校团委"),
             ("teaching", "明日报名", "明日报名"),
@@ -191,6 +198,25 @@ class ExtractTests(unittest.TestCase):
                 <meta property="og:description" content="欢迎报名"></head>
                 <body><h1>学术论坛日程</h1><div class="wp_articlecontent">
                 <p>各场报告的时间、场地与报名方式见附件。</p></div></body></html>
+                """
+                page = extract_page(
+                    "https://example.edu/2026/1210/c1a12/page.htm", html, source_id=source
+                )
+                assert page.article is not None
+                self.assertEqual(page.article.summary, expected)
+
+    def test_summary_skips_multiple_site_labels_but_keeps_short_status(self) -> None:
+        for source, descriptions, expected in (
+            ("welcome", ("USTC", "中国科大迎新管理"), ""),
+            ("welcome", ("中国科大迎新管理", " USTC ", "报到时间调整"), "报到时间调整"),
+            ("unit-chem-ustc-edu-cn", ("中国科学技术大学", "公示结束"), "公示结束"),
+        ):
+            with self.subTest(source=source, descriptions=descriptions):
+                meta = "".join(f'<meta name="description" content="{v}">' for v in descriptions)
+                html = f"""
+                <html><head>{meta}</head><body><h1>校园通知</h1>
+                <div class="wp_articlecontent"><p>请同学们留意最新安排，详细信息见附件。</p></div>
+                </body></html>
                 """
                 page = extract_page(
                     "https://example.edu/2026/1210/c1a12/page.htm", html, source_id=source
