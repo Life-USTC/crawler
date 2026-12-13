@@ -12,7 +12,7 @@ from shutil import copyfileobj
 from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
 
 from bs4 import BeautifulSoup
-from sqlalchemy import create_engine, event
+from sqlalchemy import URL, create_engine, event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
@@ -39,7 +39,9 @@ class DashboardStore:
         if not self.db_path.is_file():
             raise FileNotFoundError(f"SQLite database does not exist: {self.db_path}")
         self.engine = create_engine(
-            f"sqlite:///file:{self.db_path.as_posix()}?mode=ro&uri=true",
+            URL.create(
+                "sqlite", database=self.db_path.as_uri(), query={"mode": "ro", "uri": "true"}
+            ),
             connect_args={"check_same_thread": False, "timeout": 5, "uri": True},
             poolclass=NullPool,
         )

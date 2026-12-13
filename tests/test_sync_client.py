@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import signal
 import threading
 import time
@@ -1323,8 +1322,6 @@ class SyncClientTests(unittest.TestCase):
             root = Path(temp)
             work = root / "repo"
             work.mkdir()
-            # Alembic resolves its script directory relative to the cwd.
-            shutil.copytree(Path(__file__).resolve().parents[1] / "alembic", work / "alembic")
             previous_cwd = Path.cwd()
             os.chdir(work)
             try:

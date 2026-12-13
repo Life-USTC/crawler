@@ -32,6 +32,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/ustc_crawler"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"alembic.ini" = "ustc_crawler/alembic.ini"
+"alembic" = "ustc_crawler/alembic"
+
 [dependency-groups]
 dev = ["ruff>=0.16.0", "pytest>=8.0", "pytest-timeout>=2.3"]
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from logging.config import fileConfig
 
-from sqlalchemy import engine_from_config, pool
+from sqlalchemy import URL, engine_from_config, pool
 
 from alembic import context
 from ustc_crawler.db.models import Base
@@ -15,7 +15,11 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 
-def _database_url() -> str:
+def _database_url() -> str | URL:
+    # The crawler selects an archive explicitly. Only the standalone Alembic
+    # command should use its environment override.
+    if "database_url" in config.attributes:
+        return config.attributes["database_url"]
     return os.environ.get("USTC_CRAWLER_DATABASE_URL", config.get_main_option("sqlalchemy.url"))
 
 

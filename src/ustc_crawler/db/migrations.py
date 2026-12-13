@@ -1,22 +1,31 @@
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 
 from alembic.config import Config
-from sqlalchemy import create_engine
+from sqlalchemy import URL
 
 from alembic import command
+
+from .engine import Database
 
 ALEMBIC_HEAD = "0008_assets_source_url_index"
 
 
 def _config(database_path: Path) -> Config:
-    repository_root = Path(__file__).resolve().parents[3]
-    config_path = repository_root / "alembic.ini"
+    # Wheels include the checkout's INI and revisions inside the package.
+    package = Path(__file__).resolve().parents[1]
+    config_path = package / "alembic.ini"
+    if not config_path.is_file() and package.parent.name == "src":
+        config_path = package.parents[1] / "alembic.ini"
     if not config_path.is_file():
         raise RuntimeError(f"Alembic configuration is missing: {config_path}")
-    config = Config(str(config_path))
-    config.set_main_option("sqlalchemy.url", f"sqlite:///{database_path}")
+    url = URL.create("sqlite", database=str(database_path))
+    config = Config(str(config_path), attributes={"database_url": url})
+    # Alembic injects the package directory into %(here)s without escaping
+    # literal percent signs for ConfigParser interpolation.
+    config.file_config["DEFAULT"]["here"] = str(config_path.parent).replace("%", "%%")
     return config
 
 
@@ -28,14 +37,7 @@ def upgrade_database(database_path: str | Path) -> None:
     command.upgrade(_config(path), "head")
     # WAL is a database-level setting.  Initialize it once after an explicit
     # migration instead of changing journal mode on every pooled connection.
-    engine = create_engine(
-        f"sqlite:///{path}",
-        pool_size=1,
-        max_overflow=0,
-        connect_args={"check_same_thread": False, "timeout": 30},
-    )
-    try:
-        with engine.connect() as connection:
+    with closing(Database(path, create_schema=False)) as database:
+        database.assert_schema_head(ALEMBIC_HEAD)
+        with database.connect() as connection:
             connection.exec_driver_sql("PRAGMA journal_mode=WAL")
-    finally:
-        engine.dispose()

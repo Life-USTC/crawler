@@ -53,3 +53,11 @@ jobs:
       - run: uv run pytest -q
       - run: uv run ustc-crawler --help
       - run: uv build
+      - name: Initialize an archive with the installed wheel outside the checkout
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/crawler 100%
+        run: |
+          uv sync --locked --no-install-project --no-dev --offline
+          uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$UV_PROJECT_ENVIRONMENT/bin/ustc-crawler" db-upgrade --db "archive 100%.sqlite"
