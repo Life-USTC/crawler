@@ -7,6 +7,7 @@ import json
 import os
 import time
 import unittest
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,7 +19,7 @@ from ustc_crawler import cli
 from ustc_crawler.cli import _sigterm_as_keyboard_interrupt, build_parser, main
 from ustc_crawler.db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ustc_crawler.models import ArticleDocument, SourceConfig
-from ustc_crawler.store import Store
+from ustc_crawler.store import Store, article_bundle_path
 from ustc_crawler.sync.client import (
     DeliveryResult,
     ImmutableObjectChangedError,
@@ -400,6 +401,97 @@ class InvalidEventTests(SyncHardeningTestCase):
                     self.assertEqual(old.payload_json, old_payload)
             finally:
                 store.close()
+
+    def test_rebuild_keeps_identical_bundle_files_and_repairs_corruption(self) -> None:
+        with TemporaryDirectory() as temp, closing(self._store(Path(temp))) as store:
+            article = self._article(1)
+            store.save_article(article)
+            bundle = article_bundle_path(store.data_dir, article.url)
+            html = bundle.with_suffix(".html")
+            os.utime(html, (1, 1))
+            self.assertEqual(store.rebuild_markdown()["changed"], 1)
+            self.assertEqual(html.stat().st_mtime, 1)
+
+            expected = bundle.read_bytes()
+            os.utime(bundle, (1, 1))
+            self.assertEqual(store.rebuild_markdown()["changed"], 0)
+            self.assertEqual(bundle.stat().st_mtime, 1)
+            self.assertEqual(html.stat().st_mtime, 1)
+
+            # A same-size corrupt file and a link to correct bytes both need repair.
+            bundle.write_bytes(b"x" * len(expected))
+            original = html.rename(Path(temp) / "original.html")
+            html.symlink_to(original)
+            self.assertEqual(store.rebuild_markdown()["errors"], 0)
+            self.assertEqual(bundle.read_bytes(), expected)
+            self.assertFalse(html.is_symlink())
+            self.assertEqual(html.read_bytes(), article.body_html.encode())
+            self.assertEqual(original.read_bytes(), html.read_bytes())
+
+            alias = Path(temp) / "linked.json"
+            alias.hardlink_to(bundle)
+            self.assertEqual(store.rebuild_markdown()["errors"], 0)
+            self.assertFalse(bundle.samefile(alias))
+            self.assertEqual(alias.read_bytes(), expected)
+
+    def test_rebuild_reuses_page_attachments_and_refreshes_source_policy(self) -> None:
+        with TemporaryDirectory() as temp, closing(self._store(Path(temp))) as store:
+            first = self._article(1)
+            first.source_page_url = "https://example.edu/original/1"
+            store.save_article(first)
+            for number in range(2, 7):
+                store.save_article(self._article(number))
+            for index, url in enumerate((first.url, first.source_page_url)):
+                store.save_asset(
+                    url=f"https://example.edu/files/{index}.pdf",
+                    source_url=url,
+                    body=f"attachment {index}".encode(),
+                    mime_type="application/pdf",
+                )
+
+            reads = {"assets": 0, "sources": 0}
+
+            def count_reads(_conn, _cursor, statement, *_args):
+                for table in reads:
+                    if f"FROM {table}" in statement:
+                        reads[table] += 1
+
+            def update_source(progress):
+                if progress["scanned"] == 3:
+                    source = self._source()
+                    source.discovery_only = True
+                    store.add_source(source)
+
+            event.listen(store.database.engine, "before_cursor_execute", count_reads)
+            try:
+                result = store.rebuild_markdown(chunk_size=3, progress=update_source)
+            finally:
+                event.remove(store.database.engine, "before_cursor_execute", count_reads)
+
+            self.assertEqual(result["changed"], 6)
+            self.assertEqual(result["enqueued"], 3)
+            self.assertEqual(result["errors"], 0)
+            self.assertEqual(reads, {"assets": 2, "sources": 2})
+            with store.database.session_factory() as session:
+                payloads = [
+                    json.loads(row.payload_json) for row in session.scalars(select(SyncOutbox))
+                ]
+            self.assertEqual(
+                {
+                    item["canonicalUrl"]: [
+                        obj["sourceUrl"] for obj in item["objects"] if obj["kind"] == "asset"
+                    ]
+                    for item in payloads
+                },
+                {
+                    first.url: [
+                        "https://example.edu/files/0.pdf",
+                        "https://example.edu/files/1.pdf",
+                    ],
+                    self._article(2).url: [],
+                    self._article(3).url: [],
+                },
+            )
 
     def test_rebuild_reports_error_location_and_continues(self) -> None:
         from unittest.mock import patch
@@ -878,16 +970,16 @@ class SigtermTests(SyncHardeningTestCase):
             for number in (1, 2):
                 store.save_article(self._article(number))
             store.close()
-            original = Store.enqueue_article_for_sync
+            original = IngestionOutbox.enqueue_article
 
-            def enqueue_and_interrupt(current, article, **kwargs):
-                result = original(current, article, **kwargs)
+            def enqueue_and_interrupt(outbox, article, data_dir, **kwargs):
+                result = original(outbox, article, data_dir, **kwargs)
                 os.kill(os.getpid(), signal.SIGTERM)
                 return result
 
             before = signal.getsignal(signal.SIGTERM)
             with unittest.mock.patch.object(
-                Store, "enqueue_article_for_sync", enqueue_and_interrupt
+                IngestionOutbox, "enqueue_article", enqueue_and_interrupt
             ):
                 code = main(
                     [

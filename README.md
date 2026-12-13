@@ -101,8 +101,7 @@ uv run ustc-crawler serve
 
 改进 Markdown 图片规则后可以直接从已保存的文章 `body_html` 修复数据。正文 HTML
 仍作为源归档保存，修复会从它生成使用 `/api/publications/images/{sha256}` 地址的 Markdown。
-`sha256` 是图片绝对源地址 UTF-8 字节的 SHA-256。大归档可以用 URL 游标和条数分块，
-每次完成一个分块后只为实际处理的 article 写入同步 outbox：
+`sha256` 是图片绝对源地址 UTF-8 字节的 SHA-256。归档较大时，可以用 URL 游标和条数分批修复。
 
 ```bash
 uv run ustc-crawler rebuild-markdown \
@@ -115,13 +114,19 @@ uv run ustc-crawler rebuild-markdown \
   --limit 1000
 ```
 
-`rebuild-markdown --source` 只处理所选来源的已保存文章；`--limit 0` 表示全部文章，
-`--after-url` 是按 article URL 排序的独占游标。此命令只更新 `body_markdown` 和图片
-源元数据，原始 HTML 与其它文章字段保持不变，并按实际 article URL 写入 outbox。
-重复执行会复用已有 revision 事件。需要同时应用完整解析规则（例如分类或正文抽取）时，
-再使用 `reindex`；它同样会按实际重建的 canonical article 直接入队，不使用页面游标
-作为同步游标。只需要同步已经用新规则抓取的文章，或重试此前只完成重建而未入队的记录
-时，可以运行 `sync-backfill`；它使用按文章 URL 排序的独立 `--after-url` 和 `--limit`：
+`rebuild-markdown --source` 只处理所选来源的已保存文章。`--limit 0` 表示不限制条数，
+`--after-url` 从指定文章 URL 之后继续。修复只更新 `body_markdown` 和图片源元数据，
+原始 HTML 与其他文章字段保持不变。内容相同的普通 JSON 和 HTML 文件保留原修改时间。
+缺失或损坏的归档文件会重新生成，符号链接和硬链接会替换为独立文件。
+
+每个分块批量读取附件。同一来源的同步配置在分块内只读取一次，下一分块会重新加载。
+符合发布条件的文章逐篇写入本地 outbox，重复执行会复用已有的版本事件。
+只用于发现链接的来源也会修复本地归档，但不会生成发布事件。
+
+需要重新分类或抽取正文时，使用 `reindex` 应用完整解析规则。它按实际重建的文章 URL
+直接入队，页面游标只用于重建。已经按新规则抓取的文章，以及已重建但未入队的文章，
+可以运行 `sync-backfill` 补充同步。该命令有独立的 `--after-url` 和 `--limit`，
+同样按文章 URL 排序。
 
 ```bash
 uv run ustc-crawler sync-backfill \
