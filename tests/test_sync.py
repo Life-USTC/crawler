@@ -104,6 +104,25 @@ class IngestionProtocolTests(unittest.TestCase):
         self.assertEqual(corrected.summary, "周三下午调课")
         self.assertNotEqual(corrected.revision_hash, without.revision_hash)
 
+    def test_featured_teaching_story_keeps_its_leaf_category_and_news_type(self) -> None:
+        html = """
+        <html><head><meta property="article:published_time" content="2026-09-01"></head>
+        <body><div class="breadcrumbs">
+          <a class="taxonomy category" href="/category/notice">通知新闻</a>
+          <a class="taxonomy category" href="/category/notice/notice-info">信息</a>
+          <span>教学成果展在校内举办</span>
+        </div>
+        <article><h1>教学成果展在校内举办</h1><p>师生们在活动中心交流课程项目和学习心得。</p></article>
+        </body></html>
+        """
+        page = extract_page(
+            "https://www.teach.ustc.edu.cn/featured/1.html", html, source_id="teaching"
+        )
+        assert page.article is not None
+        item = build_publication(page.article)
+        self.assertEqual(item.category, "信息")
+        self.assertEqual(item.publication_type, "news")
+
     def test_missing_only_is_explicit_and_live_payload_is_unchanged(self) -> None:
         payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
         repair = IngestionBatch.model_validate(payload | {"revisionPolicy": "missingOnly"})

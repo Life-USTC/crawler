@@ -609,7 +609,7 @@ def _split_breadcrumb(text: str) -> list[str]:
     return [seg.strip() for seg in re.split(r"[>/»›\\|｜]", text) if seg.strip()]
 
 
-def _category_from_breadcrumbs(soup: BeautifulSoup) -> str:
+def _category_from_breadcrumbs(soup: BeautifulSoup, *, source_id: str, title: str) -> str:
     """Extract the deepest meaningful segment from breadcrumb navigation."""
     for selector in BREADCRUMB_SELECTORS:
         node = soup.select_one(selector)
@@ -623,8 +623,16 @@ def _category_from_breadcrumbs(soup: BeautifulSoup) -> str:
         if not segments:
             segments = _split_breadcrumb(_text(node.get_text(" ", strip=True)))
         meaningful = [seg for seg in segments if not _is_generic_category(seg)]
-        if meaningful:
-            return meaningful[-1]
+        if not meaningful:
+            continue
+        category = meaningful[-1]
+        if source_id == "teaching" and category == title:
+            # Teaching Affairs appends the title after its WordPress category links.
+            # Even 信息 is a real leaf here. Its parent 通知新闻 can change the article type.
+            links = node.select("a.taxonomy.category[href]")
+            if links and _text(links[-1]["href"]):
+                return _text(links[-1].get_text(" ", strip=True)) or category
+        return category
     return ""
 
 
@@ -1457,7 +1465,7 @@ def extract_page(
     category = (
         _text(article_ld.get("articleSection"))
         or _first_meta(soup, "article:section", "category")
-        or _category_from_breadcrumbs(soup)
+        or _category_from_breadcrumbs(soup, source_id=source_id, title=title)
         or _first_non_generic_section_heading(soup, title)
     )
     _clean_root(root)
