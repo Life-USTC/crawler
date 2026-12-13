@@ -156,6 +156,48 @@ class ExtractTests(unittest.TestCase):
         assert page.article is not None
         self.assertEqual(page.article.title, "我校与合作伙伴举行线上会谈")
 
+    def test_article_summary_skips_repeated_site_labels(self) -> None:
+        html = """
+        <html><head>
+        <meta name="description" content=" 科大校团委 ">
+        <meta property="og:description" content="社团活动预告">
+        <meta name="description" content="科大校团委">
+        <meta name="description" content="周五在活动中心举办   手作体验。">
+        </head><body><h1>校园手作体验活动</h1>
+        <div class="wp_articlecontent"><p>活动详情、报名条件和注意事项请阅读正文。</p></div>
+        </body></html>
+        """
+        page = extract_page(
+            "https://young.ustc.edu.cn/2026/1210/c1a12/page.htm",
+            html,
+            source_id="supplemental-young",
+        )
+        assert page.article is not None
+        self.assertEqual(page.article.summary, "周五在活动中心举办 手作体验。")
+        self.assertEqual(page.article.title, "校园手作体验活动")
+        self.assertEqual(page.article.published_at, "2026-12-10")
+
+    def test_summary_label_filter_is_exact_and_source_specific(self) -> None:
+        for source, description, expected in (
+            ("unit-math-ustc-edu-cn", "中国科学技术大学", "欢迎报名"),
+            ("unit-math-ustc-edu-cn", "中国科学技术大学数学论坛", "中国科学技术大学数学论坛"),
+            ("supplemental-young", "中国科学技术大学", "中国科学技术大学"),
+            ("news", "科大校团委", "科大校团委"),
+            ("teaching", "明日报名", "明日报名"),
+        ):
+            with self.subTest(source=source, description=description):
+                html = f"""
+                <html><head><meta name="description" content="{description}">
+                <meta property="og:description" content="欢迎报名"></head>
+                <body><h1>学术论坛日程</h1><div class="wp_articlecontent">
+                <p>各场报告的时间、场地与报名方式见附件。</p></div></body></html>
+                """
+                page = extract_page(
+                    "https://example.edu/2026/1210/c1a12/page.htm", html, source_id=source
+                )
+                assert page.article is not None
+                self.assertEqual(page.article.summary, expected)
+
     def test_university_meta_title_drops_site_suffix(self) -> None:
         html = """
         <html><head><title>校园班车运行时刻表（2026年8月30日试运行）-中国科学技术大学</title>
