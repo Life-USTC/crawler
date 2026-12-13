@@ -38,6 +38,11 @@ DATE_PATTERNS = (
         r"(?P<y>20\d{2})(?P<m>\d{2})(?P<d>\d{2})(?:[ T](?P<h>\d{2})(?P<mi>\d{2})(?P<s>\d{2}))?"
     ),
 )
+SITE_DESCRIPTION_LABELS = {
+    "teaching": "中国科学技术大学教务处主页",
+    "unit-math-ustc-edu-cn": "中国科学技术大学",
+    "supplemental-young": "科大校团委",
+}
 REMOVE_TAGS = {"script", "style", "noscript", "template", "svg", "canvas", "iframe"}
 CONTENT_SELECTORS = (
     "#Content",
@@ -535,6 +540,24 @@ def _first_meta(soup: BeautifulSoup, *names: str) -> str:
         )
         if element and element.get("content"):
             return _text(element["content"])
+    return ""
+
+
+def _article_summary(soup: BeautifulSoup, source_id: str, description: Any) -> str:
+    summary = _text(description) or _first_meta(soup, "description", "og:description")
+    if summary != SITE_DESCRIPTION_LABELS.get(source_id):
+        return summary
+
+    # The Youth League template puts its site label before a second, article-specific
+    # description. Keep ordinary descriptions ahead of Open Graph fallbacks.
+    tags = (soup.head or soup).find_all("meta", content=True)
+    for name in ("description", "og:description"):
+        for tag in tags:
+            if name not in (tag.get("name"), tag.get("property")):
+                continue
+            candidate = _text(tag["content"])
+            if candidate and candidate != summary:
+                return candidate
     return ""
 
 
@@ -1440,9 +1463,7 @@ def extract_page(
         keywords_meta = _first_meta(soup, "keywords")
         if author and len(author) >= 4 and keywords_meta and author in keywords_meta:
             author = ""
-    summary = _text(article_ld.get("description")) or _first_meta(
-        soup, "description", "og:description"
-    )
+    summary = _article_summary(soup, source_id, article_ld.get("description"))
     images = _image_refs(root, url)
     known_images = {image.url for image in images}
     for target in image_source_urls(body_html, base_url=url):

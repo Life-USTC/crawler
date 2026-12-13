@@ -12,6 +12,7 @@ from sqlalchemy import func, select, text
 
 from ustc_crawler.db import ALEMBIC_HEAD
 from ustc_crawler.db.models import Article, SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
+from ustc_crawler.extract import extract_page
 from ustc_crawler.markdown import html_to_markdown, image_source_hash, local_image_url
 from ustc_crawler.models import ArticleDocument, ImageRef, SourceConfig
 from ustc_crawler.store import Store, article_bundle_path
@@ -79,6 +80,29 @@ class IngestionProtocolTests(unittest.TestCase):
                 batchId="batch-0001",
                 objects=[{"kind": "body_html", "sha256": "b" * 64}] * 101,
             )
+
+    def test_site_label_and_absent_summary_share_a_revision(self) -> None:
+        url = "https://www.teach.ustc.edu.cn/notice/notice-info/1.html"
+        html = """
+        <html><head>{meta}</head><body>
+        <h1>关于课程安排的通知</h1>
+        <article><p>请同学们留意最新课程安排，并按时到指定教室上课。</p></article>
+        </body></html>
+        """
+
+        def revision(meta: str) -> IngestionPublication:
+            page = extract_page(url, html.format(meta=meta), source_id="teaching")
+            assert page.article is not None
+            return build_publication(page.article)
+
+        label = '<meta name="description" content="中国科学技术大学教务处主页">'
+        without = revision("")
+        branded = revision(label)
+        self.assertIsNone(branded.summary)
+        self.assertEqual(branded.revision_hash, without.revision_hash)
+        corrected = revision(label + '<meta name="description" content="周三下午调课">')
+        self.assertEqual(corrected.summary, "周三下午调课")
+        self.assertNotEqual(corrected.revision_hash, without.revision_hash)
 
     def test_missing_only_is_explicit_and_live_payload_is_unchanged(self) -> None:
         payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
