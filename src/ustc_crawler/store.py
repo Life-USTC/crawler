@@ -8,8 +8,10 @@ import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import cache
 from itertools import batched
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -63,6 +65,20 @@ def _atomic_write_bytes(target: Path, body: bytes) -> None:
         os.replace(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _write_bundle_bytes(target: Path, body: bytes) -> None:
+    """Keep matching regular files, restoring missing or stale ones atomically."""
+    try:
+        current = target.lstat()
+        if S_ISREG(current.st_mode) and current.st_nlink == 1 and current.st_size == len(body):
+            with target.open("rb") as handle:
+                if handle.read(len(body) + 1) == body:
+                    return
+    except OSError:
+        # Missing or unreadable files still go through the atomic write path.
+        pass
+    _atomic_write_bytes(target, body)
 
 
 def article_bundle_key(url: str) -> str:
@@ -1134,7 +1150,7 @@ class Store:
                 classifier_version=values["classifier_version"],
             )
             asset_paths: dict[str, tuple[str, str]] = {}
-            for source_url in (article_url, source_page_url):
+            for source_url in dict.fromkeys((article_url, source_page_url)):
                 for asset in assets_by_source.get(source_url, ()):
                     if not asset["local_path"]:
                         continue
@@ -1181,11 +1197,14 @@ class Store:
         errors = 0
         cursor = after_url
         remaining = limit
+        outbox = IngestionOutbox(self.database)
         while True:
             page_limit = min(chunk_size, remaining) if remaining else chunk_size
             snapshots = self.sync_article_snapshot_page(cursor, page_limit, source_ids)
             if not snapshots:
                 break
+            # Keep discovery policy current between pages, even during a long repair.
+            source_for_page = cache(self.source_descriptor)
             for snapshot in snapshots:
                 article = snapshot.article
                 cursor = article.url
@@ -1210,12 +1229,18 @@ class Store:
                         changed += 1
                     article.body_markdown = body_markdown
                     self.write_article_bundle(article)
+                    # Release the single pooled SQLite connection before ORM reads.
                     self._core.commit()
-                    # The Core connection is the single pooled SQLite
-                    # connection.  Release it before the ORM-backed outbox
-                    # helper resolves the source descriptor.
-                    if self.enqueue_article_for_sync(article) is not None:
-                        enqueued += 1
+                    source = source_for_page(article.source_id)
+                    if source.discovery_only:
+                        continue
+                    outbox.enqueue_article(
+                        article,
+                        self.data_dir,
+                        source=source,
+                        asset_paths=snapshot.asset_paths,
+                    )
+                    enqueued += 1
                 except (OSError, ValueError, KeyError) as exc:
                     errors += 1
                     if progress is not None:
@@ -1279,11 +1304,11 @@ class Store:
                 for image in article.images
             ],
         }
-        _atomic_write_bytes(
+        _write_bundle_bytes(
             base.with_suffix(".json"),
             json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
         )
-        _atomic_write_bytes(base.with_suffix(".html"), article.body_html.encode("utf-8"))
+        _write_bundle_bytes(base.with_suffix(".html"), article.body_html.encode("utf-8"))
 
     def rebuild_article_bundles(self) -> dict[str, int]:
         """Rebuild every URL-specific JSON/HTML article archive from SQLite."""
