@@ -32,6 +32,11 @@ data/                    本地运行数据，不提交 Git
 此命令会为旧归档补建附件来源索引。只读预览不会自动升级数据库。
 首次抓取会直接创建最新结构。
 
+安装 wheel 后，可以在任意工作目录运行 `ustc-crawler db-upgrade --db 路径`。
+相对路径以当前工作目录为准。迁移脚本随包安装，无需复制仓库中的 `alembic/`。
+`USTC_CRAWLER_DATABASE_URL` 只供单独调用 Alembic 时使用，爬虫命令始终使用
+`--db` 指定的归档，省略时使用 `data/crawler.sqlite`。
+
 ```bash
 uv sync --locked
 uv run ustc-crawler discover-ustc

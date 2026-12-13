@@ -1,11 +1,15 @@
+import os
 import sqlite3
 import unittest
-from contextlib import closing
+from contextlib import chdir, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from alembic.config import Config
 
 from alembic import command
-from ustc_crawler.db import upgrade_database
+from ustc_crawler.db import ALEMBIC_HEAD, upgrade_database
 from ustc_crawler.db.migrations import _config
 from ustc_crawler.store import Store
 from ustc_crawler.web import DashboardStore
@@ -20,6 +24,38 @@ def _indexes(db_path: Path) -> dict[str, tuple[str, str | None]]:
         return {name: (table, sql) for name, table, sql in rows}
     finally:
         connection.close()
+
+
+class ArchivePathTests(unittest.TestCase):
+    def test_crawler_uses_the_requested_file_despite_an_alembic_override(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            other = root / "other.sqlite"
+            with patch.dict(os.environ, {"USTC_CRAWLER_DATABASE_URL": f"sqlite:///{other}"}):
+                upgrade_database(root / "requested.sqlite")
+            self.assertFalse(other.exists())
+            with closing(sqlite3.connect(root / "requested.sqlite")) as db:
+                self.assertEqual(
+                    db.execute("SELECT version_num FROM alembic_version").fetchone(),
+                    (ALEMBIC_HEAD,),
+                )
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("wal",))
+
+    def test_standalone_alembic_honors_its_environment_override(self) -> None:
+        config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        with TemporaryDirectory() as temp, chdir(temp):
+            target = Path(temp) / "standalone.sqlite"
+            with patch.dict(os.environ, {"USTC_CRAWLER_DATABASE_URL": f"sqlite:///{target}"}):
+                command.upgrade(config, "head")
+            self.assertIn("assets_source_url_idx", _indexes(target))
+
+    def test_archive_path_is_literal_outside_the_checkout(self) -> None:
+        with TemporaryDirectory() as temp, chdir(temp):
+            archive = Path("100% 归档 #1?.sqlite" if os.name == "posix" else "100% 归档 #1.sqlite")
+            upgrade_database(archive)
+            upgrade_database(archive)
+            with closing(Store(archive, "data")), closing(DashboardStore(archive, "data")):
+                self.assertEqual(list(Path().glob("*.sqlite")), [archive])
 
 
 class SchemaIndexTests(unittest.TestCase):
