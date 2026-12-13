@@ -1547,6 +1547,33 @@ class ExtractTests(unittest.TestCase):
         assert page.article is not None
         self.assertEqual(page.article.category, "")
 
+    def test_teaching_breadcrumb_uses_the_linked_category_before_the_title(self) -> None:
+        title = "本科学习指南"
+        for source, last, classes, section, expected in (
+            ("teaching", title, "taxonomy category", "", "学生事务"),
+            ("teaching", title, "taxonomy category", "办事指南", "办事指南"),
+            ("teaching", "学习指南", "taxonomy category", "", "学习指南"),
+            ("teaching", title, "category", "", title),
+            ("news", title, "taxonomy category", "", title),
+        ):
+            with self.subTest(source=source, last=last, classes=classes, section=section):
+                html = f"""
+                <html><head><meta property="article:section" content="{section}">
+                <meta property="article:published_time" content="2026-09-01"></head><body>
+                <nav class="breadcrumbs">
+                  <span><a class="{classes}" href="/category/service">服务指南</a></span>
+                  <span><a class="{classes}" href="/category/service/student">学生事务</a></span>
+                  <span><span property="v:title">{last}</span></span>
+                </nav>
+                <article><h1>{title}</h1><p>请同学们查阅指南了解课程安排和办理流程。</p></article>
+                </body></html>
+                """
+                page = extract_page(
+                    "https://www.teach.ustc.edu.cn/service/1.html", html, source_id=source
+                )
+                assert page.article is not None
+                self.assertEqual(page.article.category, expected)
+
     def test_category_from_first_non_generic_section_heading(self) -> None:
         html = """
         <html><body><h1>通知公告</h1>
