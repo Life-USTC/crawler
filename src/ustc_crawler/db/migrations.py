@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 
 from alembic import command
 
-ALEMBIC_HEAD = "0007_sync_outbox_batch_index"
+ALEMBIC_HEAD = "0008_assets_source_url_index"
 
 
 def _config(database_path: Path) -> Config:
