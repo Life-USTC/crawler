@@ -1,6 +1,7 @@
 import json
 import threading
 import unittest
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,6 +10,7 @@ from urllib.parse import quote
 from urllib.request import urlopen
 
 from bs4 import BeautifulSoup
+from sqlalchemy import event
 
 from tests.support import store_core
 from ustc_crawler.models import SourceConfig
@@ -192,6 +194,57 @@ class DashboardTests(unittest.TestCase):
             self.data_dir / "media/aa/image.png",
         )
         self.assertIsNone(dashboard.local_path("../crawler.sqlite", "media"))
+
+    def test_news_count_and_rows_share_one_archive_snapshot(self) -> None:
+        with (
+            closing(Store(self.db_path, self.data_dir)) as writer,
+            closing(DashboardStore(self.db_path, self.data_dir)) as dashboard,
+        ):
+            # Publish a formerly duplicate article after the first read starts.
+            @event.listens_for(dashboard.engine, "after_cursor_execute", once=True)
+            def publish(*_args: object) -> None:
+                store_core(writer).execute(
+                    "UPDATE articles SET content_hash='revised' WHERE title='重复新闻'"
+                )
+                store_core(writer).commit()
+
+            rows, total, _ = dashboard.news()
+            self.assertEqual((total, len(rows)), (1, 1))
+            rows, total, _ = dashboard.news()
+            self.assertEqual((total, len(rows)), (2, 2))
+
+    def test_news_filters_and_paginates_the_selected_duplicate(self) -> None:
+        with closing(Store(self.db_path, self.data_dir)) as writer:
+            db = store_core(writer)
+            db.execute("UPDATE articles SET publication_type='news' WHERE title='重复新闻'")
+            for suffix, digest in (("b", None), ("a", "")):
+                db.execute(
+                    """
+                    INSERT INTO articles(url,source_id,title,body_text,content_hash,first_seen,last_seen)
+                    VALUES (?, 'news', ?, ?, ?, '2026-01-01', '2026-01-01')
+                    """,
+                    (f"https://news.example.test/{suffix}", suffix, "科大" * 130, digest),
+                )
+            db.commit()
+
+        with closing(DashboardStore(self.db_path, self.data_dir)) as dashboard:
+            rows, total, page = dashboard.news(page_size=2)
+            self.assertEqual((total, page), (3, 1))
+            self.assertEqual([row["title"] for row in rows], ["测试新闻", "a"])
+            self.assertEqual(rows[1]["excerpt"], "科大" * 120)
+            self.assertIsNone(rows[1]["published_at"])
+            self.assertNotIn("total", rows[0])
+            rows, total, page = dashboard.news(page=2, page_size=2)
+            self.assertEqual((total, page), (3, 2))
+            self.assertEqual([row["title"] for row in rows], ["b"])
+            self.assertEqual(dashboard.news(page=3, page_size=2), ([], 3, 3))
+            self.assertEqual(dashboard.news(query_text="无匹配"), ([], 0, 1))
+
+            # Search narrows candidates first. Type filtering follows winner selection.
+            self.assertEqual(dashboard.news(publication_type="news")[1], 2)
+            rows, total, _ = dashboard.news(query_text="重复", publication_type="news")
+            self.assertEqual(total, 1)
+            self.assertEqual(rows[0]["title"], "重复新闻")
 
     def test_publication_type_uses_section_metadata_without_broad_title_matches(self) -> None:
         store = Store(self.db_path, self.data_dir)
