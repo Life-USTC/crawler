@@ -1,9 +1,19 @@
 from __future__ import annotations
 
+import re
 import unicodedata
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
+
+# Unicode Cc consists of the C0 and C1 controls, ending at U+009F.
+_TEXT_ARTIFACTS = "\ufeff" + "".join(
+    char
+    for char in map(chr, range(0xA0))
+    if char not in "\t\n\r" and unicodedata.category(char) == "Cc"
+)
+_TEXT_ARTIFACT_PATTERN = re.compile(f"[{re.escape(_TEXT_ARTIFACTS)}]")
+_REMOVE_TEXT_ARTIFACTS = str.maketrans("", "", _TEXT_ARTIFACTS)
 
 
 def sanitize_text(value: str) -> str:
@@ -16,12 +26,10 @@ def sanitize_text(value: str) -> str:
     a value reaches storage or sync.
     """
 
-    return "".join(
-        character
-        for character in value
-        if character != "\ufeff"
-        and (character in "\t\n\r" or unicodedata.category(character) != "Cc")
-    )
+    # Reuse clean strings, but detach parser subclasses from their document.
+    if type(value) is str and _TEXT_ARTIFACT_PATTERN.search(value) is None:
+        return value
+    return str.translate(value, _REMOVE_TEXT_ARTIFACTS)
 
 
 def sanitize_json_value(value: Any) -> Any:

@@ -1,4 +1,6 @@
 import json
+import sys
+import unicodedata
 import unittest
 from dataclasses import replace
 from datetime import datetime
@@ -6,6 +8,7 @@ from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from bs4 import NavigableString
 from markdown_it import MarkdownIt
 from pydantic import ValidationError
 from sqlalchemy import func, select, text
@@ -14,7 +17,7 @@ from ustc_crawler.db import ALEMBIC_HEAD
 from ustc_crawler.db.models import Article, SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ustc_crawler.extract import extract_page
 from ustc_crawler.markdown import html_to_markdown, image_source_hash, local_image_url
-from ustc_crawler.models import ArticleDocument, ImageRef, SourceConfig
+from ustc_crawler.models import ArticleDocument, ImageRef, SourceConfig, sanitize_text
 from ustc_crawler.store import Store, article_bundle_path
 from ustc_crawler.sync.models import (
     IngestionBatch,
@@ -558,6 +561,23 @@ class IngestionProtocolTests(unittest.TestCase):
                     "title": " \t\n ",
                 }
             )
+
+    def test_text_cleanup_matches_unicode_categories(self) -> None:
+        # Check all code points in small blocks, including both ends of each range.
+        for start in range(0, sys.maxunicode + 1, 4096):
+            block = "".join(map(chr, range(start, min(start + 4096, sys.maxunicode + 1))))
+            expected = "".join(
+                char
+                for char in block
+                if char != "\ufeff" and (char in "\t\n\r" or unicodedata.category(char) != "Cc")
+            )
+            self.assertEqual(sanitize_text(block), expected)
+
+    def test_text_cleanup_returns_plain_text_for_parser_strings(self) -> None:
+        for value in ("选课通知", "\ufeff选课\x00通知"):
+            result = sanitize_text(NavigableString(value))
+            self.assertIs(type(result), str)
+            self.assertEqual(result, "选课通知")
 
     def test_publication_removes_control_characters_without_losing_layout(self) -> None:
         article = ArticleDocument(
