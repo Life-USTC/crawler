@@ -198,54 +198,45 @@ class DashboardStore:
             clauses.append("(a.title LIKE ? OR a.summary LIKE ? OR a.body_text LIKE ?)")
             needle = f"%{query_text}%"
             params.extend([needle, needle, needle])
-        type_expression = _publication_type_sql()
-        where = " AND ".join(clauses)
-        from_clause = (
-            "FROM articles a JOIN sources s ON s.id=a.source_id "
-            "LEFT JOIN pages p ON p.url=COALESCE(NULLIF(a.source_page_url, ''), a.url)"
-        )
-        base_params = tuple(params)
-        type_where = " AND publication_type=?" if publication_type in {"news", "notice"} else ""
-        type_params: tuple[object, ...] = (publication_type,) if type_where else ()
-        count_row = self._fetchone(
-            f"""
-            SELECT COUNT(*) AS value FROM (
-              SELECT {type_expression} AS publication_type,
-                     ROW_NUMBER() OVER (
-                       PARTITION BY a.source_id, COALESCE(NULLIF(a.content_hash, ''), a.url)
-                       ORDER BY a.url
-                     ) AS dedupe_rank
-              {from_clause}
-              WHERE {where}
-            ) visible
-            WHERE dedupe_rank=1{type_where}
-            """,
-            base_params + type_params,
-        )
-        total = int(count_row["value"] if count_row else 0)
+        type_where = ""
+        if publication_type in {"news", "notice"}:
+            type_where = " AND publication_type=?"
+            params.append(publication_type)
+        # Rank once in the same read as the count. Only build excerpts for the selected page.
         rows = self._fetchall(
             f"""
-            SELECT visible.url, visible.source_id, visible.source_name, visible.title, visible.author,
-                   visible.published_at, visible.updated_at, visible.category, visible.summary,
-                   visible.excerpt, visible.publication_type
-            FROM (
-              SELECT a.url, a.source_id, s.name AS source_name, a.title, a.author,
-                     a.published_at, a.updated_at, a.category, a.summary,
-                     substr(a.body_text, 1, 240) AS excerpt,
-                     {type_expression} AS publication_type,
+            WITH ranked AS (
+              SELECT a.url, a.published_at, {_publication_type_sql()} AS publication_type,
                      ROW_NUMBER() OVER (
                        PARTITION BY a.source_id, COALESCE(NULLIF(a.content_hash, ''), a.url)
                        ORDER BY a.url
                      ) AS dedupe_rank
-              {from_clause}
-              WHERE {where}
-            ) visible
-            WHERE visible.dedupe_rank=1{type_where}
-            ORDER BY visible.published_at DESC, visible.url
-            LIMIT ? OFFSET ?
+              FROM articles a JOIN sources s ON s.id=a.source_id
+              LEFT JOIN pages p ON p.url=COALESCE(NULLIF(a.source_page_url, ''), a.url)
+              WHERE {" AND ".join(clauses)}
+            ), visible AS (
+              SELECT url, published_at, publication_type FROM ranked
+              WHERE dedupe_rank=1{type_where}
+            ), selected AS (
+              SELECT * FROM visible ORDER BY published_at DESC, url LIMIT ? OFFSET ?
+            )
+            SELECT total, a.url, a.source_id, s.name AS source_name, a.title, a.author,
+                   a.published_at, a.updated_at, a.category, a.summary,
+                   substr(a.body_text, 1, 240) AS excerpt, selected.publication_type
+            FROM (SELECT COUNT(*) AS total FROM visible)
+            LEFT JOIN selected ON TRUE
+            LEFT JOIN articles a ON a.url=selected.url
+            LEFT JOIN sources s ON s.id=a.source_id
+            ORDER BY selected.published_at DESC, selected.url
             """,
-            base_params + type_params + (page_size, (page - 1) * page_size),
+            (*params, page_size, (page - 1) * page_size),
         )
+        # The outer join preserves the count even when the requested page is empty.
+        total = int(rows[0]["total"])
+        if rows[0]["url"] is None:
+            return [], total, page
+        for row in rows:
+            del row["total"]
         return rows, total, page
 
     def article(self, url: str) -> dict[str, object] | None:
