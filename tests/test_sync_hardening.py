@@ -7,7 +7,7 @@ import json
 import os
 import time
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,12 +28,11 @@ from ustc_crawler.sync.client import (
 )
 from ustc_crawler.sync.models import (
     IngestionPublication,
-    LocalObjectManifest,
     PublicationSourceDescriptor,
     TombstonePublication,
     build_ingestion_batch,
 )
-from ustc_crawler.sync.outbox import MAX_ERROR_DETAIL_CHARS, IngestionOutbox
+from ustc_crawler.sync.outbox import MAX_ERROR_DETAIL_CHARS, BatchObject, IngestionOutbox
 
 
 class SyncHardeningTestCase(unittest.TestCase):
@@ -722,7 +721,9 @@ class RecoverOversizedCliTests(SyncHardeningTestCase):
 
 
 class ArchivedObjectBytesTests(SyncHardeningTestCase):
-    def _archive_batch(self, store: Store, *numbers: int) -> tuple[str, LocalObjectManifest]:
+    def _archive_batch(self, store: Store, owner: int, *numbers: int) -> tuple[str, BatchObject]:
+        item_key = store.enqueue_article_for_sync(self._article(owner))
+        assert item_key is not None
         for number in numbers:
             store.enqueue_article_for_sync(self._article(number))
         outbox = IngestionOutbox(store.database)
@@ -733,11 +734,13 @@ class ArchivedObjectBytesTests(SyncHardeningTestCase):
             observed_at="2026-10-08T00:00:00+08:00",
         )
         self.assertIsNotNone(batch)
-        manifest = next(
-            item for item in outbox.batch_objects(batch.batch_id) if item.kind == "body_html"
+        entry = next(
+            entry
+            for entry in outbox.batch_object_entries(batch.batch_id, item_keys={item_key})
+            if entry.manifest.kind == "body_html"
         )
-        Path(manifest.local_path).unlink()
-        return batch.batch_id, manifest
+        Path(entry.manifest.local_path).unlink()
+        return batch.batch_id, entry
 
     def test_archive_lookup_reads_only_indexed_batch_articles(self) -> None:
         from unittest.mock import patch
@@ -752,7 +755,7 @@ class ArchivedObjectBytesTests(SyncHardeningTestCase):
                 for number in range(100, 300):
                     store.save_article(self._article(number))
                 store.save_article(self._article(999))
-                batch_id, manifest = self._archive_batch(store, 999)
+                batch_id, entry = self._archive_batch(store, 999)
                 sync = IngestionSyncClient(
                     store.database,
                     store.data_dir,
@@ -772,7 +775,7 @@ class ArchivedObjectBytesTests(SyncHardeningTestCase):
                     with patch(
                         "ustc_crawler.models.sanitize_text", wraps=sanitize_text
                     ) as sanitize:
-                        body = sync._object_bytes(manifest, batch_id=batch_id)
+                        body = sync._object_bytes(entry, batch_id=batch_id)
                     self.assertEqual(body, self._article(999).body_html.encode())
                     self.assertEqual(sanitize.call_count, 1)
                     self.assertEqual(sanitize.call_args.args, (self._article(999).body_html,))
@@ -790,7 +793,9 @@ class ArchivedObjectBytesTests(SyncHardeningTestCase):
                     any("SEARCH sync_batch_items USING INDEX" in detail for detail in details)
                 )
                 self.assertTrue(any("SEARCH articles USING INDEX" in detail for detail in details))
-                self.assertFalse(any("SCAN" in detail for detail in details))
+                self.assertFalse(
+                    any("SCAN" in detail or "TEMP B-TREE" in detail for detail in details)
+                )
             finally:
                 store.close()
 
@@ -799,7 +804,7 @@ class ArchivedObjectBytesTests(SyncHardeningTestCase):
             store = self._store(Path(temp))
             try:
                 store.save_article(self._article(1))
-                batch_id, manifest = self._archive_batch(store, 1)
+                batch_id, entry = self._archive_batch(store, 1)
                 sync = IngestionSyncClient(
                     store.database,
                     store.data_dir,
@@ -807,77 +812,66 @@ class ArchivedObjectBytesTests(SyncHardeningTestCase):
                     self.ingestion_secret,
                 )
                 try:
+                    manifest = entry.manifest
                     for invalid in (
                         manifest.model_copy(update={"size": manifest.size + 10}),
                         manifest.model_copy(update={"sha256": "0" * 64}),
                     ):
                         with self.subTest(manifest=invalid.kind):
                             with self.assertRaises(ImmutableObjectChangedError):
-                                sync._archived_object_bytes(invalid, batch_id=batch_id)
+                                sync._archived_object_bytes(
+                                    BatchObject(entry.item_key, invalid), batch_id=batch_id
+                                )
                     with self.assertRaises(ImmutableObjectChangedError):
-                        sync._archived_object_bytes(manifest, batch_id="missing-batch")
+                        sync._archived_object_bytes(entry, batch_id="missing-batch")
                 finally:
                     sync.close()
             finally:
                 store.close()
 
-    def test_archive_lookup_rejects_historical_body_only_present_outside_batch(self) -> None:
-        with TemporaryDirectory() as temp:
-            store = self._store(Path(temp))
-            try:
-                original = self._article(1)
-                store.save_article(original)
-                batch_id, manifest = self._archive_batch(store, 1)
-                unrelated = self._article(2)
-                unrelated.body_html = original.body_html
-                store.save_article(unrelated)
-                original.body_html = "<p>Changed after the immutable event</p>"
-                store.save_article(original)
+    def test_archive_lookup_requires_a_matching_body_in_this_batch(self) -> None:
+        for separate in (False, True):
+            with (
+                self.subTest(separate=separate),
+                TemporaryDirectory() as temp,
+                closing(self._store(Path(temp))) as store,
+                (
+                    closing(self._store(Path(temp) / "archive")) if separate else nullcontext(store)
+                ) as archive,
+            ):
+                batch_id, entry = self._archive_batch(store, 1, 2)
+                original = self._article(1).body_html
+                unrelated = self._article(3)
+                unrelated.body_html = original
+                archive.save_article(unrelated)
                 sync = IngestionSyncClient(
                     store.database,
                     store.data_dir,
                     self.server,
                     self.ingestion_secret,
+                    archive_database=archive.database,
                 )
-                try:
+                with closing(sync):
+                    # Exact bytes outside this batch cannot replace a missing owner.
                     with self.assertRaises(ImmutableObjectChangedError):
-                        sync._object_bytes(manifest, batch_id=batch_id)
-                finally:
-                    sync.close()
-            finally:
-                store.close()
+                        sync._object_bytes(entry, batch_id=batch_id)
 
-    def test_archive_lookup_can_recover_shared_bytes_from_another_batch_article(self) -> None:
-        with TemporaryDirectory() as temp:
-            store = self._store(Path(temp))
-            try:
-                batch_id, manifest = self._archive_batch(store, 1, 2)
-                original_number = next(
-                    number
-                    for number in (1, 2)
-                    if hashlib.sha256(self._article(number).body_html.encode()).hexdigest()
-                    == manifest.sha256
-                )
-                other = self._article(3 - original_number)
-                other.body_html = self._article(original_number).body_html
-                # The owning article is no longer archived. Another member
-                # still holds the exact shared bytes, which remain valid.
-                store.save_article(other)
-                sync = IngestionSyncClient(
-                    store.database,
-                    store.data_dir,
-                    self.server,
-                    self.ingestion_secret,
-                )
-                try:
+                    shared = self._article(2)
+                    shared.body_html = original
+                    archive.save_article(shared)
                     self.assertEqual(
-                        sync._object_bytes(manifest, batch_id=batch_id),
-                        other.body_html.encode(),
+                        sync._object_bytes(entry, batch_id=batch_id), original.encode()
                     )
-                finally:
-                    sync.close()
-            finally:
-                store.close()
+
+                    changed = self._article(1)
+                    changed.body_html = "<p>Changed after the immutable event</p>"
+                    archive.save_article(changed)
+                    self.assertEqual(
+                        sync._object_bytes(entry, batch_id=batch_id), original.encode()
+                    )
+                    archive.save_article(self._article(2))
+                    with self.assertRaises(ImmutableObjectChangedError):
+                        sync._object_bytes(entry, batch_id=batch_id)
 
 
 class AttemptsAndRequeueTests(SyncHardeningTestCase):
@@ -1185,10 +1179,10 @@ class ObjectReadTests(SyncHardeningTestCase):
                 reads = 0
                 original = sync._object_bytes
 
-                def counted(manifest, *, batch_id):
+                def counted(entry, *, batch_id):
                     nonlocal reads
                     reads += 1
-                    return original(manifest, batch_id=batch_id)
+                    return original(entry, batch_id=batch_id)
 
                 sync._object_bytes = counted
                 try:

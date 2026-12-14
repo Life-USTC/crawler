@@ -30,7 +30,6 @@ from .models import (
     MAX_PUBLICATION_BATCH_ITEMS,
     IngestionBatch,
     IngestionBatchResponse,
-    LocalObjectManifest,
     PublicationObjectPlanItem,
     PublicationObjectPlanRequest,
     PublicationObjectPlanRequestItem,
@@ -39,6 +38,7 @@ from .models import (
 )
 from .outbox import (
     DEFAULT_MAX_BATCH_BYTES,
+    BatchObject,
     IngestionOutbox,
     sanitize_error_detail,
 )
@@ -632,47 +632,42 @@ class IngestionSyncClient:
         needed_objects: set[tuple[str, str]] | None = None,
     ) -> None:
         self._raise_if_stopping()
-        local_manifests = list(
-            self.outbox.batch_objects(
-                batch_id,
-                item_keys=item_keys,
-            )
-        )
+        entries = list(self.outbox.batch_object_entries(batch_id, item_keys=item_keys))
         if partial_item_keys:
             needed = needed_objects or set()
             # Unchanged items contribute only the objects the server reported
             # as missing bytes; everything else is already in R2.
-            local_manifests.extend(
-                manifest
-                for manifest in self.outbox.batch_objects(
+            entries.extend(
+                entry
+                for entry in self.outbox.batch_object_entries(
                     batch_id,
                     item_keys=partial_item_keys,
                 )
-                if (manifest.kind, manifest.sha256) in needed
+                if (entry.manifest.kind, entry.manifest.sha256) in needed
             )
-            available = {(manifest.kind, manifest.sha256) for manifest in local_manifests}
+            available = {(manifest.kind, manifest.sha256) for _, manifest in entries}
             if not needed <= available:
                 # Fail closed rather than ack while the server still lacks
                 # bytes the local outbox cannot supply.
                 raise SyncProtocolError("objects_needing_upload_mismatch")
-        manifest_groups: dict[tuple[str, str], list[LocalObjectManifest]] = {}
-        for manifest in local_manifests:
+        manifest_groups: dict[tuple[str, str], list[BatchObject]] = {}
+        for entry in entries:
+            manifest = entry.manifest
             key = (manifest.kind, manifest.sha256)
             group = manifest_groups.setdefault(key, [])
             if group:
-                previous = group[0]
+                previous = group[0].manifest
                 # Link metadata and MIME aliases may differ between pages.
                 # The digest and size identify the immutable bytes; the
                 # server's first stored MIME remains authoritative.
                 if previous.size != manifest.size:
                     raise SyncProtocolError("duplicate_object_manifest")
-            group.append(manifest)
-        manifests = {key: group[0] for key, group in manifest_groups.items()}
-        if not manifests:
+            group.append(entry)
+        if not manifest_groups:
             return
         object_items = [
             PublicationObjectPlanRequestItem(kind=kind, sha256=sha256)
-            for kind, sha256 in sorted(manifests)
+            for kind, sha256 in sorted(manifest_groups)
         ]
         for start in range(0, len(object_items), MAX_OBJECT_PLAN_OBJECTS):
             self._raise_if_stopping()
@@ -740,7 +735,7 @@ class IngestionSyncClient:
         self,
         batch_id: str,
         item: PublicationObjectPlanItem,
-        manifests: list[LocalObjectManifest],
+        entries: list[BatchObject],
         options: SyncOptions,
     ) -> None:
         self._raise_if_stopping()
@@ -761,9 +756,9 @@ class IngestionSyncClient:
             raise SyncProtocolError("object_upload_url_mismatch")
         # Read only after a slot in the run-level executor is available. All
         # local aliases must match the immutable digest before uploading bytes.
-        body = self._object_bytes(manifests[0], batch_id=batch_id)
-        for manifest in manifests[1:]:
-            self._object_bytes(manifest, batch_id=batch_id)
+        body = self._object_bytes(entries[0], batch_id=batch_id)
+        for entry in entries[1:]:
+            self._object_bytes(entry, batch_id=batch_id)
         upload = self._api_request(
             "PUT",
             upload_path,
@@ -795,17 +790,18 @@ class IngestionSyncClient:
             path = Path(*parts[1:])
         return self.data_dir / path
 
-    def _object_bytes(self, manifest: LocalObjectManifest, *, batch_id: str) -> bytes:
+    def _object_bytes(self, entry: BatchObject, *, batch_id: str) -> bytes:
         self._raise_if_stopping()
+        manifest = entry.manifest
         try:
             body = self._object_path(manifest.local_path).read_bytes()
         except OSError:
-            body = self._archived_object_bytes(manifest, batch_id=batch_id)
+            return self._archived_object_bytes(entry, batch_id=batch_id)
         if len(body) != manifest.size or hashlib.sha256(body).hexdigest() != manifest.sha256:
             raise ImmutableObjectChangedError("immutable_object_changed")
         return body
 
-    def _archived_object_bytes(self, manifest: LocalObjectManifest, *, batch_id: str) -> bytes:
+    def _archived_object_bytes(self, entry: BatchObject, *, batch_id: str) -> bytes:
         """Recover exact body bytes only from articles belonging to this batch.
 
         The shared state carries the archive database without the object spool.
@@ -815,6 +811,7 @@ class IngestionSyncClient:
         Recovered bytes remain bounded to the active upload window.
         """
         self._raise_if_stopping()
+        item_key, manifest = entry
         if manifest.kind not in ("body_html", "body_markdown"):
             raise ImmutableObjectChangedError("immutable_object_changed")
         from sqlalchemy import select
@@ -822,22 +819,34 @@ class IngestionSyncClient:
         from ..models import sanitize_text
 
         column = getattr(Article, manifest.kind)
+        # SQLite streams UNION ALL without sorting the batch's full body text.
+        # Prefer the owner, then consider byte-identical copies if it has changed.
         if self.archive_database is self.database:
-            statement = (
+            members = (
                 select(column)
                 .select_from(SyncBatchItem)
                 .join(Article, Article.url == SyncBatchItem.canonical_url)
                 .where(SyncBatchItem.batch_id == batch_id, column.is_not(None))
             )
+            statement = members.where(SyncBatchItem.item_key == item_key).union_all(
+                members.where(SyncBatchItem.item_key != item_key)
+            )
         else:
             with self.database.session_factory() as session:
-                urls = session.scalars(
-                    select(SyncBatchItem.canonical_url).where(SyncBatchItem.batch_id == batch_id)
-                ).all()
-            statement = select(column).where(Article.url.in_(urls), column.is_not(None))
+                urls = dict(
+                    session.execute(
+                        select(SyncBatchItem.item_key, SyncBatchItem.canonical_url).where(
+                            SyncBatchItem.batch_id == batch_id
+                        )
+                    ).all()
+                )
+            owner = urls.pop(item_key, None)
+            bodies = select(column).where(column.is_not(None))
+            statement = bodies.where(Article.url.in_(urls.values()))
+            if owner is not None:
+                statement = bodies.where(Article.url == owner).union_all(statement)
+
         with self.archive_database.session_factory() as session:
-            # A missing spool object must not load every article body in its
-            # batch into each upload worker. Keep only the current candidate.
             for value in session.scalars(statement.execution_options(yield_per=1)):
                 self._raise_if_stopping()
                 candidate = sanitize_text(str(value)).encode("utf-8")
