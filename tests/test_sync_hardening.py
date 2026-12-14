@@ -26,7 +26,13 @@ from ustc_crawler.sync.client import (
     IngestionSyncClient,
     SyncOptions,
 )
-from ustc_crawler.sync.models import LocalObjectManifest
+from ustc_crawler.sync.models import (
+    IngestionPublication,
+    LocalObjectManifest,
+    PublicationSourceDescriptor,
+    TombstonePublication,
+    build_ingestion_batch,
+)
 from ustc_crawler.sync.outbox import MAX_ERROR_DETAIL_CHARS, IngestionOutbox
 
 
@@ -125,6 +131,96 @@ class SyncHardeningTestCase(unittest.TestCase):
                         status=item_status,
                     )
                 )
+
+
+class BatchBudgetTests(SyncHardeningTestCase):
+    @staticmethod
+    def _notice(number: int) -> IngestionPublication:
+        return IngestionPublication(
+            sourceId="source",
+            canonicalUrl=f"https://example.edu/news/{number}",
+            observedAt="2026-08-20",
+            revisionHash=f"{number:064x}",
+            publicationType="notice",
+            title=f"选课通知 {number}",
+            bodyText='报名表 📅\n文件名："课表" \\ "A"',
+            imageSources={},
+            rawMetadata={"lines": ["\t", None, "公告"]},
+        )
+
+    def test_claim_respects_exact_wire_size_and_replays_the_selected_prefix(self) -> None:
+        source = PublicationSourceDescriptor(id="source", name="教务处")
+        other = PublicationSourceDescriptor(id="abc", name="学生中心")
+        items = [
+            self._notice(1),
+            self._notice(2),
+            TombstonePublication(
+                sourceId=other.id,
+                canonicalUrl="https://example.edu/news/3",
+                observedAt="2026-08-20",
+                revisionHash="c" * 64,
+            ),
+        ]
+        for missing_only in (False, True):
+            options = dict(
+                producer_version="test",
+                batch_id="batch",
+                observed_at="2026-08-20",
+                missing_only=missing_only,
+            )
+            full = build_ingestion_batch(
+                items, sources=[other, source], client_run_id="run", **options
+            )
+            for short in (0, 1):
+                with (
+                    self.subTest(missing_only=missing_only, short=short),
+                    TemporaryDirectory() as temp,
+                    closing(self._store(Path(temp))) as store,
+                ):
+                    outbox = IngestionOutbox(store.database)
+                    for i, item in enumerate(items):
+                        event_id = outbox.enqueue_publication(
+                            item,
+                            source=source if i < 2 else other,
+                            created_at=f"2026-08-20T00:00:0{3 - i}Z",
+                        )
+                    # Older snapshots may omit defaults and use ASCII escapes.
+                    with store.database.session_factory.begin() as session:
+                        row = session.get(SyncOutbox, event_id)
+                        row.source_json = json.dumps({"id": other.id, "name": other.name})
+                    limit = len(full.payload_bytes()) - short
+                    batch = outbox.build_batch(run_id="run", max_payload_bytes=limit, **options)
+                    self.assertEqual(batch.items, items[: 3 - short])
+                    self.assertEqual(batch.sources, [source] if short else [other, source])
+                    self.assertLessEqual(len(batch.payload_bytes()), limit)
+                    if not short:
+                        self.assertEqual(batch.payload_bytes(), full.payload_bytes())
+                    replay = outbox.build_batch(run_id="run", **options)
+                    self.assertEqual(replay.payload_bytes(), batch.payload_bytes())
+
+    def test_rejected_source_is_not_claimed_and_conflicting_snapshots_stay_separate(self) -> None:
+        with TemporaryDirectory() as temp, closing(self._store(Path(temp))) as store:
+            outbox = IngestionOutbox(store.database)
+            for i, name in enumerate(("Oversized", "Current", "Older")):
+                item = self._notice(i)
+                if i == 0:
+                    item = item.model_copy(update={"body_text": "文" * 4000})
+                outbox.enqueue_publication(
+                    item,
+                    source=PublicationSourceDescriptor(id="source", name=name),
+                    created_at=f"2026-08-20T00:00:0{3 - i}Z",
+                )
+            for i, name in enumerate(("Current", "Older"), start=1):
+                batch = outbox.build_batch(
+                    run_id="run",
+                    batch_id=f"batch-{i}",
+                    observed_at="2026-08-20",
+                    producer_version="test",
+                    max_payload_bytes=4096,
+                )
+                self.assertEqual(batch.items, [self._notice(i)])
+                self.assertEqual([source.name for source in batch.sources], [name])
+            self.assertEqual(outbox.failed_event_count(), 1)
 
 
 class PoisonPillTests(SyncHardeningTestCase):
