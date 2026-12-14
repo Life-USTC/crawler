@@ -457,6 +457,12 @@ class TombstonePublication(ProtocolModel):
 type PublicationItem = IngestionPublication | TombstonePublication
 
 
+def canonical_json(value: object) -> str:
+    """Serialize persisted and transmitted values without changing Unicode or adding whitespace."""
+
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 class IngestionBatch(ProtocolModel):
     """The exact immutable JSON body for the publications batch endpoint."""
 
@@ -481,12 +487,7 @@ class IngestionBatch(ProtocolModel):
     def payload_bytes(self) -> bytes:
         """Return the canonical immutable JSON payload sent to the server."""
 
-        return json.dumps(
-            self.payload_dict(),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        return canonical_json(self.payload_dict()).encode("utf-8")
 
     def payload_sha256(self) -> str:
         return hashlib.sha256(self.payload_bytes()).hexdigest()
@@ -662,12 +663,7 @@ def _revision_hash_for_values(values: dict[str, Any]) -> str:
             ),
         ),
     }
-    encoded = json.dumps(
-        _wire_publication_values(revision_values),
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    encoded = canonical_json(_wire_publication_values(revision_values)).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
 

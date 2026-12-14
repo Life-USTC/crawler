@@ -29,6 +29,7 @@ from .models import (
     TombstonePublication,
     build_ingestion_batch,
     build_publication,
+    canonical_json,
 )
 
 type LocalObjectInput = str | Path | tuple[str | Path, str]
@@ -242,8 +243,8 @@ def spool_article_objects(
     return tuple(objects[:MAX_PUBLICATION_OBJECTS])
 
 
-def _dump_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+def _wire_json(value: PublicationItem | PublicationSourceDescriptor) -> str:
+    return canonical_json(value.model_dump(by_alias=True, mode="json", exclude_none=True))
 
 
 class IngestionOutbox:
@@ -277,9 +278,7 @@ class IngestionOutbox:
         if source.id != publication.source_id:
             raise ValueError("source descriptor does not match publication sourceId")
         self._ensure_ingestion_source(source)
-        payload_json = _dump_json(
-            publication.model_dump(by_alias=True, mode="json", exclude_none=True)
-        )
+        payload_json = _wire_json(publication)
         payload_sha256 = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
         manifests = tuple(local_objects)
         if isinstance(publication, IngestionPublication):
@@ -291,10 +290,10 @@ class IngestionOutbox:
                 raise ValueError("tombstone publication cannot have local object manifests")
         else:
             raise TypeError(f"unsupported publication item: {type(publication).__name__}")
-        object_manifest_json = _dump_json(
+        object_manifest_json = canonical_json(
             [manifest.model_dump(mode="json") for manifest in manifests]
         )
-        source_json = _dump_json(source.model_dump(by_alias=True, mode="json", exclude_none=True))
+        source_json = _wire_json(source)
         event_id = self._event_id(publication)
         now = created_at or datetime.now().astimezone().isoformat(timespec="seconds")
         if run_id is not None and session.get(SyncRun, run_id) is None:
@@ -493,17 +492,6 @@ class IngestionOutbox:
         return PublicationSourceDescriptor.model_validate(json.loads(row.source_json))
 
     @staticmethod
-    def _sources(rows: Iterable[SyncOutbox]) -> list[PublicationSourceDescriptor]:
-        unique: dict[str, PublicationSourceDescriptor] = {}
-        for row in rows:
-            source = IngestionOutbox._source(row)
-            previous = unique.get(source.id)
-            if previous is not None and previous != source:
-                raise ValueError(f"source descriptor changed within pending outbox: {source.id}")
-            unique[source.id] = source
-        return [unique[key] for key in sorted(unique)]
-
-    @staticmethod
     def _stored_batch_sources(row: SyncBatch) -> list[PublicationSourceDescriptor]:
         return [
             PublicationSourceDescriptor.model_validate(value)
@@ -659,7 +647,7 @@ class IngestionOutbox:
             batch.attempts += 1
             batch.updated_at = now
             if excerpt:
-                batch.response_json = _dump_json({"error": error_code, "detail": excerpt})
+                batch.response_json = canonical_json({"error": error_code, "detail": excerpt})
             for row in session.scalars(select(SyncOutbox).where(SyncOutbox.batch_id == batch_id)):
                 row.last_error = error_code
                 row.updated_at = now
@@ -755,9 +743,24 @@ class IngestionOutbox:
                     raise ValueError(f"immutable batch payload changed: {batch_id}")
                 return batch
 
+            def assemble(
+                items: list[PublicationItem], descriptors: list[PublicationSourceDescriptor]
+            ) -> IngestionBatch:
+                return build_ingestion_batch(
+                    items,
+                    sources=descriptors,
+                    client_run_id=run_id,
+                    batch_id=batch_id,
+                    observed_at=observed_at,
+                    producer_version=producer_version,
+                    missing_only=missing_only,
+                )
+
             self._coalesce_pending_events(session)
             rows: list[SyncOutbox] = []
             publications: list[PublicationItem] = []
+            sources: dict[str, PublicationSourceDescriptor] = {}
+            payload_size = 0
             # A full page of invalid events is not an empty queue. Continue
             # until a usable batch is assembled or no pending events remain.
             while not rows:
@@ -770,7 +773,6 @@ class IngestionOutbox:
                 if not candidate_rows:
                     return None
                 for candidate in candidate_rows:
-                    candidate_rows_for_batch = [*rows, candidate]
                     try:
                         publication = self._publication(candidate)
                         source = self._source(candidate)
@@ -786,23 +788,19 @@ class IngestionOutbox:
                             datetime.now().astimezone().isoformat(timespec="seconds")
                         )
                         continue
-                    try:
-                        sources = self._sources(candidate_rows_for_batch)
-                    except ValueError:
-                        # Valid immutable snapshots of the same source can
-                        # differ. Send them in separate batches, retaining both.
+                    previous = sources.get(source.id)
+                    if previous is not None and previous != source:
+                        # Different snapshots of one source need separate immutable batches.
                         break
-                    candidate_publications = [*publications, publication]
-                    candidate_batch = build_ingestion_batch(
-                        candidate_publications,
-                        sources=sources,
-                        client_run_id=run_id,
-                        batch_id=batch_id,
-                        observed_at=observed_at,
-                        producer_version=producer_version,
-                        missing_only=missing_only,
-                    )
-                    if len(candidate_batch.payload_bytes()) > max_payload_bytes:
+                    if not rows:
+                        # The first item accounts for the complete envelope and both arrays.
+                        next_size = len(assemble([publication], [source]).payload_bytes())
+                    else:
+                        # Each additional array element contributes one comma and its UTF-8 bytes.
+                        next_size = payload_size + 1 + len(_wire_json(publication).encode("utf-8"))
+                        if previous is None:
+                            next_size += 1 + len(_wire_json(source).encode("utf-8"))
+                    if next_size > max_payload_bytes:
                         if not rows:
                             candidate.status = "failed"
                             candidate.last_error = "event_too_large"
@@ -811,28 +809,25 @@ class IngestionOutbox:
                             )
                             continue
                         break
-                    rows = candidate_rows_for_batch
-                    publications = candidate_publications
+                    rows.append(candidate)
+                    publications.append(publication)
+                    sources[source.id] = source
+                    payload_size = next_size
                 session.flush()
-            sources = self._sources(rows)
-            batch = build_ingestion_batch(
-                publications,
-                sources=sources,
-                client_run_id=run_id,
-                batch_id=batch_id,
-                observed_at=observed_at,
-                producer_version=producer_version,
-                missing_only=missing_only,
-            )
+
+            batch = assemble(publications, [sources[key] for key in sorted(sources)])
+            payload = batch.payload_bytes()
+            if len(payload) != payload_size:
+                raise ValueError("encoded batch length differs from the claim budget")
             now = datetime.now().astimezone().isoformat(timespec="seconds")
             session.add(
                 SyncBatch(
                     id=batch_id,
                     run_id=run_id if session.get(SyncRun, run_id) is not None else None,
                     client_run_id=run_id,
-                    sources_json=_dump_json(batch.payload_dict()["sources"]),
+                    sources_json=canonical_json(batch.payload_dict()["sources"]),
                     observed_at=batch.observed_at,
-                    payload_sha256=batch.payload_sha256(),
+                    payload_sha256=hashlib.sha256(payload).hexdigest(),
                     protocol_version=INGESTION_PROTOCOL_VERSION,
                     revision_policy="missingOnly" if missing_only else "observedAt",
                     producer_version=producer_version,
