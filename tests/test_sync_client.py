@@ -8,8 +8,10 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import httpx
 from pydantic import ValidationError
@@ -17,7 +19,7 @@ from sqlalchemy import event, func, select
 
 from ustc_crawler.cli import build_parser
 from ustc_crawler.db.models import Media, SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
-from ustc_crawler.models import ArticleDocument, ImageRef, SourceConfig
+from ustc_crawler.models import ArticleDocument, ImageRef, SourceConfig, sanitize_text
 from ustc_crawler.store import Store
 from ustc_crawler.sync.client import (
     DEFAULT_BATCH_CONCURRENCY,
@@ -44,6 +46,7 @@ from ustc_crawler.sync.models import (
     build_publication,
 )
 from ustc_crawler.sync.outbox import (
+    BatchObject,
     IngestionOutbox,
     spool_article_objects,
     spool_bytes,
@@ -1345,7 +1348,9 @@ class SyncClientTests(unittest.TestCase):
                 )
                 try:
                     os.chdir(root)
-                    body = sync._object_bytes(manifest, batch_id="unused-spooled-batch")
+                    body = sync._object_bytes(
+                        BatchObject(row.event_id, manifest), batch_id="unused-spooled-batch"
+                    )
                 finally:
                     os.chdir(previous_cwd)
                     sync.close()
@@ -1400,6 +1405,8 @@ class SyncClientTests(unittest.TestCase):
                 store.close()
 
     def test_missing_spool_file_falls_back_to_archived_body(self) -> None:
+        uploaded: list[bytes] = []
+
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path == "/api/ingestion/publications/batches":
                 return httpx.Response(200, json=self._batch_response(request), request=request)
@@ -1408,37 +1415,54 @@ class SyncClientTests(unittest.TestCase):
                     200, json=self._plan_response(request, upload=True), request=request
                 )
             if request.url.path.startswith("/api/ingestion/publications/objects/"):
+                self.assertEqual(
+                    hashlib.sha256(request.content).hexdigest(), request.url.path.rsplit("/", 1)[-1]
+                )
+                uploaded.append(request.content)
                 return httpx.Response(200, json=self._upload_response(request), request=request)
             raise AssertionError(f"unexpected request: {request.url}")
 
-        with TemporaryDirectory() as temp:
-            root = Path(temp)
-            store = self._store(root)
-            client = httpx.Client(transport=httpx.MockTransport(handler))
-            try:
-                article = self._article(7)
-                store.save_article(article)
-                store.enqueue_article_for_sync(article)
+        for separate in (False, True):
+            with (
+                self.subTest(separate=separate),
+                TemporaryDirectory() as temp,
+                closing(self._store(Path(temp))) as store,
+                (
+                    closing(self._store(Path(temp) / "archive")) if separate else nullcontext(store)
+                ) as archive,
+                httpx.Client(transport=httpx.MockTransport(handler)) as client,
+            ):
+                uploaded.clear()
+                bodies = []
+                for number in range(4):
+                    article = self._article(number)
+                    if number < 2:
+                        article.body_markdown = "Shared Markdown"
+                    bodies.extend([article.body_html, article.body_markdown])
+                    archive.save_article(article)
+                    store.enqueue_article_for_sync(article)
                 with store.database.session_factory() as session:
-                    row = session.scalar(select(SyncOutbox))
-                    manifests = json.loads(row.object_manifest_json)
-                for manifest in manifests:
-                    Path(manifest["local_path"]).unlink()
+                    for raw in session.scalars(select(SyncOutbox.object_manifest_json)):
+                        for manifest in json.loads(raw):
+                            Path(manifest["local_path"]).unlink(missing_ok=True)
                 sync = IngestionSyncClient(
                     store.database,
                     store.data_dir,
                     self.server,
                     self.ingestion_secret,
                     http_client=client,
+                    archive_database=archive.database,
                 )
-                try:
-                    summary = sync.sync(options=SyncOptions(max_retries=0))
-                finally:
-                    sync.close()
+                with (
+                    closing(sync),
+                    patch("ustc_crawler.models.sanitize_text", wraps=sanitize_text) as sanitize,
+                ):
+                    summary = sync.sync(options=SyncOptions(max_retries=0, object_concurrency=1))
                 self.assertEqual(summary["failed"], 0)
                 self.assertEqual(summary["acked"], 1)
-            finally:
-                store.close()
+                # Read each owner's body once, even for aliases, then upload each digest once.
+                self.assertCountEqual([call.args[0] for call in sanitize.call_args_list], bodies)
+                self.assertCountEqual(uploaded, {body.encode() for body in bodies})
 
     def test_sigterm_preserves_uploads_and_replays_after_retry_or_archive_work(self) -> None:
         for phase in ("upload", "retry", "archive"):
@@ -1869,8 +1893,8 @@ class SyncClientTests(unittest.TestCase):
                 )
                 assert replayed is not None
                 self.assertEqual(replayed.payload_bytes(), batch.payload_bytes())
-                manifest = repair_outbox.batch_objects("repair-batch")[0]
-                Path(manifest.local_path).unlink()
+                entry = repair_outbox.batch_object_entries("repair-batch")[0]
+                Path(entry.manifest.local_path).unlink()
                 client = IngestionSyncClient(
                     repair.database,
                     root / "repair-data",
@@ -1880,7 +1904,7 @@ class SyncClientTests(unittest.TestCase):
                 )
                 try:
                     self.assertEqual(
-                        client._object_bytes(manifest, batch_id="repair-batch"),
+                        client._object_bytes(entry, batch_id="repair-batch"),
                         article.body_html.encode(),
                     )
                 finally:

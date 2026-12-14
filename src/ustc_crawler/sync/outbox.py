@@ -7,6 +7,7 @@ import tempfile
 from collections.abc import Iterable
 from datetime import date, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
@@ -36,6 +37,11 @@ type LocalObjectInput = str | Path | tuple[str | Path, str]
 MAX_OBJECT_SIZE = 32 * 1024 * 1024
 DEFAULT_MAX_BATCH_BYTES = 2 * 1024 * 1024
 MAX_ERROR_DETAIL_CHARS = 500
+
+
+class BatchObject(NamedTuple):
+    item_key: str
+    manifest: LocalObjectManifest
 
 
 def sanitize_error_detail(detail: str) -> str:
@@ -516,6 +522,18 @@ class IngestionOutbox:
     ) -> tuple[LocalObjectManifest, ...]:
         """Load immutable manifests, optionally only for selected item keys."""
 
+        return tuple(
+            entry.manifest for entry in self.batch_object_entries(batch_id, item_keys=item_keys)
+        )
+
+    def batch_object_entries(
+        self,
+        batch_id: str,
+        *,
+        item_keys: Iterable[str] | None = None,
+    ) -> tuple[BatchObject, ...]:
+        """Keep each manifest's owner in memory without changing the stored spool format."""
+
         with self.database.session_factory() as session:
             if item_keys is None:
                 item_query = select(SyncBatchItem.item_key).where(
@@ -528,21 +546,24 @@ class IngestionOutbox:
                     return ()
             if not event_ids:
                 return ()
-            rows = session.scalars(
-                select(SyncOutbox)
+            rows = session.execute(
+                select(SyncOutbox.event_id, SyncOutbox.object_manifest_json)
                 .where(
                     SyncOutbox.batch_id == batch_id,
                     SyncOutbox.event_id.in_(event_ids),
                 )
                 .order_by(SyncOutbox.created_at, SyncOutbox.event_id)
             ).all()
-            manifests: list[LocalObjectManifest] = []
-            for row in rows:
-                values = json.loads(row.object_manifest_json)
+            entries: list[BatchObject] = []
+            for item_key, raw in rows:
+                values = json.loads(raw)
                 if not isinstance(values, list):
-                    raise ValueError(f"invalid object manifest for outbox event: {row.event_id}")
-                manifests.extend(LocalObjectManifest.model_validate(value) for value in values)
-            return tuple(manifests)
+                    raise ValueError(f"invalid object manifest for outbox event: {item_key}")
+                entries.extend(
+                    BatchObject(item_key, LocalObjectManifest.model_validate(value))
+                    for value in values
+                )
+            return tuple(entries)
 
     def batch_item_keys(
         self,
