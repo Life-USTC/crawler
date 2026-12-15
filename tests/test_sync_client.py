@@ -360,6 +360,12 @@ class SyncClientTests(unittest.TestCase):
                     outbox = session.scalars(select(SyncOutbox)).all()
                     self.assertEqual(batch.status, "acked")
                     self.assertTrue(all(row.status == "acked" for row in outbox))
+                    self.assertTrue(batch.response_json)
+                    self.assertTrue(
+                        all(
+                            row.batch_id == batch.id and row.response_json is None for row in outbox
+                        )
+                    )
                     durable = " ".join(
                         [
                             batch.response_json or "",
@@ -582,6 +588,13 @@ class SyncClientTests(unittest.TestCase):
                     self.assertEqual(
                         {row.status for row in rows.values()},
                         {"acked", "failed"},
+                    )
+                    self.assertEqual(len(json.loads(batch.response_json)["results"]), 2)
+                    self.assertTrue(
+                        all(
+                            row.batch_id == batch.id and row.response_json is None
+                            for row in rows.values()
+                        )
                     )
                     self.assertNotIn("unsafe server detail", batch.response_json or "")
                     self.assertNotIn("secret-token", batch.response_json or "")
@@ -1350,6 +1363,15 @@ class SyncClientTests(unittest.TestCase):
                     os.chdir(root)
                     body = sync._object_bytes(
                         BatchObject(row.event_id, manifest), batch_id="unused-spooled-batch"
+                    )
+                    nested = manifest.model_copy(
+                        update={"local_path": str(Path("repo") / manifest.local_path)}
+                    )
+                    self.assertEqual(
+                        sync._object_bytes(
+                            BatchObject(row.event_id, nested), batch_id="unused-spooled-batch"
+                        ),
+                        body,
                     )
                 finally:
                     os.chdir(previous_cwd)

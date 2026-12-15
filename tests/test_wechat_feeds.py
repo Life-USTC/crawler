@@ -1,0 +1,275 @@
+from __future__ import annotations
+
+import asyncio
+import threading
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+
+import httpx
+import pytest
+
+from ustc_crawler.wechat.archive import inventory, open_archive, register, save_post
+from ustc_crawler.wechat.desk import Desk
+from ustc_crawler.wechat.feeds import base_url, fetch_feeds, parse_feed
+from ustc_crawler.wechat.files import import_file, rss_bytes
+from ustc_crawler.wechat.records import Account, Post
+
+ACCOUNT = Account("MP_WXS_1234567890", "示例协会", ("test-group",))
+OTHER = Account("MP_WXS_9876543210", "学院")
+ROOT = "https://feed.example.org/rss"
+PERMALINK = "https://mp.weixin.qq.com/s/example1234"
+CONTENT = "http://purl.org/rss/1.0/modules/content/"
+DATE = "Tue, 14 Nov 2023 22:13:20 GMT"
+
+
+@pytest.fixture
+def db(tmp_path):
+    with open_archive(tmp_path / "wechat.sqlite") as ledger:
+        register(ledger, [ACCOUNT, OTHER])
+        yield ledger
+
+
+def feed(*ids, body="", channel=ACCOUNT.name):
+    items = "".join(
+        f"""<item><title>第 {num} 篇</title><link>{PERMALINK}{num}?scene=23</link>
+    <description>摘要</description><pubDate>{DATE}</pubDate><dc:creator>编辑部</dc:creator>
+    <enclosure url="https://mmbiz.qpic.cn/example/0" type="image/jpeg" length="0"/>
+    <content:encoded><![CDATA[{body}]]></content:encoded></item>"""
+        for num in ids
+    )
+    return f"""<rss version="2.0" xmlns:content="{CONTENT}" xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <channel><title>{channel}</title><link>{ROOT}</link>{items}</channel></rss>""".encode()
+
+
+def run(db, handler, *, accounts=None, mode="backfill", provider="we-mp-rss", **kwargs):
+    def mock(request):
+        assert "cookie" not in request.headers and "authorization" not in request.headers
+        if request.url.path == "/robots.txt":
+            return httpx.Response(
+                200, text="User-agent: *\nAllow: /", headers={"Set-Cookie": "ignore=1"}
+            )
+        return handler(request)
+
+    return asyncio.run(
+        fetch_feeds(
+            db,
+            accounts or [ACCOUNT],
+            base=ROOT,
+            provider=provider,
+            mode=mode,
+            page_size=2,
+            transport=httpx.MockTransport(mock),
+            delay=0,
+            **kwargs,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("provider", "route", "key", "start", "second"),
+    [("we-mp-rss", "feed", "offset", 0, 2), ("wewe-rss", "feeds", "page", 1, 2)],
+)
+def test_backfill_page_resume_overlap_capped_page_and_empty_end(
+    db, provider, route, key, start, second
+):
+    calls = []
+
+    def send(request):
+        assert request.url.path == f"/rss/{route}/{ACCOUNT.mp_id}.rss"
+        assert request.url.params["limit"] == "2"
+        pos = int(request.url.params[key])
+        calls.append(pos)
+        data = {
+            start: feed(5, 4),
+            second: feed(4, 3),
+            second + (2 if key == "offset" else 1): feed(2),
+        }
+        return httpx.Response(200, content=data.get(pos, feed()))
+
+    first = run(db, send, provider=provider, max_pages=1)[0]
+    assert not first["complete"] and first["inserted"] == 2
+    second_result = run(db, send, provider=provider)[0]
+    assert second_result["complete"] and second_result["inserted"] == 2
+    assert calls == ([0, 2, 4, 5] if key == "offset" else [1, 2, 3, 4])
+    assert run(db, send, provider=provider)[0]["complete"] and len(calls) == 4
+    assert run(db, send, provider=provider, restart=True)[0]["unchanged"] == 5
+    assert inventory(db, [ACCOUNT])[0]["available"] == 4
+
+
+def test_incremental_resets_to_head_and_requires_two_overlap_pages(db):
+    pages = [feed(8, 7), feed(6, 5), feed(4, 3), feed(2, 1)]
+    calls = []
+
+    def send(request):
+        pos = int(request.url.params["offset"]) // 2
+        calls.append(pos)
+        return httpx.Response(200, content=pages[pos] if pos < len(pages) else feed())
+
+    assert run(db, send)[0]["inserted"] == 8
+    pages[:] = [feed(8, 7), feed(10, 9), feed(6, 5), feed(4, 3), feed(2, 1)]
+    calls.clear()
+    first = run(db, send, mode="incremental", max_pages=2)[0]
+    assert first["inserted"] == 2 and not first["complete"]
+    assert run(db, send, mode="incremental")[0]["complete"]
+    assert calls == [0, 1, 2, 3]
+    calls.clear()
+    assert run(db, send, mode="incremental")[0]["complete"]
+    assert calls == [0, 1]
+
+
+def test_failed_repeated_malformed_and_wrong_owner_pages_never_advance(db):
+    positions = []
+    replies = iter(
+        [
+            httpx.Response(200, content=feed(2, 1)),
+            httpx.Response(429),
+            httpx.Response(200, content=feed(2, 1)),
+            httpx.Response(200, content=b"<not RSS>"),
+            httpx.Response(200, content=feed(3, channel=OTHER.name)),
+            httpx.Response(200, content=feed(4, 3)),
+            httpx.Response(200, content=feed()),
+        ]
+    )
+
+    def send(request):
+        positions.append(int(request.url.params["offset"]))
+        return next(replies)
+
+    failed = run(db, send, accounts=[ACCOUNT, OTHER])
+    assert len(failed) == 1 and failed[0]["error"] == "http_429"
+    for expected in ("repeated_page", "invalid_feed", "invalid_feed"):
+        assert run(db, send)[0]["error"] == expected
+        assert inventory(db, [ACCOUNT])[0]["available"] == 2
+    assert run(db, send)[0]["inserted"] == 2
+    assert positions == [0, 2, 2, 2, 2, 2, 4]
+    assert not inventory(db, [ACCOUNT])[0]["scans"][0]["error"]
+
+
+def test_respects_robots_and_redirects(db):
+    def block(request):
+        assert request.url.path == "/robots.txt"
+        return httpx.Response(200, text="User-agent: *\nDisallow: /rss/")
+
+    result = asyncio.run(
+        fetch_feeds(
+            db,
+            [ACCOUNT],
+            base=ROOT,
+            mode="incremental",
+            provider="we-mp-rss",
+            transport=httpx.MockTransport(block),
+            delay=0,
+        )
+    )
+    assert result[0]["error"] == "robots_rule_disallowed"
+    assert (
+        run(db, lambda r: httpx.Response(302, headers={"location": "https://example.org/"}))[0][
+            "error"
+        ]
+        == "http_302"
+    )
+    for value in (
+        "http://feed.example.org",
+        "https://user@example.org",
+        "https://example.org?q=foo",
+        "https://example.org/#fragment",
+    ):
+        with pytest.raises(ValueError):
+            base_url(value)
+
+
+def test_xml_and_file_import_round_trip_is_atomic(db):
+    with pytest.raises(ValueError):
+        parse_feed(b"<!DOCTYPE rss>" + feed(1), ACCOUNT)
+    with pytest.raises(ValueError):
+        parse_feed(b'<!DOCTYPE rss [<!ENTITY x "bad">]>' + feed(1), ACCOUNT)
+    body = '<p>正文</p><img data-src="https://mmbiz.qpic.cn/a/0" onerror="discard">'
+    assert import_file(db, ACCOUNT, feed(1, body=body), "rss")["inserted"] == 1
+    html = f"""<html><meta property="og:url" content="{PERMALINK}2">
+    <h1 id="activity-name">标题</h1><span id="js_name">test-group</span>
+    <time id="publish_time">2023年11月15日 06:13</time><main id="js_content">{body}</main></html>""".encode()
+    assert import_file(db, ACCOUNT, html, "html")["inserted"] == 1
+    with pytest.raises(ValueError):
+        import_file(db, OTHER, html, "html")
+    with pytest.raises(ValueError):
+        import_file(
+            db, ACCOUNT, html.replace(b"<main", b'<div class="paywall"></div><main'), "html"
+        )
+    csv = f"id,title,url,published\n{ACCOUNT.mp_id},标题,{PERMALINK}3,1700000000\n"
+    with pytest.raises(ValueError):
+        import_file(
+            db, ACCOUNT, (csv + f"{OTHER.mp_id},标题,{PERMALINK}4,1700000000\n").encode(), "csv"
+        )
+    assert inventory(db, [ACCOUNT])[0]["available"] == 2
+    assert import_file(db, ACCOUNT, csv.encode(), "csv")["inserted"] == 1
+    with db:
+        save_post(
+            db,
+            Post(
+                ACCOUNT.mp_id,
+                PERMALINK + "5",
+                "无发布时间",
+                0,
+                0,
+                campus_url="https://test.ustc.edu.cn/1.htm",
+            ),
+            "campus",
+        )
+    xml = rss_bytes(db, ACCOUNT, "http://127.0.0.1/feed/" + ACCOUNT.mp_id + ".rss", 20, 0)
+    assert b"onerror" not in xml and b"1970" not in xml
+    articles = parse_feed(xml, ACCOUNT)
+    assert len(articles) == 4 and articles[-1].published == 0
+    assert sum(bool(x.body) for x in articles) == 2
+    assert articles[0].cover and articles[0].author == "编辑部"
+    with pytest.raises(ValueError):
+        parse_feed(xml, OTHER)
+
+
+@contextmanager
+def running_desk(path):
+    with Desk(path, 0) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+        thread.start()
+        try:
+            with httpx.Client(
+                base_url="http://" + server.host, timeout=3, trust_env=False
+            ) as client:
+                yield client
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def test_local_desk_loopback_import_and_both_readers(db, tmp_path):
+    with db:
+        save_post(
+            db,
+            Post(ACCOUNT.mp_id, PERMALINK, "已撤回", 1700000000, 1700000000, state="deleted"),
+            "wechatmp",
+        )
+    with running_desk(tmp_path / "wechat.sqlite") as client:
+        res = client.get("/")
+        assert (
+            res.status_code == 200
+            and "frame-ancestors 'none'" in res.headers["content-security-policy"]
+        )
+        assert "ustclug" in res.text and client.get("/desk.js").status_code == 200
+        assert client.get("/accounts", headers={"Host": "unrelated.example.org"}).status_code == 403
+        endpoint = f"/import/{ACCOUNT.mp_id}/xml"
+        headers = {"Content-Type": "application/octet-stream", "Origin": "https://example.org"}
+        assert client.post(endpoint, content=feed(1), headers=headers).status_code == 403
+        headers["Origin"] = str(client.base_url).rstrip("/")
+        assert client.post(endpoint, content=b"broken", headers=headers).status_code == 400
+        assert client.post(endpoint, content=feed(1, 2), headers=headers).json()["inserted"] == 2
+        entries = client.get("/posts/" + ACCOUNT.mp_id).json()
+        assert len(entries) == 2 and entries[1]["url"] == PERMALINK + "2"
+        for url in [
+            f"/feed/{ACCOUNT.mp_id}.rss?offset=1&limit=1",
+            f"/feeds/{ACCOUNT.mp_id}.rss?page=2&limit=1",
+        ]:
+            reply = client.get(url)
+            assert reply.status_code == 200
+            assert ET.fromstring(reply.content).findtext("./channel/item/link") == entries[1]["url"]
+            assert "已撤回" not in reply.text
+        assert client.get("/unknown").status_code == 404
+        assert not (tmp_path / "crawler.sqlite").exists()

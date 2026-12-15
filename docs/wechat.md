@@ -1,0 +1,92 @@
+# 微信公众号归档
+
+每个公众号使用独立的 `wechat-数字` 来源，平台分组为「微信公众号」。[目录](../config/wechat.csv) 中的 `MP_WXS_` 编号是稳定标识。`aliases` 用竖线分隔，支持旧名称和学生组织的简称。名称可能变更，添加账号前要核实编号。两个账号的别名相同时请指定编号。
+
+## 在本地检查历史数据
+
+在仓库根目录运行下列命令。默认写入 `data/wechat.sqlite`，可给每条命令加上相同的 `--data-dir` 选择独立目录。只读输入文件，请使用有权处理和发布的公开资料。导入前可复制一份包含最新 WAL 的一致性快照。
+
+```sh
+uv run ustc-crawler wechat register --input config/wechat.csv
+uv run ustc-crawler wechat import --input /path/to/wechatmp.sqlite --mode backfill --limit 200
+uv run ustc-crawler wechat import --input /path/to/wechatmp.sqlite --mode backfill
+uv run ustc-crawler wechat import --input /path/to/wechatmp.sqlite --mode incremental
+uv run ustc-crawler wechat status --source ustclug
+uv run ustc-crawler wechat serve --port 8766
+```
+
+- `import` 支持 wechatmp、[We-MP-RSS](https://github.com/rachelos/we-mp-rss) 和 [WeWe RSS](https://github.com/cooderl/wewe-rss) 的 SQLite 结构。只读取账号和文章涉及的字段。可用重复的 `--source` 限定文章范围。
+- 历史扫描按各账号的记录键续传。每批最多 200 条，数据和进度一起提交。首次扫描开始时记录增量下界，后续增量按上游的记录更新时间、记录键排序，重读时间边界。归档文件路径变化会建立新进度。重新导入更旧的快照、补漏或上游没有可靠的更新时间时，对指定账号使用 `--mode backfill --restart`。
+- [本地目录](http://127.0.0.1:8766/) 只监听 IPv4 回环地址。可查看账号、翻页、订阅 RSS 或选择公开导出文件。微信官方登录和本地导入相互独立。程序不会接收微信登录状态。浏览和导入均不联网发布。在可写的本地预览目录与生产目录间保持隔离。
+- 缺少正文时保留标题、可用摘要、作者、封面和原文链接。图集保留原始图片顺序和文字说明。每条记录只保留原文定位所需的字段，长短链接按账号、消息号与篇序合并。已知删除不因以后出现的旧副本恢复。付费、审核中和限制访问的内容不会进入公开列表。
+- `status` 逐号输出时间范围、可发布数、文字正文、图集、图片位置、封面、摘要、撤回和受限数量。`complete` 仅表示本次输入已扫描到边界。账号可能缺少历史，空账号不会伪造首篇文章。
+
+### 文件和公开 RSS
+
+```sh
+uv run ustc-crawler wechat load --source ustclug --input /path/to/public.html
+uv run ustc-crawler wechat fetch --source ustclug --provider we-mp-rss \
+  --base-url https://rss.example.org --mode backfill --page-size 20 --max-pages 5
+uv run ustc-crawler wechat fetch --source ustclug --provider we-mp-rss \
+  --base-url https://rss.example.org --mode incremental
+```
+
+`load` 和本地页面均支持单个账号的 .html、.htm、.xml、.rss、.csv 文件，最大 12 MiB。保存的公开文章 HTML 须有微信原文链接、账号名称、发布时间和可读的正文节点。CSV 使用 UTF-8，必填列为 `id,url,title,published`，可选列为 `updated,author,summary,cover,body`。每行 `id` 都应与所选账号的完整 `MP_WXS_` 编号相同。时间可用带时区的 ISO 8601 或 Unix 秒数，无时区日期按上海时间解析。单个文件整批校验，失败不提交。
+
+| 订阅实例 | 路径 | 翻页 |
+| --- | --- | --- |
+| `we-mp-rss` | `/feed/MP_WXS_数字.rss` | `limit` 和从零开始的 `offset` |
+| `wewe-rss` | `/feeds/MP_WXS_数字.rss` | `limit` 和从一开始的 `page` |
+
+本地目录也提供这两种 RSS 读法。请使用已获许可、返回账号名和微信原文链接的实例。只读 RSS，遵守 robots 规则，使用 HTTPS 或本机 HTTP。不会调用登录、更新或抓取全文的接口。单页失败时下次从该页重试。重复页、身份不符和拒绝访问均报告错误。遇到限流、服务故障或访问限制时停止本轮对该服务的请求。
+
+默认每次每个账号最多读五页，`complete=false` 时继续运行同一命令。历史扫描到空页才结束。增量完成后再运行从首页开始，连续两页均无变化或读到空页时结束。服务端缩小分页、历史排序变化或插删旧记录可能造成缺口。用 `--restart` 重扫对应模式，核对最早记录。RSS 未出现的条目不会被自动判定为删除。
+
+### 校内转载
+
+```sh
+uv run ustc-crawler wechat campus --input config/wechat.csv --mode backfill
+uv run ustc-crawler wechat campus --input config/wechat.csv --mode incremental
+```
+
+`campus` 只查看已抓取的公开页面及对应的 `pages/<sha256>.html`。可用 `--db` 指定相邻的爬虫 SQLite。仅处理目录中该账号的 `campus_hosts`，跳过重定向、非公开页面和访问失败的页面。新增引用需要原文长链接的公众号编号匹配，且能提取可信标题。短链接仅凭所在域名不能确定账号。补正文需要有明确标注的转载链接，或已知账号、标题和原文日期唯一匹配。保留校内出处，缺失微信发布时间时留空。
+
+## 交付与对账
+
+```sh
+uv run ustc-crawler wechat enqueue --source ustclug --limit 3
+uv run ustc-crawler wechat enqueue
+uv run ustc-crawler sync --server https://your-server.example.org
+uv run ustc-crawler wechat reconcile
+```
+
+`enqueue` 沿用 [现有同步流程](../README.md#定时同步与修复)，实际发布仍由配置好的唯一写入器执行。隔离验证时使用独立数据库、数据目录和本地服务。请勿把演练 outbox 用于生产。入队前检查账号和授权范围。之前已经入队的文章出现撤回或访问限制时发送撤回事件。首次归档即不可用的条目留在本地。
+
+队列提交后才更新本地交付标记，重启可能重放相同的版本。重建 outbox 后，使用 `enqueue --replay` 对照同一归档恢复。同步响应按批次保存在 `sync_batches.response_json`，可从 `sync_outbox.batch_id` 回查。`reconcile` 只检查当前版本，列出期望、撤回、已确认、待发送、失败和缺失的数量。缺失时检查是否已入队，待发送时由原写入器继续同步。失败时先核实批次错误和对象校验值。只有本地对象问题已修复后才使用 `sync-requeue-failed`。未全部确认时对账返回 2。最后按 `/api/publications/sources` 与 `/api/publications?organizationLevel=wechat&source=wechat-数字` 核对公开可见数量和最近一篇的原文链接。
+
+## 接入已有增量流程
+
+生产目录只有在存在 `data/wechat-refresh.json` 时才启用这个输入。路径相对配置文件解析，下面是一个按需删减的例子。
+
+```json
+{
+  "catalog": "../config/wechat.csv",
+  "archives": ["../imports/wechatmp.sqlite"],
+  "campus": true,
+  "feeds": [
+    {
+      "provider": "we-mp-rss",
+      "base_url": "https://rss.example.org",
+      "sources": ["ustclug"],
+      "page_size": 20,
+      "max_pages": 5
+    }
+  ]
+}
+```
+
+只配置实际可用的输入，不要把密钥、登录链接或私人会话放进配置。可省略任一类输入，至少保留一个。首次启用前先完成历史扫描、增量复核和独立的同步演练。
+
+- `wechat refresh` 读取这些输入并将目录允许的变更加入本地 outbox。可用 `--config` 手动选择配置。
+- 配置存在时，常规 `crawl --incremental` 在同一个数据目录中调用此流程。单来源、补充来源、非增量抓取和指向其他数据库的任务都跳过。现有 `sync` 继续负责投递。
+- 每个输入独立记录进度。失败保留已提交的页，其他输入仍能继续。来源错误返回 2，不会阻止既有队列的后续同步。上游停止更新时，增量扫描只能发现现有输入中的变化。

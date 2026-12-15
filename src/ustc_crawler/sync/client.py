@@ -786,7 +786,11 @@ class IngestionSyncClient:
         # Legacy manifests store cwd-relative paths that include the data dir
         # prefix (e.g. "data/sync-objects/..."); strip it and anchor at this
         # client's data dir so sync works from any working directory.
-        if parts and parts[0] == self.data_dir.name:
+        if parts[-5:-2] == (self.data_dir.name, "sync-objects", "sha256"):
+            # A nested --data-dir such as work/archive also appears in the
+            # manifest. Anchor the spool exactly once, even after changing cwd.
+            path = Path(*parts[-4:])
+        elif parts and parts[0] == self.data_dir.name:
             path = Path(*parts[1:])
         return self.data_dir / path
 

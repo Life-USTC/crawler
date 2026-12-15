@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>科大公众号 · 本地归档</title>
+  <style>
+    :root{color-scheme:light;--ink:#162c26;--sub:#526961;--line:#dbe5df;--green:#00694d;
+      font:16px/1.55 system-ui,"Noto Sans CJK SC",sans-serif;color:var(--ink);background:#f4f7f4}
+    *{box-sizing:border-box}
+    body,h1,h2,p{margin:0}
+    a{color:var(--green);text-underline-offset:4px;text-decoration-thickness:1px}
+    a:hover{text-decoration-thickness:2px}
+    header{background:#073e33;color:#fff}
+    nav,main{max-width:1240px;margin:auto;padding:18px 30px}
+    nav,.actions,.row{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
+    nav{justify-content:space-between}
+    nav a{color:#e7fff7;font-size:.9rem}
+    nav strong{font-size:1.05rem;letter-spacing:.04em}
+    nav strong:before{content:"";display:inline-block;width:.64em;height:.64em;background:#70edb7;border-radius:50%;margin:0 10px 1px 0}
+    main{padding-block:30px}
+    h1{font-size:1.75rem}
+    h2{font-size:1.35rem;overflow-wrap:anywhere}
+    #numbers{color:var(--sub);font-variant-numeric:tabular-nums;margin:.35rem 0 1.45rem}
+    .layout{display:grid;grid-template-columns:minmax(246px,30%) minmax(0,1fr);align-items:start;gap:24px}
+    aside,section{border:1px solid var(--line);background:white;border-radius:14px;overflow:hidden}
+    aside{position:sticky;top:10px}
+    .search{padding:14px}
+    label,input,button,select{font:inherit}
+    input,button,select{border:1px solid #abbbb4;border-radius:8px;padding:8px 12px;color:inherit;background:white;min-width:0}
+    #filter{width:100%}
+    button{cursor:pointer}
+    button:hover,.account:hover{background:#eff8f3}
+    button:disabled{cursor:default;opacity:.5}
+    :focus-visible{outline:3px solid #138566;outline-offset:-3px}
+    #list{overflow:auto;max-height:calc(100dvh - 290px);min-height:90px;border-top:1px solid var(--line)}
+    .account{display:flex;align-items:center;gap:.75rem;justify-content:space-between;text-align:left;border:0;border-radius:0;width:100%;padding:12px 15px}
+    .account span:last-child{font-size:.8rem;color:var(--sub);white-space:nowrap;font-variant-numeric:tabular-nums}
+    .account[aria-current=true]{color:#00543e;background:#e1f5ea;box-shadow:inset 4px 0 #038456;font-weight:650}
+    .panel,article,footer{padding:22px 26px}
+    .panel{background:linear-gradient(125deg,#fff,#f5fcf9);border-bottom:1px solid var(--line)}
+    .row{justify-content:space-between}
+    .muted,small,.hint{color:var(--sub);font-size:.87rem}
+    .muted{margin:.35rem 0 .8rem}
+    #coverage{font-size:.94rem;line-height:1.8}
+    #coverage,#numbers{display:flex;gap:.2rem 1rem;flex-wrap:wrap}
+    #coverage span,#numbers span{white-space:nowrap}
+    #subscribe{font-size:.9rem;font-weight:600;border:1px solid #abd6c2;padding:.35rem .9rem;border-radius:100px;text-decoration:none}
+    details{margin-top:14px;font-size:.9rem}
+    summary{cursor:pointer;color:var(--green);width:fit-content}
+    details p{margin-top:12px}
+    input[type=file]{width:100%;max-width:330px;padding:.35rem}
+    details .actions{margin-block:12px}
+    #upload{background:var(--green);border:0;color:white}
+    #status{font-size:.91rem;font-weight:600}
+    article+article,footer{border-top:1px solid var(--line)}
+    article a{display:block;color:var(--ink);font-size:1.07rem;font-weight:650;text-decoration:none;overflow-wrap:anywhere}
+    article a:hover{text-decoration:underline;color:var(--green)}
+    article p{margin-top:.5rem;color:var(--sub);font-size:.92rem;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+    article small{display:block;margin-top:.5rem;font-variant-numeric:tabular-nums}
+    article small a{color:var(--green);font:inherit;display:inline;text-decoration:underline}
+    #empty{padding:30px}
+    footer{padding-block:15px}
+    @media(max-width:720px){
+      nav,main{padding:16px}
+      .layout{display:block}
+      aside{position:static;margin-bottom:14px}
+      #list{max-height:154px}
+      .panel,article,footer{padding:16px}
+      h1{font-size:1.4rem}
+      #numbers{margin-bottom:1rem}
+    }
+  </style>
+  <script defer src="/desk.js"></script>
+</head>
+<body>
+  <header><nav><strong>科大公众号</strong><div class="actions">
+    <a href="https://weread.qq.com/" target="_blank" rel="noopener noreferrer">微信读书 ↗</a>
+    <a href="https://mp.weixin.qq.com/" target="_blank" rel="noopener noreferrer">微信公众平台 ↗</a>
+  </div></nav></header>
+  <main>
+    <h1>本地文章归档</h1>
+    <p id="numbers">正在读取公众号目录…</p>
+    <div class="layout">
+      <aside aria-label="公众号目录">
+        <div class="search"><input type="search" id="filter" aria-label="查找公众号" placeholder="搜索名称、ID 或 ustclug"></div>
+        <div id="list"></div>
+      </aside>
+      <section aria-label="文章列表">
+        <div class="panel">
+          <div class="row"><h2 id="name"></h2><a id="subscribe">订阅 RSS</a></div>
+          <p class="muted" id="identity"></p>
+          <p id="coverage"></p>
+          <details id="import">
+            <summary>导入此公众号的文章</summary>
+            <p>选择你有权使用的公开文章文件。如果需要登录，请使用上方的微信官方入口。登录状态只保留在官方页面。本地导入不会直接发布到线上。</p>
+            <p class="hint">支持单个公众号的 RSS、保存的公开文章 HTML 或 UTF-8 CSV，最大 12 MiB。CSV 必填列为 id、url、title、published，id 使用上面的 MP_WXS_ 编号。</p>
+            <div class="actions"><input type="file" id="file" aria-label="选择公开文章文件" accept=".xml,.rss,.html,.htm,.csv"><button id="upload" disabled>导入本地归档</button></div>
+          </details>
+          <p role="status" id="status"></p>
+        </div>
+        <div id="articles"></div>
+        <footer class="row">
+          <button id="previous">上一页</button><small id="position"></small><button id="next">下一页</button>
+        </footer>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
