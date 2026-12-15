@@ -17,7 +17,17 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 from .archive import accounts_in, checkpoint, progress, register, save_post
-from .records import Account, Post, clean_body, from_biz, image_url, rss_item_id, text, timestamp
+from .records import (
+    Account,
+    Post,
+    article_url,
+    clean_body,
+    from_biz,
+    image_url,
+    rss_item_id,
+    text,
+    timestamp,
+)
 
 
 @dataclass(frozen=True)
@@ -84,7 +94,7 @@ def layout(db: sqlite3.Connection) -> Layout:
         values = [f"nullif({field},0)" for field in stamps]
         value = "coalesce(" + ",".join(values) + ",0)"
         stamp = (
-            f"CASE WHEN CAST({value} AS TEXT) GLOB '*[^0-9]*' "
+            f"CASE WHEN typeof({value})='text' AND {value} GLOB '*[^0-9]*' "
             f"THEN CAST(round(unixepoch({value},'subsec') * 1000) AS INTEGER) "
             f"WHEN CAST({value} AS INTEGER) > 100000000000 THEN CAST({value} AS INTEGER) "
             f"ELSE CAST({value} AS INTEGER)*1000 END"
@@ -117,6 +127,21 @@ def _text_post_title(title: str, body: str) -> str:
         return first_line
     opening = re.match(r"^.{8,59}?[。！？!?]", first_line)
     return opening[0] if opening else first_line[: maximum - 1].rstrip() + "…"
+
+
+def _is_weread_latest(mp_id: str, entry_key: str, link: str) -> bool:
+    """We-MP-RSS prefixes a WeRead review ID with the numeric publisher ID."""
+    match = re.fullmatch(
+        r"([1-9][0-9]{4,18})-([1-9][0-9]{4,18})_([a-zA-Z0-9_~-]{6,100})", entry_key
+    )
+    if not match:
+        return False
+    publisher = mp_id.removeprefix("MP_WXS_")
+    if match[1] != publisher or match[2] != publisher:
+        raise ValueError("WeRead article belongs to another account")
+    if article_url(link, mp_id) != f"https://mp.weixin.qq.com/s/{match[3]}":
+        raise ValueError("WeRead review ID does not match the original link")
+    return True
 
 
 def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
@@ -186,12 +211,18 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
         if provider == "wewe-rss"
         else row["url"] or ""
     )
-    published = timestamp(row["publish_time"])
-    body = (
-        clean_body((row["content_html"] or "").strip() or row["content"] or "", account.mp_id)
-        if state == "available"
-        else ""
-    )
+    entry_key = str(row["entry_key"])
+    weread_latest = provider == "we-mp-rss" and _is_weread_latest(account.mp_id, entry_key, link)
+    # We-MP-RSS records the collection time for latest-only WeRead entries.
+    published = 0 if weread_latest else timestamp(row["publish_time"])
+    body = ""
+    if state == "available":
+        rendered, original = (row["content_html"] or "").strip(), (row["content"] or "").strip()
+        # The cached HTML can rewrite image links to the subscriber service.
+        if weread_latest:
+            body = clean_body(original, account.mp_id) or clean_body(rendered, account.mp_id)
+        else:
+            body = clean_body(rendered or original, account.mp_id)
     # Collection timestamps control scanning. Neither database's local update
     # clock is evidence that the publisher edited the original article.
     return Post(
@@ -204,7 +235,8 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
         cover=row["pic_url"] or "",
         body=body,
         state=state,
-        aid=rss_item_id(str(row["entry_key"]), account.mp_id) if provider == "we-mp-rss" else "",
+        aid=rss_item_id(entry_key, account.mp_id) if provider == "we-mp-rss" else "",
+        allow_undated=weread_latest,
     )
 
 

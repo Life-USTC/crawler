@@ -112,9 +112,12 @@ def row_albums(row: sqlite3.Row) -> tuple[str, ...]:
     return tuple(json.loads(row["albums"])) if "albums" in row.keys() else ()
 
 
+_POST_COLUMNS = tuple(k for k in Post.__dataclass_fields__ if k not in {"albums", "allow_undated"})
+
+
 def row_post(row: sqlite3.Row) -> Post:
-    fields = {k: row[k] for k in Post.__dataclass_fields__ if k != "albums"}
-    return Post(**fields, albums=row_albums(row))
+    fields = {k: row[k] for k in _POST_COLUMNS}
+    return Post(**fields, albums=row_albums(row), allow_undated=row["origin"] == "we-mp-rss")
 
 
 def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int = 0) -> str:
@@ -207,9 +210,7 @@ def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int 
         if (
             old == item
             and previous["origin"] == origin
-            and all(
-                previous[k] == getattr(item, k) for k in Post.__dataclass_fields__ if k != "albums"
-            )
+            and all(previous[k] == getattr(item, k) for k in _POST_COLUMNS)
         ):
             if observed > prior_seen:
                 db.execute("UPDATE posts SET observed=? WHERE url=?", (observed, item.url))
