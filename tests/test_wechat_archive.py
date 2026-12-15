@@ -115,6 +115,13 @@ def test_archived_text_post_recovers_lines_and_links_without_using_the_card(arch
         assert "publications" not in enqueue(archive, store, [ACCOUNT])[0]
 
 
+def test_archived_title_removes_han_formatting_marks(archive, tmp_path):
+    source = tmp_path / "history.sqlite"
+    sqlite_source(source, [(1, 1, "\u200b科\u200b大\u202e华芳\u202c社\u200b", SHORT, {})])
+    assert import_archive(archive, source, [], mode="backfill")[0]["inserted"] == 1
+    assert archive.execute("SELECT title FROM posts").fetchone()[0] == "科大芳华社"
+
+
 def test_archived_text_post_titles_only_shorten_a_duplicate_card(archive, tmp_path):
     source = tmp_path / "history.sqlite"
     first_line = "【协会活动通知】"

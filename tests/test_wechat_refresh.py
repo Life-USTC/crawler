@@ -237,7 +237,8 @@ def test_weread_latest_uses_fetch_time_only_for_incremental_progress(archive, tm
     source = tmp_path / "we-mp.sqlite"
     we_mp_export(source)
     token = "example~with_underscore"
-    link = "https://mp.weixin.qq.com/s/" + token
+    legacy_link = "https://mp.weixin.qq.com/s/" + token
+    link = legacy_link.replace("~", "_")
     key = "1234567890-1234567890_" + token
     cover = "https://mmbiz.qpic.cn/public/image"
     with closing(sqlite3.connect(source)) as db, db:
@@ -251,7 +252,7 @@ def test_weread_latest_uses_fetch_time_only_for_incremental_progress(archive, tm
                 TITLE,
                 cover,
                 1797353005,
-                link,
+                legacy_link,
                 1,
                 1797353009608.84,
                 '<p>正文</p><img src="/files/image">',
@@ -271,6 +272,8 @@ def test_weread_latest_uses_fetch_time_only_for_incremental_progress(archive, tm
     )
     with archive:
         save_post(archive, Post(ACCOUNT.mp_id, link, TITLE, 1700000000, 1700000000), "wechatmp")
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE articles SET url=? WHERE id=?", (link, key))
     replay = import_archive(archive, source, [ACCOUNT.mp_id], mode="incremental", recheck=10)[0]
     assert replay["complete"] and not replay.get("updated")
     assert (

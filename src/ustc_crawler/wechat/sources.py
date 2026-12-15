@@ -24,6 +24,7 @@ from .records import (
     clean_body,
     from_biz,
     image_url,
+    plain,
     rss_item_id,
     text,
     timestamp,
@@ -129,19 +130,30 @@ def _text_post_title(title: str, body: str) -> str:
     return opening[0] if opening else first_line[: maximum - 1].rstrip() + "…"
 
 
-def _is_weread_latest(mp_id: str, entry_key: str, link: str) -> bool:
+def _weread_article_link(mp_id: str, entry_key: str, link: str) -> str:
     """We-MP-RSS prefixes a WeRead review ID with the numeric publisher ID."""
     match = re.fullmatch(
         r"([1-9][0-9]{4,18})-([1-9][0-9]{4,18})_([a-zA-Z0-9_~-]{6,100})", entry_key
     )
     if not match:
-        return False
+        return ""
     publisher = mp_id.removeprefix("MP_WXS_")
     if match[1] != publisher or match[2] != publisher:
         raise ValueError("WeRead article belongs to another account")
-    if article_url(link, mp_id) != f"https://mp.weixin.qq.com/s/{match[3]}":
+    # WeRead substitutes a tilde for underscores in its review ID. Older
+    # We-MP-RSS versions copied that spelling into the original WeChat link.
+    old_link = f"https://mp.weixin.qq.com/s/{match[3]}"
+    original = old_link.replace("~", "_")
+    if article_url(link, mp_id) not in (old_link, original):
         raise ValueError("WeRead review ID does not match the original link")
-    return True
+    return original
+
+
+def _archived_title(value: str) -> str:
+    # Preserve the visible order of explicitly reversed Han text before
+    # removing invisible layout marks in the index.
+    value = re.sub(r"\u202e([\u3400-\u9fff]+)\u202c", lambda match: match[1][::-1], value)
+    return re.sub(r"(?<=[\u3400-\u9fff])\u200b+(?=[\u3400-\u9fff])", "", value).strip("\u200b")
 
 
 def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
@@ -181,14 +193,18 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
                 # Keep line breaks around inline links after stripping markup
                 # and attributes that can contain transport information.
                 body = "<div>" + "<br/>".join(cleaned.splitlines()) + "</div>"
+        archived_title = _archived_title(title)
+        summary = text(row["digest"])
+        if archived_title != title and plain(summary) == plain(title):
+            summary = ""
         return Post(
             account.mp_id,
             row["link"],
-            title,
+            archived_title,
             timestamp(row["sent_time"] or row["create_time"] or row["update_time"]),
             timestamp(row["update_time"]),
             text(row["author_name"]),
-            text(row["digest"]),
+            summary,
             cover,
             body,
             state=state,
@@ -212,14 +228,16 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
         else row["url"] or ""
     )
     entry_key = str(row["entry_key"])
-    weread_latest = provider == "we-mp-rss" and _is_weread_latest(account.mp_id, entry_key, link)
+    weread_link = (
+        _weread_article_link(account.mp_id, entry_key, link) if provider == "we-mp-rss" else ""
+    )
     # We-MP-RSS records the collection time for latest-only WeRead entries.
-    published = 0 if weread_latest else timestamp(row["publish_time"])
+    published = 0 if weread_link else timestamp(row["publish_time"])
     body = ""
     if state == "available":
         rendered, original = (row["content_html"] or "").strip(), (row["content"] or "").strip()
         # The cached HTML can rewrite image links to the subscriber service.
-        if weread_latest:
+        if weread_link:
             body = clean_body(original, account.mp_id) or clean_body(rendered, account.mp_id)
         else:
             body = clean_body(rendered or original, account.mp_id)
@@ -227,7 +245,7 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
     # clock is evidence that the publisher edited the original article.
     return Post(
         account.mp_id,
-        link,
+        weread_link or link,
         text(row["title"]),
         published,
         published,
@@ -236,7 +254,7 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
         body=body,
         state=state,
         aid=rss_item_id(entry_key, account.mp_id) if provider == "we-mp-rss" else "",
-        allow_undated=weread_latest,
+        allow_undated=bool(weread_link),
     )
 
 
