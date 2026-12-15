@@ -21,7 +21,8 @@ CREATE TABLE posts(
     author TEXT NOT NULL, summary TEXT NOT NULL, cover TEXT NOT NULL, body TEXT NOT NULL,
     state TEXT NOT NULL CHECK(state IN ('available','deleted','restricted')),
     origin TEXT NOT NULL, aid TEXT NOT NULL, campus_url TEXT NOT NULL,
-    gallery_size INTEGER NOT NULL DEFAULT 0, observed INTEGER NOT NULL DEFAULT 0
+    gallery_size INTEGER NOT NULL DEFAULT 0, observed INTEGER NOT NULL DEFAULT 0,
+    albums TEXT NOT NULL DEFAULT '[]'
 );
 CREATE UNIQUE INDEX article_identity ON posts(mp_id,aid) WHERE aid!='';
 CREATE INDEX account_date ON posts(mp_id,published DESC,url);
@@ -35,7 +36,7 @@ CREATE TABLE progress(
     cursor TEXT NOT NULL, complete INTEGER NOT NULL, error TEXT NOT NULL,
     PRIMARY KEY(mp_id,origin,mode)
 );
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 """
 
 
@@ -48,13 +49,17 @@ def open_archive(path: Path, *, read_only: bool = False) -> Iterator[sqlite3.Con
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        version = db.execute("PRAGMA user_version").fetchone()[0]
         if not tables and not read_only:
             db.executescript("BEGIN;\n" + SCHEMA + "\nCOMMIT;")
-        elif (
-            not {"accounts", "posts", "progress", "queued"} <= tables
-            or db.execute("PRAGMA user_version").fetchone()[0] != 1
-        ):
+        elif not {"accounts", "posts", "progress", "queued"} <= tables or version not in (1, 2):
             raise ValueError("not a WeChat archive")
+        elif version == 1 and not read_only:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("PRAGMA user_version").fetchone()[0] == 1:
+                    db.execute("ALTER TABLE posts ADD COLUMN albums TEXT NOT NULL DEFAULT '[]'")
+                    db.execute("PRAGMA user_version = 2")
         yield db
     finally:
         db.close()
@@ -100,6 +105,16 @@ def accounts_in(db: sqlite3.Connection, selectors: list[str]) -> list[Account]:
     )
 
 
+def row_albums(row: sqlite3.Row) -> tuple[str, ...]:
+    # A read-only v1 ledger is still usable before the first writer upgrades it.
+    return tuple(json.loads(row["albums"])) if "albums" in row.keys() else ()
+
+
+def row_post(row: sqlite3.Row) -> Post:
+    fields = {k: row[k] for k in Post.__dataclass_fields__ if k != "albums"}
+    return Post(**fields, albums=row_albums(row))
+
+
 def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int = 0) -> str:
     if item.aid:
         known = db.execute(
@@ -118,7 +133,7 @@ def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int 
             raise ValueError("conflicting article identity")
         if not item.aid and previous["aid"]:
             item = replace(item, aid=previous["aid"])
-        old = Post(**{k: previous[k] for k in Post.__dataclass_fields__})
+        old = row_post(previous)
         prior_seen = previous["observed"] if previous["origin"] == origin else 0
         # Local collection time breaks ties for edits without a publisher edit
         # time. It is never exposed to the reader as a publication timestamp.
@@ -157,6 +172,9 @@ def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int 
             item = replace(
                 newer,
                 gallery_size=newer.gallery_size if newer.body else older.gallery_size,
+                # A later native record may remove an album. A campus copy or
+                # generic RSS item without album data cannot establish removal.
+                albums=newer.albums if origin == "wechatmp" else newer.albums or older.albums,
                 **{
                     k: getattr(newer, k) or getattr(older, k)
                     for k in ("author", "summary", "cover", "body", "campus_url", "aid")
@@ -172,19 +190,27 @@ def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int 
         if (
             old == item
             and previous["origin"] == origin
-            and all(previous[k] == getattr(item, k) for k in Post.__dataclass_fields__)
+            and all(
+                previous[k] == getattr(item, k) for k in Post.__dataclass_fields__ if k != "albums"
+            )
         ):
             if observed > prior_seen:
                 db.execute("UPDATE posts SET observed=? WHERE url=?", (observed, item.url))
             return "unchanged"
     db.execute(
-        """INSERT INTO posts (url,mp_id,title,published,updated,author,summary,cover,body,state,origin,aid,campus_url,gallery_size,observed)
-        VALUES (:url,:mp_id,:title,:published,:updated,:author,:summary,:cover,:body,:state,:origin,:aid,:campus_url,:gallery_size,:observed)
+        """INSERT INTO posts (url,mp_id,title,published,updated,author,summary,cover,body,state,origin,aid,campus_url,gallery_size,observed,albums)
+        VALUES (:url,:mp_id,:title,:published,:updated,:author,:summary,:cover,:body,:state,:origin,:aid,:campus_url,:gallery_size,:observed,:albums)
         ON CONFLICT(url) DO UPDATE SET seq=excluded.seq,title=excluded.title,published=excluded.published,
         updated=excluded.updated,author=excluded.author,summary=excluded.summary,cover=excluded.cover,
         body=excluded.body,state=excluded.state,origin=excluded.origin,aid=excluded.aid,
-        campus_url=excluded.campus_url,gallery_size=excluded.gallery_size,observed=excluded.observed""",
-        {**asdict(item), "origin": origin, "observed": observed},
+        campus_url=excluded.campus_url,gallery_size=excluded.gallery_size,observed=excluded.observed,
+        albums=excluded.albums""",
+        {
+            **asdict(item),
+            "origin": origin,
+            "observed": observed,
+            "albums": json.dumps(item.albums, ensure_ascii=False),
+        },
     )
     return "updated" if previous else "inserted"
 

@@ -16,6 +16,7 @@ from ..models import ArticleDocument, ImageRef
 from ..store import Store
 from ..sync.models import PublicationSourceDescriptor, TombstonePublication, build_publication
 from ..sync.outbox import IngestionOutbox, spool_article_objects, wire_manifest
+from .archive import row_post
 from .records import MP_HOST, Account, Post, date_string
 
 
@@ -107,7 +108,7 @@ def document(account: Account, post: Post) -> ArticleDocument:
         author=post.author,
         published_at=date_string(post.published),
         updated_at=date_string(post.updated) if post.updated > post.published else "",
-        category="微信公众号",
+        category=" · ".join(post.albums) or "微信公众号",
         summary=post.summary,
         body_html=html,
         body_text=post.summary
@@ -185,7 +186,7 @@ def enqueue(
             markers = []
             with store.database.session_factory.begin() as session:
                 for row in rows[:size]:
-                    post = Post(**{key: row[key] for key in Post.__dataclass_fields__})
+                    post = row_post(row)
                     item, objects = _publication(account, post, store.data_dir)
                     # A directory update is independent of the immutable article.
                     # Keep the descriptor originally attached to the same revision.

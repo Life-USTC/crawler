@@ -11,8 +11,8 @@ from collections import Counter
 
 from bs4 import BeautifulSoup
 
-from .archive import save_post
-from .feeds import AID, CAMPUS, CONTENT, CREATOR, GALLERY, LIMIT_BYTES, parse_feed
+from .archive import row_albums, save_post
+from .feeds import AID, ALBUM_DOMAIN, CAMPUS, CONTENT, CREATOR, GALLERY, LIMIT_BYTES, parse_feed
 from .records import Account, Post, clean_body, text, timestamp
 
 
@@ -121,6 +121,8 @@ def rss_bytes(
         ):
             if value:
                 ET.SubElement(item, tag).text = value
+        for album in row_albums(post):
+            ET.SubElement(item, "category", domain=ALBUM_DOMAIN).text = album
         if post["cover"]:
             ET.SubElement(
                 item,

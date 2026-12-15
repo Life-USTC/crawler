@@ -280,6 +280,7 @@ class Post:
     aid: str = ""
     campus_url: str = ""
     gallery_size: int = 0
+    albums: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         account_id(self.mp_id)
@@ -287,6 +288,19 @@ class Post:
             raise ValueError("invalid article state")
         for key in ("title", "author", "summary"):
             object.__setattr__(self, key, plain(getattr(self, key)))
+        # Album IDs and nested upstream fields stay in the input archive.
+        names = (plain(name) for name in self.albums)
+        object.__setattr__(
+            self,
+            "albums",
+            tuple(
+                dict.fromkeys(
+                    name for name in names if name and not re.search(r"https?://", name, re.I)
+                )
+            )
+            if self.state == "available"
+            else (),
+        )
         if self.summary == self.title or re.fullmatch(r"https?://\S+", self.summary):
             object.__setattr__(self, "summary", "")
         if self.campus_url and not campus_reference(self.campus_url):

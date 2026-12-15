@@ -135,6 +135,11 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
             state=state,
             aid=article.get("aid") or "",
             gallery_size=len(slides),
+            albums=tuple(
+                text(album["title"])
+                for album in (article.get("appmsg_album_infos") or [])
+                if isinstance(album, dict) and isinstance(album.get("title"), str)
+            ),
         )
     state = "available"
     if provider == "we-mp-rss":

@@ -11,8 +11,17 @@ import pytest
 
 from ustc_crawler.cli import main
 from ustc_crawler.store import Store
-from ustc_crawler.wechat.archive import accounts_in, inventory, open_archive, register, save_post
+from ustc_crawler.wechat.archive import (
+    accounts_in,
+    inventory,
+    open_archive,
+    register,
+    row_post,
+    save_post,
+)
 from ustc_crawler.wechat.catalog import read_catalog
+from ustc_crawler.wechat.feeds import parse_feed
+from ustc_crawler.wechat.files import rss_bytes
 from ustc_crawler.wechat.publish import descriptor, document, enqueue
 from ustc_crawler.wechat.records import (
     Account,
@@ -72,6 +81,70 @@ def sqlite_source(path: Path, records: list[tuple]):
                     ),
                 ),
             )
+
+
+def test_album_upgrade_preserves_checkpoints_and_only_enqueues_changes(tmp_path):
+    source = tmp_path / "history.sqlite"
+    path = tmp_path / "wechat.sqlite"
+    sqlite_source(source, [(1, 1, "讲座", SHORT, {}), (2, 2, "通知", SHORT + "b", {})])
+    with closing(Store(tmp_path / "crawler.sqlite", tmp_path)) as store:
+        with open_archive(path) as db:
+            import_archive(db, source, [], mode="backfill")
+            assert enqueue(db, store, [ACCOUNT])[0]["publications"] == 2
+            db.executescript("ALTER TABLE posts DROP COLUMN albums; PRAGMA user_version = 1;")
+        with open_archive(path, read_only=True) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+            rss = rss_bytes(db, ACCOUNT, SHORT, 10, 0)
+            assert [p.albums for p in parse_feed(rss, ACCOUNT)] == [(), ()]
+            cursors = db.execute("SELECT * FROM progress ORDER BY mode").fetchall()
+            markers = db.execute("SELECT * FROM queued ORDER BY url").fetchall()
+
+        albums = [
+            {"title": " 科普讲座 ", "album_id": "PRIVATE_ID"},
+            {"title": "科普讲座"},
+            {"title": "A &amp; B"},
+            {"title": "缩略信息 ?ticket=discard"},
+            {"title": "https://example.org/"},
+            {"missing": "no title"},
+        ]
+        sqlite_source(source, [(1, 1, "讲座", SHORT, {"appmsg_album_infos": albums})])
+        with open_archive(path) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert db.execute("SELECT * FROM progress ORDER BY mode").fetchall() == cursors
+            assert db.execute("SELECT * FROM queued ORDER BY url").fetchall() == markers
+            assert "publications" not in enqueue(db, store, [ACCOUNT])[0]
+            scan = import_archive(db, source, [], mode="backfill", restart=True)[0]
+            assert scan["updated"] == scan["unchanged"] == 1
+            assert enqueue(db, store, [ACCOUNT])[0]["publications"] == 1
+            assert (
+                import_archive(db, source, [], mode="backfill", restart=True)[0]["unchanged"] == 2
+            )
+            assert "publications" not in enqueue(db, store, [ACCOUNT])[0]
+            rss = rss_bytes(db, ACCOUNT, SHORT, 10, 0)
+            assert b"PRIVATE_ID" not in rss and b"discard" not in rss
+            assert rss.count(b"<category ") == 2
+            posts = {p.url: p for p in parse_feed(rss, ACCOUNT)}
+            assert posts[SHORT].albums == ("科普讲座", "A & B")
+            assert document(ACCOUNT, posts[SHORT]).category == "科普讲座 · A & B"
+            assert document(ACCOUNT, posts[SHORT + "b"]).category == "微信公众号"
+
+
+def test_publisher_can_change_or_remove_an_album_without_exposing_withdrawn_titles(archive):
+    post = Post(ACCOUNT.mp_id, SHORT, "原文", SENT, SENT, albums=("原栏目",))
+    with archive:
+        save_post(archive, post, "wechatmp", observed=10)
+        assert save_post(archive, replace(post, albums=()), "wewe-rss") == "unchanged"
+        assert (
+            save_post(archive, replace(post, albums=("新栏目",)), "wechatmp", observed=11)
+            == "updated"
+        )
+        assert save_post(archive, post, "wechatmp", observed=10) == "unchanged"
+        record = row_post(archive.execute("SELECT * FROM posts").fetchone())
+        assert record.albums == ("新栏目",)
+        assert save_post(archive, replace(record, albums=()), "wechatmp", observed=12) == "updated"
+        assert row_post(archive.execute("SELECT * FROM posts").fetchone()).albums == ()
+        for state in ("restricted", "deleted"):
+            assert not replace(record, state=state).albums
 
 
 def test_catalog_identity_alias_and_links(tmp_path, archive):
