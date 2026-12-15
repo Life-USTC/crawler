@@ -266,7 +266,7 @@ class IngestionOutbox:
             raise ValueError("discovery-only source cannot enqueue publications")
 
     @staticmethod
-    def _event_id(publication: PublicationItem) -> str:
+    def event_id(publication: PublicationItem) -> str:
         value = f"{publication.source_id}\n{publication.canonical_url}\n{publication.revision_hash}"
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
@@ -274,7 +274,7 @@ class IngestionOutbox:
         self, session: Session, publication: PublicationItem
     ) -> PublicationSourceDescriptor | None:
         """Recover the original descriptor when replaying after an account rename."""
-        event = session.get(SyncOutbox, self._event_id(publication))
+        event = session.get(SyncOutbox, self.event_id(publication))
         return self._source(event) if event is not None else None
 
     def enqueue_publication_in_session(
@@ -308,7 +308,7 @@ class IngestionOutbox:
             [manifest.model_dump(mode="json") for manifest in manifests]
         )
         source_json = _wire_json(source)
-        event_id = self._event_id(publication)
+        event_id = self.event_id(publication)
         now = created_at or datetime.now().astimezone().isoformat(timespec="seconds")
         if run_id is not None and session.get(SyncRun, run_id) is None:
             raise ValueError(f"sync run does not exist: {run_id}")
@@ -380,7 +380,7 @@ class IngestionOutbox:
 
         self._ensure_ingestion_source(source)
         with transaction(self.database) as session:
-            event_id = self._event_id(publication)
+            event_id = self.event_id(publication)
             created = session.get(SyncOutbox, event_id) is None
             event_id = self.enqueue_publication_in_session(
                 session,

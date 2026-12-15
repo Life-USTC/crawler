@@ -13,7 +13,7 @@ from ustc_crawler.store import Store
 from ustc_crawler.sync.client import IngestionSyncClient, SyncOptions
 from ustc_crawler.sync.outbox import IngestionOutbox
 from ustc_crawler.wechat.archive import open_archive, register, save_post
-from ustc_crawler.wechat.publish import descriptor, enqueue
+from ustc_crawler.wechat.publish import descriptor, enqueue, reconcile
 from ustc_crawler.wechat.records import Account, Post
 from ustc_crawler.wechat.refresh import directory_updates
 
@@ -49,6 +49,41 @@ def claim(store, name, **kwargs):
     return IngestionOutbox(store.database).build_batch(
         run_id="run", batch_id=name, producer_version="test", observed_at=STAMP, **kwargs
     )
+
+
+def test_restoring_an_album_state_needs_a_new_receipt_but_a_retry_does_not(directory):
+    db, store = directory
+    article = Post(CLUB.mp_id, "https://mp.weixin.qq.com/s/reverting123", "校友讲座", 1, 1)
+    revisions = []
+    for index, albums in enumerate([(), ("活动预告",), (), ("活动预告",)]):
+        with db:
+            save_post(db, replace(article, albums=albums), "wechatmp", observed=index + 1)
+        old = db.execute("SELECT * FROM queued").fetchone()
+        enqueue(db, store, [CLUB])
+        marker = db.execute("SELECT * FROM queued").fetchone()
+        if old:
+            # Repeat after an interruption between the outbox and ledger commits.
+            with db:
+                db.execute(
+                    "UPDATE queued SET seq=?, event_id=?, supersedes=?",
+                    (old["seq"], old["event_id"], old["supersedes"]),
+                )
+            enqueue(db, store, [CLUB])
+            assert db.execute("SELECT * FROM queued").fetchone() == marker
+        assert reconcile(db, store.db_path, [CLUB])[0]["pending"] == 1
+        batch = claim(store, f"edit-{index}")
+        assert batch and len(batch.items) == 1
+        item = batch.items[0]
+        assert item.category == ("活动预告" if albums else "微信公众号")
+        revisions.append(item.revision_hash)
+        with closing(sqlite3.connect(store.db_path)) as conn, conn:
+            conn.execute("UPDATE sync_batches SET status='acked'")
+            conn.execute("UPDATE sync_outbox SET status='acked'")
+        enqueue(db, store, [CLUB], replay=True)
+        assert db.execute("SELECT * FROM queued").fetchone() == marker
+        assert reconcile(db, store.db_path, [CLUB])[0]["complete"]
+        assert claim(store, f"replay-{index}") is None
+    assert len(set(revisions)) == 4
 
 
 def test_only_live_batches_register_sources_and_replay_exactly(directory, tmp_path):

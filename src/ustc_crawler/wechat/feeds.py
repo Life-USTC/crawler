@@ -20,7 +20,8 @@ LIMIT_BYTES = 12 * 1024 * 1024
 PROVIDERS = ("we-mp-rss", "wewe-rss")
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}encoded"
 CREATOR = "{http://purl.org/dc/elements/1.1/}creator"
-WECHAT = "{https://github.com/Life-USTC/crawler/wechat}"
+ALBUM_DOMAIN = "https://github.com/Life-USTC/crawler/wechat"
+WECHAT = "{" + ALBUM_DOMAIN + "}"
 CAMPUS = WECHAT + "campus"
 AID = WECHAT + "aid"
 GALLERY = WECHAT + "gallery"
@@ -67,6 +68,11 @@ def parse_feed(data: bytes, account: Account) -> list[Post]:
                 aid=text(entry.findtext(AID)),
                 gallery_size=count,
                 campus_url=text(entry.findtext(CAMPUS)),
+                albums=tuple(
+                    category.text or ""
+                    for category in entry.findall("category")
+                    if category.get("domain") == ALBUM_DOMAIN
+                ),
             )
         )
     return posts

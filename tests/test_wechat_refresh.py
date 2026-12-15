@@ -8,7 +8,7 @@ from contextlib import closing
 import pytest
 
 from ustc_crawler.cli import main
-from ustc_crawler.wechat.archive import inventory, open_archive, register, save_post
+from ustc_crawler.wechat.archive import inventory, open_archive, register, row_post, save_post
 from ustc_crawler.wechat.campus import import_campus
 from ustc_crawler.wechat.publish import document
 from ustc_crawler.wechat.records import Account, Post, timestamp
@@ -128,7 +128,7 @@ def test_reprint_requires_title_publisher_and_date_or_explicit_attribution(
         and row["published"] == original.published
         and row["campus_url"] == SOURCE + "3"
     )
-    post = Post(**{k: row[k] for k in Post.__dataclass_fields__})
+    post = row_post(row)
     assert SOURCE + "3" in document(ACCOUNT, post).body_markdown
     assert "活动回顾" in post.body
 
@@ -241,10 +241,7 @@ def test_picture_posts_keep_original_slides_and_prefer_wide_cover(archive, tmp_p
                 ),
             )
     assert import_archive(archive, path, [], mode="backfill")[0]["inserted"] == 5
-    posts = [
-        Post(**{k: r[k] for k in Post.__dataclass_fields__})
-        for r in archive.execute("SELECT * FROM posts ORDER BY url")
-    ]
+    posts = [row_post(r) for r in archive.execute("SELECT * FROM posts ORDER BY url")]
     assert posts[0].cover == wide and not posts[0].body
     gallery = posts[1]
     assert gallery.cover == first and gallery.gallery_size == 3
