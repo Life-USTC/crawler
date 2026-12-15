@@ -74,7 +74,7 @@ def reconcile(db: sqlite3.Connection, path: Path, accounts: list[Account]) -> li
     return reports
 
 
-def document(account: Account, post: Post) -> ArticleDocument:
+def document(account: Account, post: Post, *, snapshot_date: bool = False) -> ArticleDocument:
     if post.mp_id != account.mp_id or post.state != "available":
         raise ValueError("unavailable article or wrong account")
     html = post.body
@@ -106,6 +106,9 @@ def document(account: Account, post: Post) -> ArticleDocument:
         image_sources={image_source_hash(url): url for url in urls},
         strict_image_sources=True,
     )
+    category = " · ".join(post.albums) or "微信公众号"
+    if snapshot_date:
+        category += " · 日期取自历史订阅"
     return ArticleDocument(
         url=post.url,
         source_id=account.source_id,
@@ -113,7 +116,7 @@ def document(account: Account, post: Post) -> ArticleDocument:
         author=post.author,
         published_at=date_string(post.published),
         updated_at=date_string(post.updated) if post.updated > post.published else "",
-        category=" · ".join(post.albums) or "微信公众号",
+        category=category,
         summary=post.summary,
         body_html=html,
         body_text=post.summary
@@ -134,7 +137,7 @@ def document(account: Account, post: Post) -> ArticleDocument:
     )
 
 
-def _publication(account: Account, post: Post, data_dir: Path):
+def _publication(account: Account, post: Post, data_dir: Path, *, snapshot_date: bool):
     if post.state != "available":
         digest = hashlib.sha256(
             f"withdrawn\n{account.source_id}\n{post.url}\n{post.updated}".encode()
@@ -145,7 +148,7 @@ def _publication(account: Account, post: Post, data_dir: Path):
             revisionHash=digest,
             observedAt=datetime.now().astimezone().isoformat(timespec="seconds"),
         ), ()
-    article = document(account, post)
+    article = document(account, post, snapshot_date=snapshot_date)
     manifests = spool_article_objects(article, data_dir)
     return build_publication(
         article,
@@ -207,7 +210,9 @@ def enqueue(
             with store.database.session_factory.begin() as session:
                 for row in rows[:size]:
                     post = row_post(row)
-                    content, objects = _publication(account, post, store.data_dir)
+                    content, objects = _publication(
+                        account, post, store.data_dir, snapshot_date=row["origin"] == "wechat-feeds"
+                    )
                     predecessor = row["supersedes"] or ""
                     item = _after(content, predecessor)
                     if row["last_event"] and outbox.event_id(item) != row["last_event"]:

@@ -20,6 +20,7 @@ from .feeds import (
     CREATOR,
     GALLERY,
     LIMIT_BYTES,
+    TIME_SOURCE,
     feed_channel,
     parse_channel,
 )
@@ -63,57 +64,55 @@ def saved_article(data: bytes, account: Account) -> Post:
     )
 
 
-def _read_file(data: bytes, kind: str, account: Account, filename: str) -> tuple[str, list[Post]]:
+def _read_file(data: bytes, kind: str, account: Account, filename: str) -> list[tuple[Post, str]]:
     if not 0 < len(data) <= LIMIT_BYTES:
         raise ValueError("invalid export size")
-    origin = "export"
     if kind in {"rss", "xml"}:
         channel = feed_channel(data, allow_atom=True)
         snapshot = archived_items(channel, account, filename)
-        if snapshot is None:
-            items = parse_channel(channel, account)
-        else:
-            items = snapshot
-            origin = "wechat-feeds"
+        items = (
+            parse_channel(channel, account, "export")
+            if snapshot is None
+            else [(post, "wechat-feeds") for post in snapshot]
+        )
     elif kind in {"html", "htm"}:
-        items = [saved_article(data, account)]
+        items = [(saved_article(data, account), "export")]
     elif kind == "csv":
         items = []
         for row in csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline="")):
             if row.get("id") != account.mp_id or row.get("state", "available") != "available":
                 raise ValueError("CSV must contain public articles from one account")
             published = timestamp(text(row["published"]))
-            items.append(
-                Post(
-                    account.mp_id,
-                    row["url"],
-                    text(row["title"]),
-                    published,
-                    timestamp(text(row.get("updated"))) or published,
-                    text(row.get("author")),
-                    text(row.get("summary")),
-                    row.get("cover", ""),
-                    clean_body(row.get("body", ""), account.mp_id),
-                )
+            post = Post(
+                account.mp_id,
+                row["url"],
+                text(row["title"]),
+                published,
+                timestamp(text(row.get("updated"))) or published,
+                text(row.get("author")),
+                text(row.get("summary")),
+                row.get("cover", ""),
+                clean_body(row.get("body", ""), account.mp_id),
             )
+            items.append((post, "export"))
     else:
         raise ValueError("unsupported article file")
     if not items or len(items) > 10000:
         raise ValueError("empty or oversized batch")
-    return origin, items
+    return items
 
 
 def read_file(data: bytes, kind: str, account: Account, *, filename: str = "") -> list[Post]:
     """Read a local file without changing the ledger."""
-    return _read_file(data, kind, account, filename)[1]
+    return [post for post, _ in _read_file(data, kind, account, filename)]
 
 
 def import_file(
     db: sqlite3.Connection, account: Account, data: bytes, kind: str, *, filename: str = ""
 ) -> dict:
-    origin, posts = _read_file(data, kind, account, filename)
+    posts = _read_file(data, kind, account, filename)
     with db:
-        result = Counter(save_post(db, post, origin) for post in posts)
+        result = Counter(save_post(db, post, origin) for post, origin in posts)
     return {"source_id": account.source_id, "scanned": len(posts), **result}
 
 
@@ -137,6 +136,7 @@ def rss_bytes(
             ("link", post["url"]),
             ("guid", post["url"]),
             ("pubDate", formatdate(post["published"], usegmt=True) if post["published"] else ""),
+            (TIME_SOURCE, "wechat-feeds" if post["origin"] == "wechat-feeds" else ""),
             (CAMPUS, post["campus_url"]),
             (AID, post["aid"]),
             (GALLERY, str(post["gallery_size"]) if post["gallery_size"] else ""),

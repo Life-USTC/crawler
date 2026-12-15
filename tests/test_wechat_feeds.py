@@ -10,8 +10,9 @@ import pytest
 
 from ustc_crawler.wechat.archive import inventory, open_archive, register, save_post
 from ustc_crawler.wechat.desk import Desk
-from ustc_crawler.wechat.feeds import base_url, fetch_feeds, parse_feed
+from ustc_crawler.wechat.feeds import TIME_SOURCE, base_url, fetch_feeds, parse_feed
 from ustc_crawler.wechat.files import import_file, read_file, rss_bytes
+from ustc_crawler.wechat.publish import document
 from ustc_crawler.wechat.records import Account, Post
 
 ACCOUNT = Account("MP_WXS_1234567890", "示例协会", ("test-group",))
@@ -249,6 +250,56 @@ def test_archived_rss_only_loads_explicit_files_as_metadata(db):
     assert inventory(db, [ACCOUNT])[0]["bodies"] == 0
 
 
+@pytest.mark.parametrize("provider", ["export", "we-mp-rss", "wewe-rss"])
+def test_snapshot_time_evidence_survives_mixed_feed_round_trip(db, tmp_path, provider):
+    import_file(db, ACCOUNT, snapshot(1), "xml")
+    import_file(db, ACCOUNT, feed(2), "xml")
+    xml = rss_bytes(db, ACCOUNT, ROOT, 10, 0)
+    first, second = ET.fromstring(xml).findall("channel/item")
+    assert first.findtext(TIME_SOURCE) == "wechat-feeds"
+    assert second.find(TIME_SOURCE) is None
+    post = parse_feed(xml, ACCOUNT)[0]
+    assert document(ACCOUNT, post, snapshot_date=True).category == "微信公众号 · 日期取自历史订阅"
+    assert document(ACCOUNT, post).category == "微信公众号"
+    with open_archive(tmp_path / "other.sqlite") as target:
+        register(target, [ACCOUNT])
+        if provider == "export":
+            import_file(target, ACCOUNT, xml, "rss")
+        else:
+            pages = iter([xml, feed()])
+            result = run(
+                target, lambda _: httpx.Response(200, content=next(pages)), provider=provider
+            )
+            assert result[0]["inserted"] == 2 and result[0]["complete"]
+        assert [r[0] for r in target.execute("select origin from posts order by url")] == [
+            "wechat-feeds",
+            provider,
+        ]
+        original = Post(ACCOUNT.mp_id, post.url, "原始时间", 1699999900, 1699999900)
+        with target:
+            assert save_post(target, original, "wechatmp") == "updated"
+        import_file(target, ACCOUNT, xml, "xml")
+        assert (
+            target.execute("select published from posts where url=?", (post.url,)).fetchone()[0]
+            == original.published
+        )
+        updated = rss_bytes(target, ACCOUNT, ROOT, 10, 0)
+        assert not ET.fromstring(updated).findall("channel/item/" + TIME_SOURCE)
+
+
+def test_invalid_time_markers_reject_the_whole_file(db):
+    root = ET.fromstring(feed(1, 2))
+    entry = root.findall("channel/item")[1]
+    invalid = ET.SubElement(entry, TIME_SOURCE)
+    invalid.text = "wechatmp"
+    for _ in range(2):
+        with pytest.raises(ValueError, match="time source"):
+            import_file(db, ACCOUNT, ET.tostring(root), "xml")
+        invalid.text = "wechat-feeds"
+        ET.SubElement(entry, TIME_SOURCE).text = "wechat-feeds"
+    assert inventory(db, [ACCOUNT])[0]["records"] == 0
+
+
 def test_archived_rss_validates_identity_and_whole_file_before_import(db):
     xml = snapshot(1, 2)
     with pytest.raises(ValueError):
@@ -371,6 +422,9 @@ def test_local_desk_loopback_import_and_both_readers(db, tmp_path):
         assert client.post(endpoint, content=feed(1, 2), headers=headers).json()["inserted"] == 2
         entries = client.get("/posts/" + ACCOUNT.mp_id).json()
         assert len(entries) == 2 and entries[1]["url"] == PERMALINK + "2"
+        assert not entries[0]["snapshot_date"]
+        assert client.post(endpoint, content=snapshot(3), headers=headers).json()["inserted"] == 1
+        assert client.get("/posts/" + ACCOUNT.mp_id).json()[2]["snapshot_date"]
         for url in [
             f"/feed/{ACCOUNT.mp_id}.rss?offset=1&limit=1",
             f"/feeds/{ACCOUNT.mp_id}.rss?page=2&limit=1",
