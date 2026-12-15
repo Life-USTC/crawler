@@ -199,6 +199,151 @@ def test_incremental_hook_is_opt_in_scoped_and_uses_existing_outbox(
     assert status == 2 and "never log" not in str(report)
 
 
+def we_mp_export(path):
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE feeds(id TEXT, mp_name TEXT);
+            CREATE TABLE articles(id TEXT PRIMARY KEY, mp_id TEXT, title TEXT, pic_url TEXT,
+                publish_time INTEGER, url TEXT, status INTEGER, updated_at_millis INTEGER,
+                content_html TEXT, content TEXT, description TEXT);
+            INSERT INTO feeds VALUES ('MP_WXS_FEATURED_ARTICLES','精选文章');
+            INSERT INTO feeds VALUES ('MP_WXS_9876543210','另一个公众号');
+            INSERT INTO articles VALUES ('unattributed','MP_WXS_FEATURED_ARTICLES','精选','','',
+                '',1,0,'','','');
+        """)
+        db.execute("INSERT INTO feeds VALUES (?,?)", (ACCOUNT.mp_id, ACCOUNT.name))
+        db.executemany(
+            "INSERT INTO articles VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    f"1234567890-{i}_1",
+                    ACCOUNT.mp_id,
+                    TITLE,
+                    "",
+                    1700000000 + i,
+                    SHORT + str(i),
+                    1,
+                    1700000000000 + i,
+                    "",
+                    "",
+                    "摘要",
+                )
+                for i in range(1, 4)
+            ],
+        )
+
+
+def test_we_mp_refresh_revisits_old_bodies_and_tombstones_without_a_new_timestamp(
+    tmp_path, catalog
+):
+    source = tmp_path / "we-mp.sqlite"
+    we_mp_export(source)
+    data = tmp_path / "data"
+    data.mkdir()
+    conf = data / "wechat-refresh.json"
+    conf.write_text(
+        json.dumps(
+            {"catalog": "../catalog.csv", "archives": ["../we-mp.sqlite"], "recheck_per_account": 1}
+        )
+    )
+    with open_archive(data / "wechat.sqlite") as ledger:
+        register(ledger, [ACCOUNT])
+        # A different permalink was observed for this same publisher, message and item.
+        with ledger:
+            save_post(
+                ledger,
+                Post(ACCOUNT.mp_id, SHORT, TITLE, 1700000001, 1700000001, aid="2_1"),
+                "wechatmp",
+            )
+    first = refresh(data, conf)
+    assert first["queued"] == 3 and first["rechecked"] == 1
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE articles SET status=6 WHERE id='1234567890-2_1'")
+    interim = refresh(data, conf)
+    assert interim["deferred"] == 1 and interim["queued"] == 0
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute(
+            "UPDATE articles SET status=1,content_html=' ',content='<p>补齐的原文</p>' WHERE id='1234567890-2_1'"
+        )
+        db.execute("UPDATE articles SET status=1000 WHERE id='1234567890-1_1'")
+        db.execute(
+            "INSERT INTO articles SELECT '1234567890-4_1',mp_id,'新到文章','',1700000010,?,1,1700000000010,'','','' FROM articles WHERE id='1234567890-3_1'",
+            (SHORT + "4",),
+        )
+    # New arrivals do not wait for the separate scan to wrap around.
+    new = refresh(data, conf)
+    assert new["inserted"] == new["queued"] == new["rechecked"] == 1
+    # The fourth key arrived during this pass. It must not delay the wrap.
+    assert refresh(data, conf)["queued"] == 1  # deletion
+    assert refresh(data, conf)["queued"] == 1  # delayed body
+    assert refresh(data, conf)["queued"] == 0
+    with open_archive(data / "wechat.sqlite", read_only=True) as ledger:
+        assert list(map(tuple, ledger.execute("SELECT mp_id FROM accounts"))) == [(ACCOUNT.mp_id,)]
+        assert ledger.execute("SELECT count(*) FROM posts").fetchone()[0] == 4
+        assert ledger.execute("SELECT state FROM posts WHERE aid='1_1'").fetchone()[0] == "deleted"
+        recovered = row_post(ledger.execute("SELECT * FROM posts WHERE aid='2_1'").fetchone())
+        assert recovered.url == SHORT and recovered.body == "<p>补齐的原文</p>"
+        assert recovered.published == 1700000001
+        assert ledger.execute("SELECT count(*) FROM posts WHERE aid='4_1'").fetchone()[0] == 1
+    with closing(sqlite3.connect(data / "crawler.sqlite")) as db:
+        assert db.execute("SELECT count(*) FROM sync_outbox").fetchone()[0] == 6
+
+
+def test_we_mp_recheck_resumes_independently_and_only_advances_a_valid_page(archive, tmp_path):
+    source = tmp_path / "input.sqlite"
+    we_mp_export(source)
+
+    def read(**kwargs):
+        return import_archive(
+            archive, source, [ACCOUNT.mp_id], mode="incremental", recheck=1, **kwargs
+        )[0]
+
+    partial = import_archive(archive, source, [ACCOUNT.mp_id], mode="backfill", limit=1)[0]
+    assert not partial["complete"]
+    assert read()["rechecked"] == 1
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE articles SET url=? WHERE id='1234567890-2_1'", ("invalid",))
+    bad = read()
+    assert bad["error"] == "invalid_input" and bad["rechecked"] == 0
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute(
+            "UPDATE articles SET url=?,content='<p>修复</p>' WHERE id='1234567890-2_1'",
+            (SHORT + "2",),
+        )
+    assert read()["updated"] == 1
+    backfill = import_archive(archive, source, [ACCOUNT.mp_id], mode="backfill")[0]
+    assert backfill["complete"] and backfill["scanned"] == 2
+    assert read(restart=True)["rechecked"] == 1
+
+
+def test_we_mp_recheck_is_bounded_and_separate_from_backfill(archive, tmp_path):
+    source = tmp_path / "input.sqlite"
+    we_mp_export(source)
+    for mode, size in [("backfill", 1), ("incremental", -1), ("incremental", 1001)]:
+        with pytest.raises(ValueError):
+            import_archive(archive, source, [], mode=mode, recheck=size)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE articles SET id='9876543210-2_1' WHERE id='1234567890-2_1'")
+    report = import_archive(archive, source, [], mode="incremental", recheck=1)
+    assert report[0]["error"] == "invalid_input" and "rechecked" not in report[0]
+
+
+@pytest.mark.parametrize("state", [3, 5, 6])
+def test_we_mp_transient_fetch_state_keeps_public_content(archive, tmp_path, state):
+    source = tmp_path / "input.sqlite"
+    we_mp_export(source)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE articles SET content_html='<p>已经归档</p>'")
+    import_archive(archive, source, [ACCOUNT.mp_id], mode="incremental")
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute(
+            "UPDATE articles SET status=?,content_html='',updated_at_millis=1800000000000", (state,)
+        )
+    scan = import_archive(archive, source, [ACCOUNT.mp_id], mode="incremental")[0]
+    assert scan["deferred"] == 3 and scan["complete"]
+    assert inventory(archive, [ACCOUNT])[0]["bodies"] == 3
+
+
 def test_picture_posts_keep_original_slides_and_prefer_wide_cover(archive, tmp_path):
     path = tmp_path / "archive.sqlite"
     square = "https://mmbiz.qpic.cn/square/0"

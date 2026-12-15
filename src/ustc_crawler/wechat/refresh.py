@@ -36,6 +36,7 @@ class Inputs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     catalog: Path
     archives: list[Path] = Field(default_factory=list)
+    recheck_per_account: int = Field(default=50, ge=0, le=1000, strict=True)
     campus: bool = False
     publish_catalog: bool = Field(default=False, strict=True)
     feeds: list[Feed] = Field(default_factory=list)
@@ -91,7 +92,12 @@ def refresh(data_dir: Path, config: Path) -> dict:
         for path in cfg.archives:
             try:
                 batch = import_archive(
-                    db, base / path, [], mode="incremental", allowed={a.mp_id for a in selected}
+                    db,
+                    base / path,
+                    [],
+                    mode="incremental",
+                    allowed={a.mp_id for a in selected},
+                    recheck=cfg.recheck_per_account,
                 )
                 if not batch:
                     raise ValueError("no accounts from catalog")
@@ -126,6 +132,8 @@ def refresh(data_dir: Path, config: Path) -> dict:
             sent = enqueue(db, store, selected)
     return {
         "scanned": sum(scan.get("scanned", 0) for scan in scans),
+        "rechecked": sum(scan.get("rechecked", 0) for scan in scans),
+        "deferred": sum(scan.get("deferred", 0) for scan in scans),
         "inserted": sum(scan.get("inserted", 0) for scan in scans),
         "updated": sum(scan.get("updated", 0) for scan in scans),
         "incomplete": sum(scan.get("complete") is False for scan in scans),

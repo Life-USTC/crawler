@@ -14,7 +14,7 @@ from defusedxml import ElementTree as SafeET
 
 from ..http import Fetcher
 from .archive import checkpoint, progress, save_post
-from .records import Account, Post, clean_body, text, timestamp
+from .records import Account, Post, clean_body, rss_item_id, text, timestamp
 
 LIMIT_BYTES = 12 * 1024 * 1024
 PROVIDERS = ("we-mp-rss", "wewe-rss")
@@ -76,7 +76,7 @@ def parse_channel(channel: ET.Element, account: Account, origin: str) -> list[tu
             summary=text(entry.findtext("description")),
             cover=cover,
             body=cleaned,
-            aid=text(entry.findtext(AID)),
+            aid=text(entry.findtext(AID)) or rss_item_id(text(entry.findtext("id")), account.mp_id),
             gallery_size=count,
             campus_url=text(entry.findtext(CAMPUS)),
             albums=tuple(

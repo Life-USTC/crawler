@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterator
@@ -14,7 +15,7 @@ from itertools import batched
 from pathlib import Path
 
 from .archive import accounts_in, checkpoint, progress, register, save_post
-from .records import Account, Post, clean_body, from_biz, image_url, text, timestamp
+from .records import Account, Post, clean_body, from_biz, image_url, rss_item_id, text, timestamp
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,9 @@ def layout(db: sqlite3.Connection) -> Layout:
         accounts = {
             key: Account(key, text(name))
             for key, name in db.execute("SELECT id,mp_name FROM feeds ORDER BY id")
-            if key.startswith("MP_WXS_")
+            # We-MP-RSS includes MP_WXS_FEATURED_ARTICLES, an aggregate
+            # of manually selected articles from unrelated publishers.
+            if isinstance(key, str) and re.fullmatch(r"MP_WXS_[1-9][0-9]{4,18}", key)
         }
         fields = [
             name if name in columns else f"NULL AS {name}"
@@ -162,7 +165,7 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
     )
     published = timestamp(row["publish_time"])
     body = (
-        clean_body(row["content_html"] or row["content"] or "", account.mp_id)
+        clean_body((row["content_html"] or "").strip() or row["content"] or "", account.mp_id)
         if state == "available"
         else ""
     )
@@ -178,6 +181,7 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
         cover=row["pic_url"] or "",
         body=body,
         state=state,
+        aid=rss_item_id(str(row["entry_key"]), account.mp_id) if provider == "we-mp-rss" else "",
     )
 
 
@@ -188,6 +192,9 @@ def rows(
     order = schema.key if backfill else f"{schema.stamp},{schema.key}"
     where = f"{schema.owner}=?"
     args: list = [owner]
+    if "through" in cursor:
+        where += f" AND {schema.key}<=?"
+        args.append(cursor["through"])
     if "key" in cursor:
         if backfill:
             where += f" AND {schema.key}>?"
@@ -220,7 +227,7 @@ def _import_account(
     mp_id = account.mp_id
     backfill = mode == "backfill"
     cursor, done = progress(target, mp_id, origin, mode)
-    if restart:
+    if restart or (mode == "recheck" and done):
         cursor, done = {}, False
     elif done:
         if backfill:
@@ -236,7 +243,15 @@ def _import_account(
             ).fetchone()[0]
             if high is not None:
                 cursor["high"] = high
-        stream = rows(source, schema, owner, cursor, backfill, limit + 1 if limit else 0)
+        if mode == "recheck" and "through" not in cursor:
+            # Finish this pass even when new keys arrive faster than we read.
+            # Keep the ordinary incremental scan responsible for fresh arrivals.
+            cursor["through"] = source.execute(
+                f"SELECT MAX({schema.key}) FROM articles WHERE {schema.owner}=?", (owner,)
+            ).fetchone()[0]
+        stream = rows(
+            source, schema, owner, cursor, backfill or mode == "recheck", limit + 1 if limit else 0
+        )
         for batch in batched(stream, 200):
             more = bool(limit and stats["scanned"] + len(batch) > limit)
             if more:
@@ -244,6 +259,11 @@ def _import_account(
             delta: Counter[str] = Counter()
             with target:
                 for row in batch:
+                    # Pending, failed and fetching refer to the body fetch,
+                    # not to the availability of the published article.
+                    if schema.provider == "we-mp-rss" and row["status"] in (3, 5, 6):
+                        delta["deferred"] += 1
+                        continue
                     post = from_row(row, account, schema.provider)
                     observed = (
                         timestamp(row["stamp"]) * 1000
@@ -256,6 +276,8 @@ def _import_account(
                     next_cursor = {"key": last["entry_key"], "stamp": last["stamp"]}
                     if backfill:
                         next_cursor["high"] = cursor["high"]
+                    if mode == "recheck":
+                        next_cursor["through"] = cursor["through"]
                     checkpoint(target, mp_id, origin, mode, next_cursor)
             if batch:
                 cursor = next_cursor
@@ -294,9 +316,12 @@ def import_archive(
     limit: int = 0,
     restart: bool = False,
     allowed: set[str] | None = None,
+    recheck: int = 0,
 ) -> list[dict]:
-    if mode not in {"incremental", "backfill"} or limit < 0:
+    if mode not in {"incremental", "backfill"} or limit < 0 or not 0 <= recheck <= 1000:
         raise ValueError("invalid import options")
+    if recheck and mode != "incremental":
+        raise ValueError("recheck requires incremental mode")
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
         source.row_factory = sqlite3.Row
         source.execute("PRAGMA query_only=ON")
@@ -316,8 +341,23 @@ def import_archive(
             wanted &= allowed
         if selectors and not wanted <= {a.mp_id for a in schema.accounts.values()}:
             raise ValueError("selected account absent from input")
-        return [
-            _import_account(target, source, schema, owner, origin, mode, limit, restart)
-            for owner, account in schema.accounts.items()
-            if account.mp_id in wanted
-        ]
+        results = []
+        for owner, account in schema.accounts.items():
+            if account.mp_id not in wanted:
+                continue
+            report = _import_account(target, source, schema, owner, origin, mode, limit, restart)
+            # We-MP-RSS can finish a body or record a deletion without
+            # advancing updated_at_millis. Rotate through stable article IDs
+            # without resetting the high-water mark or an operator's backfill.
+            if recheck and schema.provider == "we-mp-rss" and report["complete"]:
+                check = _import_account(
+                    target, source, schema, owner, origin, "recheck", recheck, restart
+                )
+                report["rechecked"] = check.get("scanned", 0)
+                for key in ("scanned", "unchanged", "inserted", "updated", "deferred"):
+                    if key in check:
+                        report[key] = report.get(key, 0) + check[key]
+                if "error" in check:
+                    report.update(error=check["error"], complete=False)
+            results.append(report)
+        return results

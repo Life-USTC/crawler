@@ -162,6 +162,12 @@ def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int 
                 prefer_item = bool(item.published)
             elif origin == "wechat-feeds":
                 prefer_item = True
+            elif origin == "wechatmp" and previous["origin"] in {"we-mp-rss", "wewe-rss"}:
+                prefer_item = True
+            elif previous["origin"] == "wechatmp" and origin in {"we-mp-rss", "wewe-rss"}:
+                # A feed's publish_time can refer to a later edit. Add any
+                # missing fields without relabeling the original send time.
+                prefer_item = False
             else:
                 rank = {"campus": 0, "wewe-rss": 1, "we-mp-rss": 2, "wechatmp": 3, "export": 4}
                 prefer_item = (item.updated, rank[origin], observed) >= (
