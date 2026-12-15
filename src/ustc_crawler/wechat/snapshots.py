@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
 
 from .feeds import ATOM
 from .records import Account, Post, article_url, from_biz, text, timestamp
@@ -36,11 +37,10 @@ def _atom_entry(entry: ET.Element, account: Account) -> Post:
 def archived_items(channel: ET.Element, account: Account, filename: str) -> list[Post] | None:
     """Return None for ordinary RSS. Archived items only attest to a link, title and feed date."""
     atom = channel.tag == ATOM + "feed"
-    if not atom and not (
-        text(channel.findtext("title")).endswith(SUFFIX)
-        or ".favicon.privacyhide.com/" in text(channel.findtext("link"))
-    ):
-        return None
+    if not atom and not text(channel.findtext("title")).endswith(SUFFIX):
+        host = urlsplit(text(channel.findtext("link"))).hostname or ""
+        if host != "wechat.privacyhide.com" and not host.endswith(".favicon.privacyhide.com"):
+            return None
     name = _field(channel, ATOM + "title" if atom else "title")
     if not name.endswith(SUFFIX) or name.removesuffix(SUFFIX) not in (
         account.name,

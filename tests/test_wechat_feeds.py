@@ -286,6 +286,8 @@ def test_early_snapshots_require_the_original_encoded_filename(db):
     for xml in (atom, rss):
         with pytest.raises(ValueError):
             parse_feed(xml, ACCOUNT)
+        with pytest.raises(ValueError):
+            import_file(db, ACCOUNT, xml.replace(b" | wechat-feeds", b""), "xml", filename=name)
         for filename in ("", "archive.xml", "OTg3NjU0MzIxMA==.xml"):
             with pytest.raises(ValueError):
                 import_file(db, ACCOUNT, xml, "xml", filename=filename)
