@@ -187,10 +187,13 @@ def enqueue(
                 for row in rows[:size]:
                     post = Post(**{key: row[key] for key in Post.__dataclass_fields__})
                     item, objects = _publication(account, post, store.data_dir)
+                    # A directory update is independent of the immutable article.
+                    # Keep the descriptor originally attached to the same revision.
+                    snapshot = outbox.existing_source(session, item) if replay else None
                     event_id = outbox.enqueue_publication_in_session(
                         session,
                         item,
-                        source=source,
+                        source=snapshot or source,
                         local_objects=objects,
                     )
                     markers.append((destination, post.url, row["seq"], event_id))

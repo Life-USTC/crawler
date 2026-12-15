@@ -35,6 +35,7 @@ from .models import (
     PublicationObjectPlanRequestItem,
     PublicationObjectPlanResponse,
     PublicationObjectUploadResponse,
+    PublicationSourceDescriptor,
 )
 from .outbox import (
     DEFAULT_MAX_BATCH_BYTES,
@@ -148,6 +149,7 @@ class SyncOptions:
     object_concurrency: int = DEFAULT_OBJECT_CONCURRENCY
     batch_concurrency: int = DEFAULT_BATCH_CONCURRENCY
     missing_only: bool = False
+    additional_sources: tuple[PublicationSourceDescriptor, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +426,7 @@ class IngestionSyncClient:
                 # Only after all replay work has completed may new batches be
                 # claimed.  This keeps replay-first ordering strict even when
                 # the configured batch concurrency is greater than one.
+                remaining = {source.id: source for source in options.additional_sources}
                 while not interrupted and can_claim() and not new_batches_exhausted:
                     while (
                         not interrupted
@@ -438,10 +441,14 @@ class IngestionSyncClient:
                             limit=options.batch_size,
                             max_payload_bytes=options.max_payload_bytes,
                             missing_only=options.missing_only,
+                            additional_sources=remaining.values(),
                         )
                         if batch is None:
                             new_batches_exhausted = True
                             break
+                        for source in batch.sources:
+                            if remaining.get(source.id) == source:
+                                del remaining[source.id]
                         record_claim(batch, replayed=False)
                     if in_flight:
                         done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)

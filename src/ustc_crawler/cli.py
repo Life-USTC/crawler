@@ -590,6 +590,8 @@ def main(argv: list[str] | None = None) -> int:
             store = Store(args.db, args.data_dir)
             archive_store = None
             try:
+                from .wechat.refresh import directory_updates
+
                 archive_store = Store(args.archive_db, args.data_dir) if args.archive_db else None
                 client = IngestionSyncClient(
                     store.database,
@@ -608,6 +610,9 @@ def main(argv: list[str] | None = None) -> int:
                             object_concurrency=args.object_concurrency,
                             batch_concurrency=args.batch_concurrency,
                             missing_only=args.missing_only,
+                            additional_sources=()
+                            if args.missing_only
+                            else directory_updates(Path(args.data_dir), Path(args.db)),
                         )
                     )
                 finally:

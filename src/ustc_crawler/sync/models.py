@@ -29,6 +29,7 @@ INGESTION_PROTOCOL_VERSION = "1"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 MAX_PUBLICATION_OBJECTS = 100
 MAX_PUBLICATION_BATCH_ITEMS = 100
+MAX_PUBLICATION_BATCH_SOURCES = 500
 MAX_OBJECT_PLAN_OBJECTS = 100
 MAX_PUBLICATION_TITLE_LENGTH = 1_000
 MAX_PUBLICATION_AUTHOR_LENGTH = 500
@@ -474,7 +475,9 @@ class IngestionBatch(ProtocolModel):
     batch_id: TrimmedText = Field(alias="batchId", min_length=1, max_length=200)
     observed_at: str = Field(alias="observedAt", min_length=1)
     revision_policy: Literal["missingOnly"] | None = Field(default=None, alias="revisionPolicy")
-    sources: list[PublicationSourceDescriptor] = Field(min_length=1, max_length=500)
+    sources: list[PublicationSourceDescriptor] = Field(
+        min_length=1, max_length=MAX_PUBLICATION_BATCH_SOURCES
+    )
     items: list[PublicationItem] = Field(min_length=1, max_length=MAX_PUBLICATION_BATCH_ITEMS)
 
     _normalize_observed_at = field_validator("observed_at")(_normalize_required_timestamp)
@@ -755,6 +758,7 @@ def build_ingestion_batch(
 __all__ = [
     "INGESTION_PROTOCOL_VERSION",
     "MAX_PUBLICATION_BATCH_ITEMS",
+    "MAX_PUBLICATION_BATCH_SOURCES",
     "MAX_OBJECT_PLAN_OBJECTS",
     "IngestionBatch",
     "IngestionBatchResponse",
