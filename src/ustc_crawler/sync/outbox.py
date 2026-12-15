@@ -638,7 +638,10 @@ class IngestionOutbox:
                     item.error = "server_rejected"
                     row.status = "failed"
                     row.last_error = "server_rejected"
-                row.response_json = response_json
+                # The receipt belongs to the batch. Copying the entire results
+                # array to each event makes a historical backfill quadratic in
+                # batch size. The event already links to the immutable batch.
+                row.response_json = None
                 row.updated_at = now
             batch.status = "partial" if accepted and rejected else "failed" if rejected else "acked"
             batch.response_json = response_json

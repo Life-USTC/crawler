@@ -506,6 +506,9 @@ def build_parser() -> argparse.ArgumentParser:
         "batch_id",
         help="id of the oversized batch to supersede and release",
     )
+    from .wechat.cli import add_parser
+
+    add_parser(sub)
     return parser
 
 
@@ -518,6 +521,17 @@ def _ingestion_server(parser: argparse.ArgumentParser, args: argparse.Namespace)
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "wechat":
+        from .wechat.cli import run
+
+        if args.action in {"status", "serve", "reconcile"}:
+            return run(args)
+        with _sync_instance_lock(str(args.data_dir)) as acquired:
+            if not acquired:
+                print(json.dumps({"status": "skipped", "reason": "lock_busy"}))
+                return 0
+            with _sigterm_as_keyboard_interrupt():
+                return run(args)
     if args.command == "archive-images":
         from .sync.image_archive import print_archive_result, run_archive_command
 
@@ -719,6 +733,21 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with _sigterm_as_keyboard_interrupt():
                 result = run_crawl(options)
+                if args.incremental and not args.source and not args.secondary_sources:
+                    from .wechat.refresh import refresh_if_configured
+
+                    directory = Path(args.data_dir)
+                    if (directory / "wechat-refresh.json").is_file():
+                        with _sync_instance_lock(args.data_dir) as acquired:
+                            update = (
+                                refresh_if_configured(directory, Path(args.db))
+                                if acquired
+                                else {"status": "skipped", "reason": "lock_busy"}
+                            )
+                        if update is not None:
+                            result["wechat"] = update
+                            if update.get("errors"):
+                                result["errors"] = result.get("errors", 0) + update["errors"]
         except KeyboardInterrupt:
             print("crawl interrupted by SIGTERM; shutting down", file=sys.stderr)
             return 130
