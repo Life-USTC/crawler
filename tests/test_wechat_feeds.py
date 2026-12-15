@@ -97,6 +97,18 @@ def test_backfill_page_resume_overlap_capped_page_and_empty_end(
     assert inventory(db, [ACCOUNT])[0]["available"] == 4
 
 
+def test_we_mp_feed_uses_publisher_scoped_article_identity():
+    def native_entry(entry_id):
+        return feed(7, body="<p>原始内容</p>").replace(
+            b"<item>", f"<item><id>{entry_id}</id>".encode()
+        )
+
+    assert parse_feed(native_entry("1234567890-13_2"), ACCOUNT)[0].aid == "13_2"
+    assert not parse_feed(native_entry("unrelated-feed-id"), ACCOUNT)[0].aid
+    with pytest.raises(ValueError, match="another account"):
+        parse_feed(native_entry("9876543210-13_2"), ACCOUNT)
+
+
 def test_incremental_resets_to_head_and_requires_two_overlap_pages(db):
     pages = [feed(8, 7), feed(6, 5), feed(4, 3), feed(2, 1)]
     calls = []

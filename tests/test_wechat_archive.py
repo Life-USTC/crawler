@@ -403,6 +403,10 @@ def test_body_is_static_and_metadata_not_a_body():
     for placeholder in (
         "请完成验证",
         "获取全文失败",
+        "DELETED",
+        "未知错误，请稍后再试",
+        "你暂无权限查看此页面内容",
+        "<div>微信扫一扫可打开此内容</div><p>使用完整服务</p>",
         '<div class="paywall">非公开</div>',
         "https://example.org/?ticket=discard",
     ):
@@ -415,6 +419,34 @@ def test_body_is_static_and_metadata_not_a_body():
     assert result.extraction_method == "wechat-article" and len(result.images) == 1
     assert timestamp("2023-11-15 06:13:20") == SENT and timestamp(SENT * 1000) == SENT
     assert date_string(SENT).endswith("+08:00")
+
+
+@pytest.mark.parametrize("feed_first", [True, False])
+@pytest.mark.parametrize("provider", ["we-mp-rss", "wewe-rss"])
+def test_feed_can_supply_missing_body_without_moving_the_original_send_time(
+    archive, feed_first, provider
+):
+    original = Post(ACCOUNT.mp_id, SHORT, "发文标题", SENT, SENT, albums=("栏目",))
+    feed = Post(
+        ACCOUNT.mp_id,
+        SHORT,
+        "订阅标题",
+        SENT + 99,
+        SENT + 99,
+        body="<p>从订阅取得的正文</p>",
+        summary="补充摘要",
+    )
+    inputs = [(original, "wechatmp"), (feed, provider)]
+    if feed_first:
+        inputs.reverse()
+    with archive:
+        for item, source in inputs:
+            save_post(archive, item, source, observed=10)
+        assert save_post(archive, feed, provider, observed=20) == "unchanged"
+        post = row_post(archive.execute("SELECT * FROM posts").fetchone())
+        assert post.published == post.updated == SENT
+        assert post.title == original.title and post.albums == original.albums
+        assert post.body == feed.body and post.summary == feed.summary
 
 
 def test_outbox_handoff_restart_edits_and_withdrawals(archive, tmp_path):

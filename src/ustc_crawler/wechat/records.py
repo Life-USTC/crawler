@@ -174,6 +174,16 @@ def item_id(link: str) -> str:
     return ""
 
 
+def rss_item_id(value: str, mp_id: str) -> str:
+    """We-MP-RSS can prefix an aid with the publisher's numeric account ID."""
+    match = re.fullmatch(r"([1-9][0-9]{4,18})-([0-9]{1,20}_[0-9]{1,20})", value)
+    if not match:
+        return ""
+    if "MP_WXS_" + match[1] != mp_id:
+        raise ValueError("article ID belongs to another account")
+    return match[2]
+
+
 def clean_body(value: str, mp_id: str) -> str:
     """Keep static article structure, approved images and article links only."""
     if (
@@ -247,10 +257,16 @@ def clean_body(value: str, mp_id: str) -> str:
     visible = root.get_text(" ", strip=True)
     if _UNSAFE_QUERY.search(visible) or (not visible and not root.find("img")):
         return ""
+    if visible == "DELETED" or (
+        len(visible) < 500 and "微信扫一扫可打开此内容" in visible and "使用完整服务" in visible
+    ):
+        return ""
     if len(visible) < 500 and any(
         marker in visible
         for marker in (
             "获取全文失败",
+            "未知错误，请稍后再试",
+            "你暂无权限查看此页面内容",
             "当前环境异常",
             "环境异常",
             "请完成验证",

@@ -24,6 +24,23 @@ uv run ustc-crawler wechat serve --port 8766
 - 旧版 `wechat.sqlite` 可继续只读使用。首次写入会在一个事务中升级为第 2 版，保留已有进度和交付记录。先备份数据库，再对原 wechatmp 文件运行一次 `import --mode backfill --restart` 补齐旧文章的合集。中断后去掉 `--restart` 续传，完成后按下文入队和对账。
 - `status` 逐号输出时间范围、可发布数、文字正文、图集、图片位置、封面、摘要、撤回和受限数量。`complete` 仅表示本次输入已扫描到边界。账号可能缺少历史，空账号不会伪造首篇文章。
 
+### 接入 We-MP-RSS 的新文和后补正文
+
+优先使用经授权的只读 SQLite 快照。先在订阅服务中核实账号编号、最近一篇已知文章和实际正文覆盖，确认上游能持续更新。登录与续期由上游运营者在原服务完成。只需提供含 `feeds` 和 `articles` 的数据快照，建议只导出这两张表中所需的文章和账号字段。将新快照原子替换到同一路径，避免运行中读到不完整文件。
+
+```sh
+uv run ustc-crawler wechat register --input config/wechat.csv --data-dir ./preview
+uv run ustc-crawler wechat import --source ustclug --input ./imports/articles.sqlite --mode backfill --data-dir ./preview
+uv run ustc-crawler wechat import --source ustclug --input ./imports/articles.sqlite --mode incremental --recheck 50 --data-dir ./preview
+uv run ustc-crawler wechat status --source ustclug --data-dir ./preview
+```
+
+We-MP-RSS [补写正文时](https://github.com/rachelos/we-mp-rss/blob/main/core/article_content.py)可能不更新列表时间戳。增量先处理新记录，再用独立进度按每个账号的文章 ID 轮流复查。每轮固定结束位置，读完后下一次从头开始。这样旧文、延迟正文和明确删除都有机会被重新检查。手动 `import` 默认只读增量，`--recheck` 可选 0 到 1000，且只对 We-MP-RSS 的增量导入生效。需要立即补齐全部现有正文时用 `--mode backfill --restart`。
+
+复查会优先采纳 `content_html`，没有时读取 `content`。精选汇总不作为公众号。等待中、失败和抓取中（3、5、6）暂缓处理，已明确删除（1000）的记录按撤回处理。保留历史微信列表中的发送时间和已有链接，校验可识别的账号、消息号和篇序。验证页、错误页和摘要不会作为正文发布。
+
+核对 `refresh` 的 `inserted`、`updated` 和 `queued`，再用 `status` 对比各账号的最新时间和正文数量。`scanned` 是访问行次，其中 `rechecked` 是复查行次，`deferred` 是暂缓行次。新旧窗口可能重叠，部分复查尚未走完不影响新文增量完成。上游中断时检查其最近成功更新时间和授权状态，恢复后先导出新快照，再复核停更期间的文章。没有报错或没有新文章都不能证明上游仍在更新。
+
 ### 文件和公开 RSS
 
 ```sh
@@ -96,6 +113,7 @@ uv run ustc-crawler wechat reconcile --data-dir "$preview"
   "catalog": "../config/wechat.csv",
   "publish_catalog": true,
   "archives": ["../imports/wechatmp.sqlite"],
+  "recheck_per_account": 50,
   "campus": true,
   "feeds": [
     {
@@ -110,6 +128,8 @@ uv run ustc-crawler wechat reconcile --data-dir "$preview"
 ```
 
 只配置实际可用的输入，不要把密钥、登录链接或私人会话放进配置。可省略任一类输入，至少保留一个。首次启用前先完成历史扫描、增量复核和独立的同步演练。
+
+将核实后的 We-MP-RSS 快照路径加入 `archives` 后，`refresh` 默认每次额外复查每个账号 50 条历史记录，设 `recheck_per_account` 为 0 可停用。此选项不影响其他数据库和 RSS。只能提供订阅时需保留微信原文链接，并确认 RSS 中实际包含 `content:encoded`。WeWe RSS 的数据库通常只有列表字段，全文取决于输出的订阅内容。两种 RSS 都可能漏掉深页的变化，补历史时须主动重扫。
 
 `publish_catalog` 默认关闭。开启后，常规 `sync` 会在新批次中附带目录里尚未登记或已更名的账号。写入器会先处理已保存的批次，再按剩余空间添加账号。批次需要至少一篇实际待交付的文章，可以来自其他来源。没有待交付文章时，目录变更等待下次同步。修复用的 `--missing-only` 不附加目录。移除 CSV 条目不会删除线上来源。
 

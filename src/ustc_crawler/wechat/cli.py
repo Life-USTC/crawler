@@ -53,6 +53,13 @@ def add_parser(commands: argparse._SubParsersAction) -> None:
             cmd.add_argument("--restart", action="store_true", help="rescan from the beginning")
         if action in ("import", "enqueue", "campus"):
             cmd.add_argument("--limit", type=int, default=0, help="per-account limit (0 for all)")
+        if action == "import":
+            cmd.add_argument(
+                "--recheck",
+                type=int,
+                default=0,
+                help="also revisit N We-MP-RSS rows per account in incremental mode (0–1000)",
+            )
         if action == "fetch":
             cmd.add_argument("--base-url", required=True)
             cmd.add_argument("--provider", choices=PROVIDERS, required=True)
@@ -107,6 +114,7 @@ def run(args: argparse.Namespace) -> int:
                     mode=args.mode,
                     limit=args.limit,
                     restart=args.restart,
+                    recheck=args.recheck,
                 )
             else:
                 selected = accounts_in(db, args.source)
