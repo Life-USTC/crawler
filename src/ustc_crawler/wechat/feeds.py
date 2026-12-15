@@ -10,6 +10,7 @@ from collections import Counter
 from urllib.parse import urlencode, urlsplit
 
 import httpx
+from defusedxml import ElementTree as SafeET
 
 from ..http import Fetcher
 from .archive import checkpoint, progress, save_post
@@ -25,15 +26,10 @@ AID = WECHAT + "aid"
 GALLERY = WECHAT + "gallery"
 
 
-class _RSSBuilder(ET.TreeBuilder):
-    def doctype(self, name, pubid, system):
-        raise ValueError("DTD is not permitted in RSS")
-
-
 def parse_feed(data: bytes, account: Account) -> list[Post]:
     if not data or len(data) > LIMIT_BYTES:
         raise ValueError("invalid feed size")
-    doc = ET.fromstring(data, parser=ET.XMLParser(target=_RSSBuilder()))
+    doc = SafeET.fromstring(data, forbid_dtd=True, forbid_entities=True, forbid_external=True)
     channel = doc.find("channel")
     if doc.tag != "rss" or channel is None or len(doc.findall("channel")) != 1:
         raise ValueError("not an account feed")

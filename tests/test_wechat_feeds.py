@@ -180,6 +180,8 @@ def test_respects_robots_and_redirects(db):
 
 def test_xml_and_file_import_round_trip_is_atomic(db):
     with pytest.raises(ValueError):
+        parse_feed(b"<!DOCTYPE rss>" + feed(1), ACCOUNT)
+    with pytest.raises(ValueError):
         parse_feed(b'<!DOCTYPE rss [<!ENTITY x "bad">]>' + feed(1), ACCOUNT)
     body = '<p>正文</p><img data-src="https://mmbiz.qpic.cn/a/0" onerror="discard">'
     assert import_file(db, ACCOUNT, feed(1, body=body), "rss")["inserted"] == 1
