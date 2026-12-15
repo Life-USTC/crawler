@@ -154,12 +154,21 @@ def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int 
         if item.state == old.state == "available":
             # A campus citation never replaces a dated original. Resolve
             # equal-time edits deterministically across overlapping providers.
-            rank = {"campus": 0, "wewe-rss": 1, "we-mp-rss": 2, "wechatmp": 3, "export": 4}
-            prefer_item = (item.updated, rank[origin], observed) >= (
-                old.updated,
-                rank[previous["origin"]],
-                previous["observed"],
-            )
+            # An old wechat-feeds timestamp may refer to delivery rather than
+            # publication. Only use it until we have a dated original.
+            if origin == "wechat-feeds" and old.published:
+                return "unchanged"
+            if previous["origin"] == "wechat-feeds":
+                prefer_item = bool(item.published)
+            elif origin == "wechat-feeds":
+                prefer_item = True
+            else:
+                rank = {"campus": 0, "wewe-rss": 1, "we-mp-rss": 2, "wechatmp": 3, "export": 4}
+                prefer_item = (item.updated, rank[origin], observed) >= (
+                    old.updated,
+                    rank[previous["origin"]],
+                    previous["observed"],
+                )
             if (
                 origin == "campus"
                 and old.campus_url

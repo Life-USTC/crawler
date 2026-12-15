@@ -18,6 +18,7 @@ from .records import Account, Post, clean_body, text, timestamp
 
 LIMIT_BYTES = 12 * 1024 * 1024
 PROVIDERS = ("we-mp-rss", "wewe-rss")
+ATOM = "{http://www.w3.org/2005/Atom}"
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}encoded"
 CREATOR = "{http://purl.org/dc/elements/1.1/}creator"
 ALBUM_DOMAIN = "https://github.com/Life-USTC/crawler/wechat"
@@ -27,13 +28,23 @@ AID = WECHAT + "aid"
 GALLERY = WECHAT + "gallery"
 
 
-def parse_feed(data: bytes, account: Account) -> list[Post]:
+def feed_channel(data: bytes, *, allow_atom: bool = False) -> ET.Element:
     if not data or len(data) > LIMIT_BYTES:
         raise ValueError("invalid feed size")
     doc = SafeET.fromstring(data, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    if allow_atom and doc.tag == ATOM + "feed":
+        return doc
     channel = doc.find("channel")
     if doc.tag != "rss" or channel is None or len(doc.findall("channel")) != 1:
         raise ValueError("not an account feed")
+    return channel
+
+
+def parse_feed(data: bytes, account: Account) -> list[Post]:
+    return parse_channel(feed_channel(data), account)
+
+
+def parse_channel(channel: ET.Element, account: Account) -> list[Post]:
     name = text(channel.findtext("title"))
     link = text(channel.findtext("link"))
     match = re.search(r"/feeds?/(MP_WXS_[0-9]+)\.rss(?:[?#]|$)", link)
