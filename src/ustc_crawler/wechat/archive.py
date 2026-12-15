@@ -29,7 +29,8 @@ CREATE INDEX account_date ON posts(mp_id,published DESC,url);
 CREATE INDEX changed ON posts(mp_id,seq);
 CREATE TABLE queued(
     destination TEXT NOT NULL, url TEXT NOT NULL REFERENCES posts(url),
-    seq INTEGER NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(destination,url)
+    seq INTEGER NOT NULL, event_id TEXT NOT NULL, supersedes TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(destination,url)
 );
 CREATE TABLE progress(
     mp_id TEXT NOT NULL REFERENCES accounts, origin TEXT NOT NULL, mode TEXT NOT NULL,
@@ -59,6 +60,7 @@ def open_archive(path: Path, *, read_only: bool = False) -> Iterator[sqlite3.Con
                 db.execute("BEGIN IMMEDIATE")
                 if db.execute("PRAGMA user_version").fetchone()[0] == 1:
                     db.execute("ALTER TABLE posts ADD COLUMN albums TEXT NOT NULL DEFAULT '[]'")
+                    db.execute("ALTER TABLE queued ADD COLUMN supersedes TEXT NOT NULL DEFAULT ''")
                     db.execute("PRAGMA user_version = 2")
         yield db
     finally:

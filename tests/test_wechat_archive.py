@@ -91,7 +91,11 @@ def test_album_upgrade_preserves_checkpoints_and_only_enqueues_changes(tmp_path)
         with open_archive(path) as db:
             import_archive(db, source, [], mode="backfill")
             assert enqueue(db, store, [ACCOUNT])[0]["publications"] == 2
-            db.executescript("ALTER TABLE posts DROP COLUMN albums; PRAGMA user_version = 1;")
+            db.executescript("""
+                ALTER TABLE posts DROP COLUMN albums;
+                ALTER TABLE queued DROP COLUMN supersedes;
+                PRAGMA user_version = 1;
+            """)
         with open_archive(path, read_only=True) as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == 1
             rss = rss_bytes(db, ACCOUNT, SHORT, 10, 0)
@@ -111,7 +115,12 @@ def test_album_upgrade_preserves_checkpoints_and_only_enqueues_changes(tmp_path)
         with open_archive(path) as db:
             assert db.execute("PRAGMA user_version").fetchone()[0] == 2
             assert db.execute("SELECT * FROM progress ORDER BY mode").fetchall() == cursors
-            assert db.execute("SELECT * FROM queued ORDER BY url").fetchall() == markers
+            assert (
+                db.execute(
+                    "SELECT destination,url,seq,event_id FROM queued ORDER BY url"
+                ).fetchall()
+                == markers
+            )
             assert "publications" not in enqueue(db, store, [ACCOUNT])[0]
             scan = import_archive(db, source, [], mode="backfill", restart=True)[0]
             assert scan["updated"] == scan["unchanged"] == 1

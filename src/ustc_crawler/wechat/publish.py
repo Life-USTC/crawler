@@ -14,7 +14,12 @@ from bs4 import BeautifulSoup
 from ..markdown import html_to_markdown, image_source_hash, image_source_urls
 from ..models import ArticleDocument, ImageRef
 from ..store import Store
-from ..sync.models import PublicationSourceDescriptor, TombstonePublication, build_publication
+from ..sync.models import (
+    PublicationItem,
+    PublicationSourceDescriptor,
+    TombstonePublication,
+    build_publication,
+)
 from ..sync.outbox import IngestionOutbox, spool_article_objects, wire_manifest
 from .archive import row_post
 from .records import MP_HOST, Account, Post, date_string
@@ -150,6 +155,20 @@ def _publication(account: Account, post: Post, data_dir: Path):
     ), manifests
 
 
+def _after(item: PublicationItem, predecessor: str) -> PublicationItem:
+    """An edit can restore identical content, e.g. adding then removing an album.
+
+    Bind edits to the event they replace so the first version's acknowledgement
+    cannot satisfy a later restoration. The initial revision remains unchanged.
+    """
+    if not predecessor:
+        return item
+    digest = hashlib.sha256(
+        f"wechat-edit\n{predecessor}\n{item.revision_hash}".encode()
+    ).hexdigest()
+    return item.model_copy(update={"revision_hash": digest})
+
+
 def enqueue(
     db: sqlite3.Connection,
     store: Store,
@@ -174,7 +193,8 @@ def enqueue(
             # not send even its URL. A later withdrawal must hide the prior item.
             rows = db.execute(
                 """
-                SELECT p.* FROM posts p LEFT JOIN queued q ON q.url=p.url AND q.destination=?
+                SELECT p.*, q.event_id AS last_event, q.supersedes FROM posts p
+                LEFT JOIN queued q ON q.url=p.url AND q.destination=?
                 WHERE p.mp_id=? AND p.seq>? AND (p.state='available' OR q.url IS NOT NULL)
                    AND (? OR q.seq IS NULL OR p.seq!=q.seq) ORDER BY p.seq LIMIT ?
                 """,
@@ -187,25 +207,35 @@ def enqueue(
             with store.database.session_factory.begin() as session:
                 for row in rows[:size]:
                     post = row_post(row)
-                    item, objects = _publication(account, post, store.data_dir)
+                    content, objects = _publication(account, post, store.data_dir)
+                    predecessor = row["supersedes"] or ""
+                    item = _after(content, predecessor)
+                    if row["last_event"] and outbox.event_id(item) != row["last_event"]:
+                        predecessor = row["last_event"]
+                        item = _after(content, predecessor)
                     # A directory update is independent of the immutable article.
                     # Keep the descriptor originally attached to the same revision.
-                    snapshot = outbox.existing_source(session, item) if replay else None
+                    snapshot = (
+                        outbox.existing_source(session, item)
+                        if replay or row["last_event"]
+                        else None
+                    )
                     event_id = outbox.enqueue_publication_in_session(
                         session,
                         item,
                         source=snapshot or source,
                         local_objects=objects,
+                        created_at=datetime.now().astimezone().isoformat(timespec="microseconds"),
                     )
-                    markers.append((destination, post.url, row["seq"], event_id))
+                    markers.append((destination, post.url, row["seq"], event_id, predecessor))
                     counts["withdrawals" if item.tombstone else "publications"] += 1
                     counts["scanned"] += 1
                     after = row["seq"]
             with db:
                 db.executemany(
-                    """INSERT INTO queued VALUES(?,?,?,?)
+                    """INSERT INTO queued (destination,url,seq,event_id,supersedes) VALUES(?,?,?,?,?)
                     ON CONFLICT(destination,url) DO UPDATE SET
-                    seq=excluded.seq,event_id=excluded.event_id""",
+                    seq=excluded.seq,event_id=excluded.event_id,supersedes=excluded.supersedes""",
                     markers,
                 )
             if len(rows) <= size:

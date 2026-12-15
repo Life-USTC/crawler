@@ -64,7 +64,9 @@ uv run ustc-crawler wechat reconcile
 
 `enqueue` 沿用 [现有同步流程](../README.md#定时同步与修复)，实际发布仍由配置好的唯一写入器执行。隔离验证时使用独立数据库、数据目录和本地服务。请勿把演练 outbox 用于生产。入队前检查账号和授权范围。之前已经入队的文章出现撤回或访问限制时发送撤回事件。首次归档即不可用的条目留在本地。
 
-队列提交后才更新本地交付标记，重启可能重放相同的版本。重建 outbox 后，使用 `enqueue --replay` 对照同一归档恢复。同步响应按批次保存在 `sync_batches.response_json`，可从 `sync_outbox.batch_id` 回查。`reconcile` 只检查当前版本，列出期望、撤回、已确认、待发送、失败和缺失的数量。缺失时检查是否已入队，待发送时由原写入器继续同步。失败时先核实批次错误和对象校验值。只有本地对象问题已修复后才使用 `sync-requeue-failed`。未全部确认时对账返回 2。最后按 `/api/publications/sources` 与 `/api/publications?organizationLevel=wechat&source=wechat-数字` 核对公开可见数量和最近一篇的原文链接。
+队列提交后才更新本地交付标记。后续编辑的版本标识包含它所替换的交付事件。文章加入合集后又移出，即使内容恢复原样，也需要一次新的确认。中断重试仍复用同一事件。重建 outbox 后，使用 `enqueue --replay` 对照同一归档恢复。
+
+同步响应按批次保存在 `sync_batches.response_json`，可从 `sync_outbox.batch_id` 回查。`reconcile` 只检查当前版本，列出期望、撤回、已确认、待发送、失败和缺失的数量。缺失时检查是否已入队，待发送时由原写入器继续同步。失败时先核实批次错误和对象校验值。只有本地对象问题已修复后才使用 `sync-requeue-failed`。未全部确认时对账返回 2。最后按 `/api/publications/sources` 与 `/api/publications?organizationLevel=wechat&source=wechat-数字` 核对公开可见数量和最近一篇的原文链接。
 
 ## 接入已有增量流程
 
