@@ -137,7 +137,7 @@ uv run ustc-crawler wechat reconcile --data-dir "$preview"
 
 `publish_catalog` 默认关闭。开启后，常规 `sync` 会在新批次中附带目录里尚未登记或已更名的账号。写入器会先处理已保存的批次，再按剩余空间添加账号。批次需要至少一篇实际待交付的文章，可以来自其他来源。没有待交付文章时，目录变更等待下次同步。修复用的 `--missing-only` 不附加目录。移除 CSV 条目不会删除线上来源。
 
-改名时保留编号，在 `aliases` 添加旧名。可用 [static 的微信读书核验工具](https://github.com/Life-USTC/static/blob/master/tools/wechat_sources.py) 对照编号和当前名称。先等旧批次交付完成，再更新目录。文章回执只反映文章交付情况，空账号及名称变更请单独核对 `/api/publications/sources`。
+在 [crawler 的账号目录](../config/wechat.csv) 维护已核实的公众号。改名时保留编号，在 `aliases` 添加旧名。先等旧批次交付完成，再更新目录。可在 [Server 的来源目录](https://life-ustc.tiankaima.dev/news/sources#level-wechat) 核对名称、收录篇数和可用的订阅链接。文章回执只反映文章交付情况，空账号及名称变更请单独核对 `/api/publications/sources`。
 
 - `wechat refresh` 读取这些输入并将目录允许的变更加入本地 outbox。可用 `--config` 手动选择配置。
 - 配置存在时，常规 `crawl --incremental` 在同一个数据目录中调用此流程。单来源、补充来源、非增量抓取和指向其他数据库的任务都跳过。现有 `sync` 继续负责投递。
