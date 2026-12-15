@@ -115,6 +115,40 @@ def test_archived_text_post_recovers_lines_and_links_without_using_the_card(arch
         assert "publications" not in enqueue(archive, store, [ACCOUNT])[0]
 
 
+def test_archived_text_post_titles_only_shorten_a_duplicate_card(archive, tmp_path):
+    source = tmp_path / "history.sqlite"
+    first_line = "【协会活动通知】"
+    opening = "欢迎大家周四参加本次线下讨论。"
+    continuation = "这是留在正文里的活动信息。" * 6 + "\nhttps://example.org/details"
+    rows = [
+        (first_line + "\n" + continuation, first_line),
+        (opening + continuation, opening),
+        ("这是一段没有句号的长文" * 10, "这是一段没有句号的长文" * 10),
+        (opening + continuation, "活动安排"),
+        (opening + continuation, "社团联合活动具体日程安排" * 10),
+    ]
+    records = []
+    for index, (body, title) in enumerate(rows, 1):
+        if index <= 3:
+            title = " ".join(body.splitlines())
+        records.append(
+            (index, index, title, SHORT + str(index), {"item_show_type": 10, "content": body})
+        )
+    sqlite_source(source, records)
+    assert import_archive(archive, source, [], mode="backfill")[0]["inserted"] == 5
+    posts = [row_post(row) for row in archive.execute("SELECT * FROM posts ORDER BY aid")]
+    assert [post.title for post in posts] == [
+        first_line,
+        opening,
+        rows[2][0][:59] + "…",
+        rows[3][1],
+        rows[4][1],
+    ]
+    assert [post.body for post in posts] == [
+        "<div>" + body.replace("\n", "<br/>") + "</div>" for body, _ in rows
+    ]
+
+
 @pytest.mark.parametrize(
     "flags",
     [

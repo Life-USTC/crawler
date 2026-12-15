@@ -14,6 +14,8 @@ from html import escape
 from itertools import batched
 from pathlib import Path
 
+from bs4 import BeautifulSoup
+
 from .archive import accounts_in, checkpoint, progress, register, save_post
 from .records import Account, Post, clean_body, from_biz, image_url, rss_item_id, text, timestamp
 
@@ -98,6 +100,25 @@ def layout(db: sqlite3.Connection) -> Layout:
     raise ValueError("unsupported WeChat archive layout")
 
 
+def _text_post_title(title: str, body: str) -> str:
+    """Use the opening words when WeChat fills the title with the whole post."""
+    maximum = 60
+    title_words = "".join(title.split())
+    if len(title_words) <= maximum:
+        return title
+    article = BeautifulSoup(f"<div>{body}</div>", "html.parser")
+    for line_break in article.find_all("br"):
+        line_break.replace_with("\n")
+    lines = [" ".join(line.split()) for line in article.get_text().splitlines() if line.strip()]
+    if title_words != "".join("".join(lines).split()):
+        return title
+    first_line = lines[0]
+    if len(first_line) <= maximum:
+        return first_line
+    opening = re.match(r"^.{8,59}?[。！？!?]", first_line)
+    return opening[0] if opening else first_line[: maximum - 1].rstrip() + "…"
+
+
 def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
     if row["stamp"] is None or row["entry_key"] is None:
         raise ValueError("invalid observation cursor")
@@ -124,19 +145,21 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
             or row["cover"]
             or ""
         )
+        title = text(row["title"])
         body = "".join(f'<p><img src="{escape(url, quote=True)}"></p>' for url in slides)
         # Text announcements have their own content field. Their card title
         # may duplicate or truncate it, and a digest is never a substitute.
         if state == "available" and article.get("item_show_type") == 10:
             content = article.get("content")
             if isinstance(content, str) and (cleaned := clean_body(content, account.mp_id)):
+                title = _text_post_title(title, cleaned)
                 # Keep line breaks around inline links after stripping markup
                 # and attributes that can contain transport information.
                 body = "<div>" + "<br/>".join(cleaned.splitlines()) + "</div>"
         return Post(
             account.mp_id,
             row["link"],
-            text(row["title"]),
+            title,
             timestamp(row["sent_time"] or row["create_time"] or row["update_time"]),
             timestamp(row["update_time"]),
             text(row["author_name"]),
