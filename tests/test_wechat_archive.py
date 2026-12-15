@@ -83,6 +83,61 @@ def sqlite_source(path: Path, records: list[tuple]):
             )
 
 
+def test_archived_text_post_recovers_lines_and_links_without_using_the_card(archive, tmp_path):
+    source = tmp_path / "history.sqlite"
+    item = {"item_show_type": 10}
+    sqlite_source(source, [(1, 1, "活动通知", SHORT, item)])
+    with closing(Store(tmp_path / "crawler.sqlite", tmp_path)) as store:
+        import_archive(archive, source, [], mode="backfill")
+        assert enqueue(archive, store, [ACCOUNT])[0]["publications"] == 1
+        assert not archive.execute("SELECT body FROM posts").fetchone()[0]
+
+        item["content"] = (
+            "活动通知\r\n第一行 &amp; 第二行\n\n"
+            f'<a href="{SHORT}b?key=discard" onclick="discard">阅读详情</a>'
+            "<script>discard</script>"
+        )
+        sqlite_source(source, [(1, 1, "活动通知", SHORT, item)])
+        result = import_archive(archive, source, [], mode="backfill", restart=True)[0]
+        assert result["updated"] == 1
+        post = row_post(archive.execute("SELECT * FROM posts").fetchone())
+        assert post.url == SHORT and post.published == SENT and post.summary == "摘要"
+        assert post.body == (
+            f'<div>活动通知<br/>第一行 &amp; 第二行<br/><br/><a href="{SHORT}b">阅读详情</a></div>'
+        )
+        assert parse_feed(rss_bytes(archive, ACCOUNT, SHORT, 10, 0), ACCOUNT)[0].body == post.body
+        doc = document(ACCOUNT, post)
+        assert doc.extraction_method == "wechat-article"
+        assert "第一行 & 第二行" in doc.body_text and "阅读详情" in doc.body_markdown
+        assert "discard" not in doc.body_html + doc.body_markdown
+        assert enqueue(archive, store, [ACCOUNT])[0]["publications"] == 1
+        assert import_archive(archive, source, [], mode="incremental")[0]["unchanged"] == 1
+        assert "publications" not in enqueue(archive, store, [ACCOUNT])[0]
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"is_deleted": True},
+        {"is_pay_subscribe": 1},
+        {"ban_flag": 1},
+        {"checking": 1},
+        {"item_show_type": 0},
+        {"content": "获取全文失败，请重试"},
+        {"content": '<div class="paywall">受限</div>'},
+        {"content": "https://example.org/"},
+        {"content": {"text": "未知格式"}},
+        {"content": None},
+    ],
+)
+def test_text_posts_require_explicit_public_content(archive, tmp_path, flags):
+    source = tmp_path / "history.sqlite"
+    item = {"item_show_type": 10, "content": "正文", **flags}
+    sqlite_source(source, [(1, 1, "同名消息", SHORT, item)])
+    import_archive(archive, source, [], mode="incremental")
+    assert not archive.execute("SELECT body FROM posts").fetchone()[0]
+
+
 def test_album_upgrade_preserves_checkpoints_and_only_enqueues_changes(tmp_path):
     source = tmp_path / "history.sqlite"
     path = tmp_path / "wechat.sqlite"

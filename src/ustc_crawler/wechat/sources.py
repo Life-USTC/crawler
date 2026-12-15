@@ -122,6 +122,14 @@ def from_row(row: sqlite3.Row, account: Account, provider: str) -> Post:
             or ""
         )
         body = "".join(f'<p><img src="{escape(url, quote=True)}"></p>' for url in slides)
+        # Text announcements have their own content field. Their card title
+        # may duplicate or truncate it, and a digest is never a substitute.
+        if state == "available" and article.get("item_show_type") == 10:
+            content = article.get("content")
+            if isinstance(content, str) and (cleaned := clean_body(content, account.mp_id)):
+                # Keep line breaks around inline links after stripping markup
+                # and attributes that can contain transport information.
+                body = "<div>" + "<br/>".join(cleaned.splitlines()) + "</div>"
         return Post(
             account.mp_id,
             row["link"],
