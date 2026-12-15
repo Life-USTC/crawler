@@ -233,6 +233,56 @@ def we_mp_export(path):
         )
 
 
+def test_weread_latest_uses_fetch_time_only_for_incremental_progress(archive, tmp_path):
+    source = tmp_path / "we-mp.sqlite"
+    we_mp_export(source)
+    token = "example~with_underscore"
+    link = "https://mp.weixin.qq.com/s/" + token
+    key = "1234567890-1234567890_" + token
+    cover = "https://mmbiz.qpic.cn/public/image"
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute(
+            """
+            INSERT INTO articles VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                key,
+                ACCOUNT.mp_id,
+                TITLE,
+                cover,
+                1797353005,
+                link,
+                1,
+                1797353009608.84,
+                '<p>正文</p><img src="/files/image">',
+                f'<p>正文</p><img src="{cover}">',
+                "",
+            ),
+        )
+    first = import_archive(archive, source, [ACCOUNT.mp_id], mode="backfill")[0]
+    assert first["complete"] and first["inserted"] == 4
+    body = row_post(archive.execute("SELECT * FROM posts WHERE url=?", (link,)).fetchone())
+    assert body.published == body.updated == 0
+    assert cover in body.body and "/files/image" not in body.body
+    assert not document(ACCOUNT, body).published_at
+    assert (
+        archive.execute("SELECT observed FROM posts WHERE url=?", (link,)).fetchone()[0]
+        == 1797353009608
+    )
+    with archive:
+        save_post(archive, Post(ACCOUNT.mp_id, link, TITLE, 1700000000, 1700000000), "wechatmp")
+    replay = import_archive(archive, source, [ACCOUNT.mp_id], mode="incremental", recheck=10)[0]
+    assert replay["complete"] and not replay.get("updated")
+    assert (
+        archive.execute("SELECT published FROM posts WHERE url=?", (link,)).fetchone()[0]
+        == 1700000000
+    )
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("UPDATE articles SET url=? WHERE id=?", (SHORT, key))
+    bad = import_archive(archive, source, [ACCOUNT.mp_id], mode="incremental")[0]
+    assert bad["error"] == "invalid_input"
+
+
 def test_we_mp_refresh_revisits_old_bodies_and_tombstones_without_a_new_timestamp(
     tmp_path, catalog
 ):

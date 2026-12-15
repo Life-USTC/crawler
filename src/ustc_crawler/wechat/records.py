@@ -6,7 +6,7 @@ import base64
 import binascii
 import html
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -104,7 +104,7 @@ def article_url(value: str, mp_id: str) -> str:
     if "__biz" in query and (len(query["__biz"]) != 1 or from_biz(query["__biz"][0]) != mp_id):
         raise ValueError("article belongs to another account")
     prefix = f"https://{MP_HOST}"
-    if re.fullmatch(r"/s/[a-zA-Z0-9_-]{6,100}", url.path):
+    if re.fullmatch(r"/s/[a-zA-Z0-9_~-]{6,100}", url.path):
         return prefix + url.path
     if url.path not in ("/s", "/mp/appmsg/show") or "__biz" not in query:
         raise ValueError("invalid article permalink")
@@ -297,6 +297,7 @@ class Post:
     campus_url: str = ""
     gallery_size: int = 0
     albums: tuple[str, ...] = ()
+    allow_undated: bool = field(default=False, compare=False, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         account_id(self.mp_id)
@@ -322,7 +323,8 @@ class Post:
         if self.campus_url and not campus_reference(self.campus_url):
             raise ValueError("invalid campus reference")
         if self.state == "available" and (
-            not self.title.strip() or (not self.published and not self.campus_url)
+            not self.title.strip()
+            or (not self.published and not self.campus_url and not self.allow_undated)
         ):
             raise ValueError("missing article date or title")
         if self.state != "available":
