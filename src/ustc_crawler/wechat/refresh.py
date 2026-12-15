@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -12,11 +14,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from ..store import Store
+from ..sync.models import PublicationSourceDescriptor
 from .archive import open_archive, register, select_accounts
 from .campus import import_campus
 from .catalog import read_catalog
 from .feeds import fetch_feeds
-from .publish import enqueue
+from .publish import descriptor, enqueue
 from .sources import import_archive
 
 
@@ -34,7 +37,43 @@ class Inputs(BaseModel):
     catalog: Path
     archives: list[Path] = Field(default_factory=list)
     campus: bool = False
+    publish_catalog: bool = Field(default=False, strict=True)
     feeds: list[Feed] = Field(default_factory=list)
+
+
+def directory_updates(data_dir: Path, db_path: Path) -> tuple[PublicationSourceDescriptor, ...]:
+    """Compare only explicitly selected profiles against durable batch snapshots."""
+    config = data_dir / "wechat-refresh.json"
+    if not config.is_file() or db_path.resolve() != (data_dir / "crawler.sqlite").resolve():
+        return ()
+    try:
+        cfg = Inputs.model_validate_json(config.read_bytes())
+        if not cfg.publish_catalog:
+            return ()
+        catalog = read_catalog(config.parent / cfg.catalog)
+        expected = {account.source_id: descriptor(account) for account in catalog}
+        # The writer replays pending batches before making any fresh claims.
+        # A rejected batch cannot confirm registration. Reconsider it next run.
+        unseen = set(expected)
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            for (payload,) in db.execute(
+                """SELECT sources_json FROM sync_batches
+                WHERE status IN ('acked','pending','uploading')
+                AND instr(sources_json, 'wechat-') ORDER BY rowid DESC"""
+            ):
+                for row in json.loads(payload):
+                    source_id = row["id"]
+                    if source_id in unseen:
+                        unseen.remove(source_id)
+                        if PublicationSourceDescriptor.model_validate(row) == expected[source_id]:
+                            del expected[source_id]
+                if not unseen:
+                    break
+        return tuple(expected.values())
+    except (ValueError, OSError, KeyError, TypeError, csv.Error, sqlite3.Error):
+        # A broken optional catalog must not block other publication sources.
+        print("WeChat directory unavailable, skipping registration", file=sys.stderr)
+        return ()
 
 
 def refresh(data_dir: Path, config: Path) -> dict:

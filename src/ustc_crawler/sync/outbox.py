@@ -19,6 +19,7 @@ from ..models import ArticleDocument, sanitize_text
 from .models import (
     INGESTION_PROTOCOL_VERSION,
     MAX_PUBLICATION_BATCH_ITEMS,
+    MAX_PUBLICATION_BATCH_SOURCES,
     MAX_PUBLICATION_OBJECTS,
     IngestionBatch,
     IngestionPublication,
@@ -268,6 +269,13 @@ class IngestionOutbox:
     def _event_id(publication: PublicationItem) -> str:
         value = f"{publication.source_id}\n{publication.canonical_url}\n{publication.revision_hash}"
         return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    def existing_source(
+        self, session: Session, publication: PublicationItem
+    ) -> PublicationSourceDescriptor | None:
+        """Recover the original descriptor when replaying after an account rename."""
+        event = session.get(SyncOutbox, self._event_id(publication))
+        return self._source(event) if event is not None else None
 
     def enqueue_publication_in_session(
         self,
@@ -732,6 +740,7 @@ class IngestionOutbox:
         limit: int = 50,
         max_payload_bytes: int = DEFAULT_MAX_BATCH_BYTES,
         missing_only: bool = False,
+        additional_sources: Iterable[PublicationSourceDescriptor] = (),
     ) -> IngestionBatch | None:
         """Claim pending events and persist their exact immutable batch body."""
 
@@ -839,6 +848,19 @@ class IngestionOutbox:
                     payload_size = next_size
                 session.flush()
 
+            # The source directory can include accounts without an article. Add
+            # descriptors only after budgeting real publications. A full batch
+            # or a different event snapshot must never displace an event.
+            for extra in additional_sources:
+                if len(sources) >= MAX_PUBLICATION_BATCH_SOURCES:
+                    break
+                if extra.id in sources:
+                    continue
+                self._ensure_ingestion_source(extra)
+                size = 1 + len(_wire_json(extra).encode("utf-8"))
+                if payload_size + size <= max_payload_bytes:
+                    sources[extra.id] = extra
+                    payload_size += size
             batch = assemble(publications, [sources[key] for key in sorted(sources)])
             payload = batch.payload_bytes()
             if len(payload) != payload_size:
