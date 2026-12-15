@@ -12,8 +12,19 @@ from collections import Counter
 from bs4 import BeautifulSoup
 
 from .archive import row_albums, save_post
-from .feeds import AID, ALBUM_DOMAIN, CAMPUS, CONTENT, CREATOR, GALLERY, LIMIT_BYTES, parse_feed
+from .feeds import (
+    AID,
+    ALBUM_DOMAIN,
+    CAMPUS,
+    CONTENT,
+    CREATOR,
+    GALLERY,
+    LIMIT_BYTES,
+    feed_channel,
+    parse_channel,
+)
 from .records import Account, Post, clean_body, text, timestamp
+from .snapshots import archived_items
 
 
 def saved_article(data: bytes, account: Account) -> Post:
@@ -52,11 +63,18 @@ def saved_article(data: bytes, account: Account) -> Post:
     )
 
 
-def read_file(data: bytes, kind: str, account: Account) -> list[Post]:
+def _read_file(data: bytes, kind: str, account: Account, filename: str) -> tuple[str, list[Post]]:
     if not 0 < len(data) <= LIMIT_BYTES:
         raise ValueError("invalid export size")
+    origin = "export"
     if kind in {"rss", "xml"}:
-        items = parse_feed(data, account)
+        channel = feed_channel(data, allow_atom=True)
+        snapshot = archived_items(channel, account, filename)
+        if snapshot is None:
+            items = parse_channel(channel, account)
+        else:
+            items = snapshot
+            origin = "wechat-feeds"
     elif kind in {"html", "htm"}:
         items = [saved_article(data, account)]
     elif kind == "csv":
@@ -82,13 +100,20 @@ def read_file(data: bytes, kind: str, account: Account) -> list[Post]:
         raise ValueError("unsupported article file")
     if not items or len(items) > 10000:
         raise ValueError("empty or oversized batch")
-    return items
+    return origin, items
 
 
-def import_file(db: sqlite3.Connection, account: Account, data: bytes, kind: str) -> dict:
-    posts = read_file(data, kind, account)
+def read_file(data: bytes, kind: str, account: Account, *, filename: str = "") -> list[Post]:
+    """Read a local file without changing the ledger."""
+    return _read_file(data, kind, account, filename)[1]
+
+
+def import_file(
+    db: sqlite3.Connection, account: Account, data: bytes, kind: str, *, filename: str = ""
+) -> dict:
+    origin, posts = _read_file(data, kind, account, filename)
     with db:
-        result = Counter(save_post(db, post, "export") for post in posts)
+        result = Counter(save_post(db, post, origin) for post in posts)
     return {"source_id": account.source_id, "scanned": len(posts), **result}
 
 

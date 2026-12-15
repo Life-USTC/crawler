@@ -120,7 +120,11 @@ def run(args: argparse.Namespace) -> int:
                         data = stream.read(LIMIT_BYTES + 1)
                     result = [
                         import_file(
-                            db, selected[0], data, args.input.suffix.lower().removeprefix(".")
+                            db,
+                            selected[0],
+                            data,
+                            args.input.suffix.lower().removeprefix("."),
+                            filename=args.input.name,
                         )
                     ]
                 elif args.action == "reconcile":

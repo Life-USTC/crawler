@@ -35,6 +35,14 @@ uv run ustc-crawler wechat fetch --source ustclug --provider we-mp-rss \
 
 `load` 和本地页面均支持单个账号的 .html、.htm、.xml、.rss、.csv 文件，最大 12 MiB。保存的公开文章 HTML 须有微信原文链接、账号名称、发布时间和可读的正文节点。CSV 使用 UTF-8，必填列为 `id,url,title,published`，可选列为 `updated,author,summary,cover,body`。每行 `id` 都应与所选账号的完整 `MP_WXS_` 编号相同。时间可用带时区的 ISO 8601 或 Unix 秒数，无时区日期按上海时间解析。单个文件整批校验，失败不提交。
 
+[wechat-feeds 的历史快照](https://github.com/hellodword/wechat-feeds/tree/715464a3d50e41ad15072a4e133bca8822e4741c)也可以按文件导入。先核对[目录](https://github.com/hellodword/wechat-feeds/blob/7c4913e5308780ecc39f3468ff7885e8eafb1626/list.csv)中的账号名和编号，再按时间从新到旧逐份加载。下面以[墨子沙龙](https://news.ustc.edu.cn/info/1056/50737.htm)为例。
+
+```sh
+uv run ustc-crawler wechat load --source MP_WXS_3264232620 --input /path/to/MzI2NDIzMjYyMA==.xml
+```
+
+导入时核对频道名称与图标地址中编码的账号编号，不请求图标。早期 RSS 和 Atom 文件只在文件名中包含账号编号，须保留仓库原始文件名，用命令行 `load` 导入。Atom 还会核对文章标识、日期与原文路径。只保留标题、微信原文链接和订阅记录的时间。该时间可能与实际发布时间有偏差，有带日期的原始记录时优先采用原始记录。文件中的重复标题不作为正文。各版本会有重叠，重复加载可按原文链接去重。该项目已停止更新，快照仅用于补历史，不要把它配入定时订阅。
+
 | 订阅实例 | 路径 | 翻页 |
 | --- | --- | --- |
 | `we-mp-rss` | `/feed/MP_WXS_数字.rss` | `limit` 和从零开始的 `offset` |
@@ -63,6 +71,14 @@ uv run ustc-crawler wechat reconcile
 ```
 
 `enqueue` 沿用 [现有同步流程](../README.md#定时同步与修复)，实际发布仍由配置好的唯一写入器执行。隔离验证时使用独立数据库、数据目录和本地服务。请勿把演练 outbox 用于生产。入队前检查账号和授权范围。之前已经入队的文章出现撤回或访问限制时发送撤回事件。首次归档即不可用的条目留在本地。
+
+演练时，`wechat` 子命令会从 `--data-dir` 推导默认的投递库，顶层 `sync` 的 `--db` 和 `--data-dir` 则各有默认值。请同时指定两者。下例使用测试实例的写入配置，`preview` 指向已完成隔离导入的数据目录，`preview_server` 指向本地测试服务。
+
+```sh
+uv run ustc-crawler wechat enqueue --data-dir "${preview:?}"
+uv run ustc-crawler sync --db "${preview:?}/crawler.sqlite" --data-dir "$preview" --server "${preview_server:?}"
+uv run ustc-crawler wechat reconcile --data-dir "$preview"
+```
 
 队列提交后才更新本地交付标记。后续编辑的版本标识包含它所替换的交付事件。文章加入合集后又移出，即使内容恢复原样，也需要一次新的确认。中断重试仍复用同一事件。重建 outbox 后，使用 `enqueue --replay` 对照同一归档恢复。
 

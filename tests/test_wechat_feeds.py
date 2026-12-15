@@ -11,7 +11,7 @@ import pytest
 from ustc_crawler.wechat.archive import inventory, open_archive, register, save_post
 from ustc_crawler.wechat.desk import Desk
 from ustc_crawler.wechat.feeds import base_url, fetch_feeds, parse_feed
-from ustc_crawler.wechat.files import import_file, rss_bytes
+from ustc_crawler.wechat.files import import_file, read_file, rss_bytes
 from ustc_crawler.wechat.records import Account, Post
 
 ACCOUNT = Account("MP_WXS_1234567890", "示例协会", ("test-group",))
@@ -223,6 +223,114 @@ def test_xml_and_file_import_round_trip_is_atomic(db):
     assert articles[0].cover and articles[0].author == "编辑部"
     with pytest.raises(ValueError):
         parse_feed(xml, OTHER)
+
+
+def snapshot(*ids):
+    xml = feed(*ids, channel="示例协会 | wechat-feeds", body="第 1 篇")
+    return xml.replace(ROOT.encode(), b"http://MTIzNDU2Nzg5MA.favicon.privacyhide.com/favicon.ico")
+
+
+def test_archived_rss_only_loads_explicit_files_as_metadata(db):
+    xml = snapshot(1)
+    with pytest.raises(ValueError, match="identity"):
+        parse_feed(xml, ACCOUNT)
+    assert read_file(xml, "rss", ACCOUNT) == [
+        Post(ACCOUNT.mp_id, PERMALINK + "1", "第 1 篇", 1700000000, 1700000000)
+    ]
+    assert import_file(db, ACCOUNT, xml, "xml")["inserted"] == 1
+    assert import_file(db, ACCOUNT, snapshot(2, 1), "xml") == {
+        "source_id": ACCOUNT.source_id,
+        "scanned": 2,
+        "inserted": 1,
+        "unchanged": 1,
+    }
+    assert import_file(db, ACCOUNT, snapshot(2, 1), "rss")["unchanged"] == 2
+    assert {r["origin"] for r in db.execute("select origin from posts")} == {"wechat-feeds"}
+    assert inventory(db, [ACCOUNT])[0]["bodies"] == 0
+
+
+def test_archived_rss_validates_identity_and_whole_file_before_import(db):
+    xml = snapshot(1, 2)
+    with pytest.raises(ValueError):
+        import_file(db, ACCOUNT, xml, "xml", filename="OTg3NjU0MzIxMA==.xml")
+    for invalid in (
+        xml.replace("示例协会".encode(), "学院".encode()),
+        xml.replace("示例协会".encode(), ACCOUNT.mp_id.encode()),
+        xml.replace(b"MTIzNDU2Nzg5MA.", b"OTg3NjU0MzIxMA."),
+        xml.replace(b"MTIzNDU2Nzg5MA.", b"mtizndu2nzg5ma."),
+        xml.replace(b"/favicon.ico", b"/favicon.ico?unexpected"),
+        xml.replace(b" | wechat-feeds", b""),
+        xml.replace(b"<channel>", b"<channel><link>extra</link>"),
+        xml.replace(b"<item>", b"<item><title>extra</title>"),
+        xml.replace(b"2?scene=23", b"2?__biz=OTg3NjU0MzIxMA=="),
+        xml.replace(DATE.encode(), b""),
+    ):
+        with pytest.raises(ValueError):
+            import_file(db, ACCOUNT, invalid, "xml")
+    assert inventory(db, [ACCOUNT])[0]["records"] == 0
+
+
+def test_early_snapshots_require_the_original_encoded_filename(db):
+    name = "MTIzNDU2Nzg5MA==.xml"
+    atom = f"""<feed xmlns="http://www.w3.org/2005/Atom">
+        <title>示例协会 | wechat-feeds</title>
+        <id>https://github.com/hellodword/wechat-feeds</id>
+        <entry><title>第 1 篇</title><updated>2023-11-15T06:13:20+08:00</updated>
+        <id>tag:mp.weixin.qq.com,2023-11-15:/s/example12341</id>
+        <link href="{PERMALINK}1" rel="alternate"/><summary>摘要</summary></entry>
+    </feed>""".encode()
+    rss = snapshot(1).replace(
+        b"http://MTIzNDU2Nzg5MA.favicon.privacyhide.com/favicon.ico",
+        b"https://wechat.privacyhide.com/",
+    )
+    for xml in (atom, rss):
+        with pytest.raises(ValueError):
+            parse_feed(xml, ACCOUNT)
+        with pytest.raises(ValueError):
+            import_file(db, ACCOUNT, xml.replace(b" | wechat-feeds", b""), "xml", filename=name)
+        for filename in ("", "archive.xml", "OTg3NjU0MzIxMA==.xml"):
+            with pytest.raises(ValueError):
+                import_file(db, ACCOUNT, xml, "xml", filename=filename)
+    for invalid in (
+        atom.replace(b"2023-11-15:/s/", b"2023-11-14:/s/"),
+        atom.replace(b"alternate", b"via"),
+        atom.replace(b"example12341</id>", b"example12342</id>"),
+        atom.replace(b"hellodword/", b"other/"),
+        atom.replace(b"<entry>", b"<entry><link/>"),
+        b"<!DOCTYPE feed>" + atom,
+    ):
+        with pytest.raises(ValueError):
+            import_file(db, ACCOUNT, invalid, "xml", filename=name)
+    assert inventory(db, [ACCOUNT])[0]["records"] == 0
+    assert import_file(db, ACCOUNT, atom, "xml", filename=name)["inserted"] == 1
+    assert import_file(db, ACCOUNT, rss, "xml", filename=name)["unchanged"] == 1
+    assert read_file(atom, "xml", ACCOUNT, filename=name) == read_file(
+        rss, "xml", ACCOUNT, filename=name
+    )
+
+
+@pytest.mark.parametrize("snapshot_first", [True, False])
+def test_snapshot_never_overrides_a_dated_original_or_withdrawal(db, snapshot_first):
+    if snapshot_first:
+        import_file(db, ACCOUNT, snapshot(1), "xml")
+    original = Post(
+        ACCOUNT.mp_id,
+        PERMALINK + "1",
+        "原文",
+        1699999900,
+        1699999900,
+        body="<p>原文正文</p>",
+        albums=("专辑",),
+    )
+    with db:
+        save_post(db, original, "wechatmp")
+        save_post(db, Post(ACCOUNT.mp_id, PERMALINK + "2", "", 0, 0, state="deleted"), "wechatmp")
+    assert import_file(db, ACCOUNT, snapshot(2, 1), "xml")["unchanged"] == 2
+    rows = list(db.execute("select * from posts order by url"))
+    assert rows[0]["origin"] == "wechatmp" and rows[0]["published"] == original.published
+    assert rows[0]["body"] == original.body and rows[0]["title"] == original.title
+    assert rows[0]["albums"] == '["专辑"]'
+    assert rows[1]["state"] == "deleted"
 
 
 @contextmanager
