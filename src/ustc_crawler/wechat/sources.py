@@ -106,13 +106,13 @@ def _text_post_title(title: str, body: str) -> str:
     title_words = "".join(title.split())
     if len(title_words) <= maximum:
         return title
-    lines = [
-        " ".join(BeautifulSoup(line, "html.parser").get_text().split())
-        for line in body.splitlines()
-    ]
+    article = BeautifulSoup(f"<div>{body}</div>", "html.parser")
+    for line_break in article.find_all("br"):
+        line_break.replace_with("\n")
+    lines = [" ".join(line.split()) for line in article.get_text().splitlines() if line.strip()]
     if title_words != "".join("".join(lines).split()):
         return title
-    first_line = next(line for line in lines if line)
+    first_line = lines[0]
     if len(first_line) <= maximum:
         return first_line
     opening = re.match(r"^.{8,59}?[。！？!?]", first_line)

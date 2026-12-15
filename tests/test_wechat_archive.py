@@ -119,7 +119,7 @@ def test_archived_text_post_titles_only_shorten_a_duplicate_card(archive, tmp_pa
     source = tmp_path / "history.sqlite"
     first_line = "【协会活动通知】"
     opening = "欢迎大家周四参加本次线下讨论。"
-    continuation = "这是留在正文里的活动信息。" * 6
+    continuation = "这是留在正文里的活动信息。" * 6 + "\nhttps://example.org/details"
     rows = [
         (first_line + "\n" + continuation, first_line),
         (opening + continuation, opening),
