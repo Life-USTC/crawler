@@ -81,7 +81,8 @@ class Handler(BaseHTTPRequestHandler):
                         200, rss_bytes(db, account, link, limit, offset), "application/rss+xml"
                     )
                 rows = db.execute(
-                    """SELECT url,title,summary,published,campus_url,gallery_size,body!='' AND gallery_size=0 AS full FROM posts
+                    """SELECT url,title,summary,published,campus_url,gallery_size,body!='' AND gallery_size=0 AS full,
+                              origin='wechat-feeds' AS snapshot_date FROM posts
                           WHERE mp_id=? AND state='available' ORDER BY published DESC,url LIMIT ? OFFSET ?""",
                     (account.mp_id, limit, offset),
                 )

@@ -63,7 +63,8 @@ async function show(newOffset) {
       card.append(link);
       if (row.summary) card.append(node("p", row.summary));
       const format = row.gallery_size ? "图集 · "+row.gallery_size+" 张" : row.full ? "已收录正文" : "原文见微信";
-      const note = node("small", (row.published.slice(0,10) || "发布时间待核实") + "　·　" + format);
+      const date = row.published.slice(0,10) || "发布时间待核实";
+      const note = node("small", date + (row.snapshot_date ? "（日期取自历史订阅）" : "") + "　·　" + format);
       if (row.campus_url) {
         const reference = node("a", "校内出处 ↗");
         reference.href = row.campus_url;

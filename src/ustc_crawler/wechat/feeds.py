@@ -26,6 +26,7 @@ WECHAT = "{" + ALBUM_DOMAIN + "}"
 CAMPUS = WECHAT + "campus"
 AID = WECHAT + "aid"
 GALLERY = WECHAT + "gallery"
+TIME_SOURCE = WECHAT + "timeSource"
 
 
 def feed_channel(data: bytes, *, allow_atom: bool = False) -> ET.Element:
@@ -41,10 +42,10 @@ def feed_channel(data: bytes, *, allow_atom: bool = False) -> ET.Element:
 
 
 def parse_feed(data: bytes, account: Account) -> list[Post]:
-    return parse_channel(feed_channel(data), account)
+    return [post for post, _ in parse_channel(feed_channel(data), account, "export")]
 
 
-def parse_channel(channel: ET.Element, account: Account) -> list[Post]:
+def parse_channel(channel: ET.Element, account: Account, origin: str) -> list[tuple[Post, str]]:
     name = text(channel.findtext("title"))
     link = text(channel.findtext("link"))
     match = re.search(r"/feeds?/(MP_WXS_[0-9]+)\.rss(?:[?#]|$)", link)
@@ -65,27 +66,31 @@ def parse_channel(channel: ET.Element, account: Account) -> list[Post]:
         count = int(entry.findtext(GALLERY, "0"))
         if count and count != cleaned.count("<img "):
             raise ValueError("inconsistent gallery size")
-        posts.append(
-            Post(
-                account.mp_id,
-                text(entry.findtext("link")),
-                text(entry.findtext("title")),
-                published,
-                published,
-                author=text(entry.findtext(CREATOR) or entry.findtext("author")),
-                summary=text(entry.findtext("description")),
-                cover=cover,
-                body=cleaned,
-                aid=text(entry.findtext(AID)),
-                gallery_size=count,
-                campus_url=text(entry.findtext(CAMPUS)),
-                albums=tuple(
-                    category.text or ""
-                    for category in entry.findall("category")
-                    if category.get("domain") == ALBUM_DOMAIN
-                ),
-            )
+        post = Post(
+            account.mp_id,
+            text(entry.findtext("link")),
+            text(entry.findtext("title")),
+            published,
+            published,
+            author=text(entry.findtext(CREATOR) or entry.findtext("author")),
+            summary=text(entry.findtext("description")),
+            cover=cover,
+            body=cleaned,
+            aid=text(entry.findtext(AID)),
+            gallery_size=count,
+            campus_url=text(entry.findtext(CAMPUS)),
+            albums=tuple(
+                category.text or ""
+                for category in entry.findall("category")
+                if category.get("domain") == ALBUM_DOMAIN
+            ),
         )
+        # A channel may contain both historical snapshots and newer originals.
+        # Keep the weaker date evidence across local file and RSS round trips.
+        markers = entry.findall(TIME_SOURCE)
+        if markers and (len(markers) != 1 or markers[0].text != "wechat-feeds" or not published):
+            raise ValueError("invalid snapshot time source")
+        posts.append((post, "wechat-feeds" if markers else origin))
     return posts
 
 
@@ -175,16 +180,16 @@ async def fetch_feeds(
                         )
                         break
                     try:
-                        posts = parse_feed(response.body, account)
+                        posts = parse_channel(feed_channel(response.body), account, provider)
                         fingerprint = hashlib.sha256(
-                            "\n".join(p.url for p in posts).encode()
+                            "\n".join(p.url for p, _ in posts).encode()
                         ).hexdigest()
                         recent = cursor.get("recent", [])
                         if posts and fingerprint in recent:
                             error = "repeated_page"
                             break
                         with db:
-                            changes = Counter(save_post(db, p, provider) for p in posts)
+                            changes = Counter(save_post(db, p, source) for p, source in posts)
                             # Finish a head scan only after two entire overlap pages. A pinned
                             # item, one old article, or a short server-capped page proves little.
                             known = (
