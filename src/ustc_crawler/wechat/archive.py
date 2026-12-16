@@ -117,7 +117,9 @@ _POST_COLUMNS = tuple(k for k in Post.__dataclass_fields__ if k not in {"albums"
 
 def row_post(row: sqlite3.Row) -> Post:
     fields = {k: row[k] for k in _POST_COLUMNS}
-    return Post(**fields, albums=row_albums(row), allow_undated=row["origin"] == "we-mp-rss")
+    return Post(
+        **fields, albums=row_albums(row), allow_undated=row["origin"] in {"we-mp-rss", "export"}
+    )
 
 
 def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int = 0) -> str:
@@ -161,7 +163,13 @@ def save_post(db: sqlite3.Connection, item: Post, origin: str, *, observed: int 
             # publication. Only use it until we have a dated original.
             if origin == "wechat-feeds" and old.published:
                 return "unchanged"
-            if previous["origin"] == "wechat-feeds":
+            if origin == "export" and not item.published and old.published:
+                # An export with no send date can fill a body, even if its edit
+                # timestamp is newer. It cannot replace a dated original.
+                prefer_item = False
+            elif previous["origin"] == "export" and not old.published and item.published:
+                prefer_item = True
+            elif previous["origin"] == "wechat-feeds":
                 prefer_item = bool(item.published)
             elif origin == "wechat-feeds":
                 prefer_item = True

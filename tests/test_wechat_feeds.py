@@ -8,7 +8,7 @@ from contextlib import contextmanager
 import httpx
 import pytest
 
-from ustc_crawler.wechat.archive import inventory, open_archive, register, save_post
+from ustc_crawler.wechat.archive import inventory, open_archive, register, row_post, save_post
 from ustc_crawler.wechat.desk import Desk
 from ustc_crawler.wechat.feeds import TIME_SOURCE, base_url, fetch_feeds, parse_feed
 from ustc_crawler.wechat.files import import_file, read_file, rss_bytes
@@ -447,3 +447,26 @@ def test_local_desk_loopback_import_and_both_readers(db, tmp_path):
             assert "已撤回" not in reply.text
         assert client.get("/unknown").status_code == 404
         assert not (tmp_path / "crawler.sqlite").exists()
+
+
+def test_csv_explicit_unknown_date_can_be_filled_without_losing_body(db):
+    def load(date, title, body):
+        data = (
+            "id,title,url,published,updated,body\n"
+            f"{ACCOUNT.mp_id},{title},{PERMALINK},{date},1800000000,{body}\n"
+        )
+        return import_file(db, ACCOUNT, data.encode(), "csv")
+
+    with pytest.raises(ValueError):
+        load("", "日期漏填", "")
+    assert load("unknown", "归档标题", "归档正文")["inserted"] == 1
+    post = row_post(db.execute("SELECT * FROM posts").fetchone())
+    assert not document(ACCOUNT, post).published_at
+    assert b"<pubDate>" not in rss_bytes(db, ACCOUNT, ROOT, 10, 0)
+    dated = Post(ACCOUNT.mp_id, PERMALINK, "原始标题", 1700000000, 1700000000)
+    assert save_post(db, dated, "wechatmp") == "updated"
+    assert load("unknown", "过期标题", "过期正文")["unchanged"] == 1
+    row = db.execute("SELECT * FROM posts").fetchone()
+    assert row["published"] == 1700000000
+    assert row["title"] == "原始标题"
+    assert row["body"] == "归档正文"
