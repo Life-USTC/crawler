@@ -82,7 +82,9 @@ def _read_file(data: bytes, kind: str, account: Account, filename: str) -> list[
         for row in csv.DictReader(io.StringIO(data.decode("utf-8-sig"), newline="")):
             if row.get("id") != account.mp_id or row.get("state", "available") != "available":
                 raise ValueError("CSV must contain public articles from one account")
-            published = timestamp(text(row["published"]))
+            date = text(row["published"])
+            unknown = date == "unknown"
+            published = 0 if unknown else timestamp(date)
             post = Post(
                 account.mp_id,
                 row["url"],
@@ -93,6 +95,7 @@ def _read_file(data: bytes, kind: str, account: Account, filename: str) -> list[
                 text(row.get("summary")),
                 row.get("cover", ""),
                 clean_body(row.get("body", ""), account.mp_id),
+                allow_undated=unknown,
             )
             items.append((post, "export"))
     else:

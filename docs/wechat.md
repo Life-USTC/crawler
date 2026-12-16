@@ -57,7 +57,7 @@ uv run ustc-crawler wechat fetch --source ustclug --provider we-mp-rss \
   --base-url https://rss.example.org --mode incremental
 ```
 
-`load` 和本地页面均支持单个账号的 .html、.htm、.xml、.rss、.csv 文件，最大 12 MiB。保存的公开文章 HTML 须有微信原文链接、账号名称、发布时间和可读的正文节点。CSV 使用 UTF-8，必填列为 `id,url,title,published`，可选列为 `updated,author,summary,cover,body`。每行 `id` 都应与所选账号的完整 `MP_WXS_` 编号相同。时间可用带时区的 ISO 8601 或 Unix 秒数，无时区日期按上海时间解析。单个文件整批校验，失败不提交。
+`load` 和本地页面均支持单个账号的 .html、.htm、.xml、.rss、.csv 文件，最大 12 MiB。保存的公开文章 HTML 须有微信原文链接、账号名称、发布时间和可读的正文节点。CSV 使用 UTF-8，必填列为 `id,url,title,published`，可选列为 `updated,author,summary,cover,body`。每行 `id` 都应与所选账号的完整 `MP_WXS_` 编号相同。时间可用带时区的 ISO 8601 或 Unix 秒数，无时区日期按上海时间解析。已核实账号和原文链接但缺少发布时间时，可在 `published` 明确填写 `unknown`，留空仍会报错。此类记录不使用采集时间代替发布时间，后续导入带日期的原文可补齐时间。单个文件整批校验，失败不提交。
 
 [wechat-feeds 的历史快照](https://github.com/hellodword/wechat-feeds/tree/715464a3d50e41ad15072a4e133bca8822e4741c)也可以按文件导入。先核对[目录](https://github.com/hellodword/wechat-feeds/blob/7c4913e5308780ecc39f3468ff7885e8eafb1626/list.csv)中的账号名和编号，再按时间从新到旧逐份加载。下面以[墨子沙龙](https://news.ustc.edu.cn/info/1056/50737.htm)为例。
 
