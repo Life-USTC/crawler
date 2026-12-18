@@ -361,6 +361,93 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["status"], "filtered")
         store.close()
 
+    async def test_shallow_rediscovery_recovers_filtered_channel_and_cooled_error(self) -> None:
+        crawler = self._crawler()
+        self.addAsyncCleanup(crawler.close)
+        crawler.options.incremental = True
+        source = crawler.sources["news"]
+        seed = source.seed_urls[0]
+        channel, article = seed + "xwbl.htm", seed + "info/1048/97042.htm"
+        store = crawler.store
+        store.enqueue(channel, "news", 5, seed)
+        store.mark_filtered(channel, "incremental skip: undated deep link")
+        store.enqueue(article, "news", 2, channel)
+        store.mark_done(article, "http 404")
+        db = store_core(store)
+        db.execute("UPDATE frontier SET attempts=5 WHERE url=?", (article,))
+        db.commit()
+        await crawler._enqueue(article, source, 2, channel)
+        self.assertTrue(crawler.queue.empty())
+        db.execute("UPDATE frontier SET fetched_at='2020-01-01T00:00:00Z' WHERE url=?", (article,))
+        db.commit()
+        self.assertFalse(store.enqueue(article, "news", 5, channel))
+        await crawler._enqueue(channel, source, 1, seed)
+        await crawler._enqueue(article, source, 2, channel)
+        self.assertEqual({r["url"]: r["depth"] for r in store.pending()}, {channel: 1, article: 2})
+        store.mark_processing(article)
+        store.mark_done(article, "http 404")
+        self.assertFalse(store.enqueue(article, "news", 2, channel))
+
+    async def test_pending_retry_survives_incremental_restart_after_error_page(self) -> None:
+        crawler = self._crawler()
+        self.addAsyncCleanup(crawler.close)
+        crawler.options.incremental = True
+        seed = crawler.sources["news"].seed_urls[0]
+        url = seed + "xwbl.htm"
+        store = crawler.store
+        store.enqueue(url, "news", 1, seed)
+        store.save_page(
+            PageDocument(
+                requested_url=url,
+                final_url=url,
+                status=404,
+                content_type="text/html",
+                fetched_at="2026-08-01T00:00:00+08:00",
+                title="",
+                canonical_url=url,
+                html="",
+                links=[],
+                images=[],
+                page_kind="error",
+                value_score=0,
+            ),
+            "news",
+            1,
+            seed,
+        )
+        store.mark_done(url, "http 404")
+        store.mark_filtered(url, "incremental skip: undated deep link")
+        self.assertEqual(
+            store_core(store)
+            .execute("SELECT status FROM frontier WHERE url=?", (url,))
+            .fetchone()["status"],
+            "error",
+        )
+        self.assertTrue(store.enqueue(url, "news", 1, seed))
+        store.filter_frontier()
+        await crawler._seed_queue()
+        self.assertEqual(crawler.queue.get_nowait()[2], url)
+
+    async def test_incremental_seed_promotion_and_listing_rotation(self) -> None:
+        crawler = self._crawler()
+        self.addAsyncCleanup(crawler.close)
+        store = crawler.store
+        seed = crawler.sources["news"].seed_urls[0]
+        first, second = seed + "first/", seed + "second/"
+        for url, depth in ((seed, 2), (first, 1), (second, 2)):
+            store.enqueue(url, "news", depth, first, 100)
+        store.mark_done(seed)
+        store.mark_done(first)
+        store.reset_seeds_and_listings({"news": {seed}})
+        self.assertEqual(
+            [(r["depth"], r["discovered_from"]) for r in store.pending() if r["url"] == seed],
+            [(0, "")],
+        )
+        db = store_core(store)
+        db.execute("UPDATE frontier SET status='pending' WHERE url=?", (first,))
+        db.commit()
+        self.assertEqual([r["url"] for r in store.pending()], [seed, second, first])
+
     async def test_incremental_enqueue_skips_undated_deep_link(self) -> None:
         url = "https://news.example.test/archive/article.htm"
         store = Store(self.db_path, self.data_dir)

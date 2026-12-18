@@ -157,8 +157,9 @@ def utc_now() -> str:
 
 # A frontier row that failed transiently (503, robots outage, body limit on a
 # restarted server) used to stay 'error' forever.  Rediscovery revives it a
-# bounded number of times before the failure is treated as permanent.
+# bounded number of times before switching to a weekly retry on shallow rediscovery.
 MAX_FRONTIER_ATTEMPTS = 5
+EXHAUSTED_RETRY_DELAY = timedelta(days=7)
 
 
 @dataclass(slots=True)
@@ -262,11 +263,17 @@ class Store:
         )
         inserted = cursor.rowcount > 0
         if not inserted:
+            # Only fresh shallow links can reopen exhausted errors. Keep the
+            # attempt count so another failure immediately renews the cooldown.
+            shallow = bool(discovered_from and 0 < depth <= 4)
             revived = self._core.execute(
                 """UPDATE frontier SET source_id=?,depth=?,discovered_from=?,status='pending',
                    last_error='',priority=MAX(priority, ?)
                    WHERE url=? AND (
-                       status='error' AND attempts < ?
+                       (status='error' AND (attempts < ? OR
+                           (? AND unixepoch(fetched_at) <= unixepoch(?))))
+                       OR (? AND status='filtered'
+                           AND last_error='incremental skip: undated deep link')
                        OR (? AND (
                            status='done'
                            OR (status='filtered' AND last_error LIKE '%incremental cutoff%')
@@ -279,6 +286,9 @@ class Store:
                     priority,
                     url,
                     MAX_FRONTIER_ATTEMPTS,
+                    shallow,
+                    (datetime.now().astimezone() - EXHAUSTED_RETRY_DELAY).isoformat(),
+                    shallow,
                     revive_current,
                 ),
             )
@@ -496,9 +506,9 @@ class Store:
         ]
         if configured_seeds:
             self._core.executemany(
-                """UPDATE frontier SET status='pending'
+                """UPDATE frontier SET status='pending', depth=0, discovered_from=''
                    WHERE source_id=? AND url=?
-                     AND status IN ('done','error','filtered')""",
+                     AND status IN ('done','error','filtered','pending','processing')""",
                 configured_seeds,
             )
         self._core.commit()
@@ -514,13 +524,16 @@ class Store:
         if limit:
             params.append(limit)
         return self._core.execute(
-            f"SELECT * FROM frontier WHERE {' AND '.join(clauses)} ORDER BY priority DESC, depth, discovered_at{limit_sql}",
+            # Within a priority, visit seeds first, then untouched and least
+            # recently fetched links so repeated small runs rotate listings.
+            f"""SELECT * FROM frontier WHERE {" AND ".join(clauses)}
+                ORDER BY priority DESC, depth=0 DESC, fetched_at, depth, discovered_at{limit_sql}""",
             params,
         ).fetchall()
 
     def mark_filtered(self, url: str, reason: str) -> None:
         self._core.execute(
-            "UPDATE frontier SET status='filtered', last_error=?, fetched_at=? WHERE url=?",
+            "UPDATE frontier SET status='filtered', last_error=?, fetched_at=? WHERE url=? AND status='pending'",
             (reason, utc_now(), url),
         )
         self._core.commit()
@@ -549,6 +562,7 @@ class Store:
             if (
                 int(row["depth"] or 0) > 0
                 and saved
+                and saved["page_kind"] != "error"
                 and int(saved["value_score"] or 0) < min_value_score
             ):
                 filtered.append(
