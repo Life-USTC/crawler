@@ -46,6 +46,13 @@ class ScoringTests(unittest.TestCase):
         self.assertGreaterEqual(result.value_score, 70)
         self.assertEqual(result.value_tier, "full_index")
 
+    def test_news_image_placeholders_already_in_frontier_are_filtered(self) -> None:
+        url = "https://news.ustc.edu.cn/_vsl/041327A1BC11B793876B8B122143E59F/CCCA23CA/44AC83"
+        self.assertTrue(is_obvious_low_value_url(url)[0])
+        self.assertTrue(is_obvious_low_value_url(url + "?e=.jpg")[0])
+        self.assertFalse(is_obvious_low_value_url(url + ".pdf")[0])
+        self.assertFalse(is_obvious_low_value_url(url.replace("news.", "other."))[0])
+
     def test_repeated_sort_variants_are_filtered(self) -> None:
         low, reason = is_obvious_low_value_url(
             "http://career.lib.ustc.edu.cn/Author/Detail/14429?PageIndex=1&PageSize=10&orderBy=play"
