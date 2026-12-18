@@ -462,6 +462,10 @@ class AsyncCrawler:
                 self.store.mark_filtered(row["url"], reason)
                 continue
             saved = self.store.page_snapshot(row["url"])
+            # An error response says nothing about the value of the page.
+            # Store.enqueue has already applied the retry policy.
+            if saved and saved["page_kind"] == "error":
+                saved = None
             if (
                 self.options.incremental
                 and int(row["depth"] or 0) > 0
