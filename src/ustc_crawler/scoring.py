@@ -166,8 +166,16 @@ def is_obvious_low_value_url(url: str) -> tuple[bool, str]:
 
 
 def is_archive_listing(url: str) -> bool:
+    """Recognize archive URLs for a page already classified as a listing."""
     pagination = re.search(r"/[^/]*list[_-]?(\d+)\.(?:html?|psp)$", urlsplit(url).path, re.I)
-    return bool(pagination and int(pagination.group(1)) > 1)
+    if pagination and int(pagination.group(1)) > 1:
+        return True
+    if re.search(r"/\d+\.html?$", urlsplit(url).path, re.I):
+        return True
+    return any(
+        key.casefold() == "pagenum" and value.isdecimal() and int(value) > 1
+        for key, value in parse_qsl(urlsplit(url).query)
+    )
 
 
 def url_priority(

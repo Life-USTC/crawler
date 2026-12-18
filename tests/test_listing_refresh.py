@@ -142,9 +142,18 @@ def test_duplicate_listing_keeps_refresh_while_duplicate_articles_stay_excluded(
     assert score.value_score < 16
 
 
+@pytest.mark.parametrize(
+    "archive_path",
+    [
+        "17973/list18.htm",
+        "xwbl/61.htm",
+        "wsj_list.jsp?PAGENUM=9",
+    ],
+)
 def test_current_channel_precedes_old_pagination_within_a_small_budget(
     make_store,
     make_source_config,
+    archive_path,
 ):
     from ustc_crawler.scoring import url_priority
 
@@ -155,7 +164,7 @@ def test_current_channel_precedes_old_pagination_within_a_small_budget(
     )
     store = make_store(source)
     current = "https://science.sample.cn/17973/list.htm"
-    archive = "https://science.sample.cn/17973/list18.htm"
+    archive = "https://science.sample.cn/" + archive_path
     for url in (current, archive):
         store.enqueue(url, source.id, 2, source.seed_urls[0])
         store.save_page(
@@ -191,8 +200,18 @@ def test_current_channel_precedes_old_pagination_within_a_small_budget(
     )
 
 
-@pytest.mark.parametrize("archive", [False, True])
-def test_secondary_source_continues_overdue_current_channels_after_seed_check(tmp_path, archive):
+@pytest.mark.parametrize(
+    ("channel_path", "archive"),
+    [
+        ("17973/list.htm", False),
+        ("17973/list18.htm", True),
+        ("xwbl/61.htm", True),
+        ("wsj_list.jsp?PAGENUM=9", True),
+    ],
+)
+def test_secondary_source_continues_overdue_current_channels_after_seed_check(
+    tmp_path, channel_path, archive
+):
     source = SourceConfig(
         id="science",
         name="Science",
@@ -235,7 +254,7 @@ def test_secondary_source_continues_overdue_current_channels_after_seed_check(tm
             seed = source.seed_urls[0]
             crawler.store.enqueue(seed, source.id)
             crawler.store.mark_done(seed)
-            url = seed + ("17973/list18.htm" if archive else "17973/list.htm")
+            url = seed + channel_path
             crawler.store.enqueue(url, source.id, 2, seed)
             crawler.store.save_page(
                 PageDocument(
