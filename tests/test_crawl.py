@@ -772,9 +772,8 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
         store.close()
 
     async def test_shell_listing_with_article_links_is_followed(self) -> None:
-        # A JavaScript shell listing carries no text body, so the scorer
-        # honestly reports shell/0; the crawler must still follow it when the
-        # page exposes enough same-host article-shaped links.
+        # A listing with no text body keeps its low index score while its
+        # article links make it eligible for discovery and future refresh.
         grad_source = SourceConfig(
             id="grad",
             name="研究生院示例",
@@ -829,7 +828,7 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
         store.close()
 
         self.assertIsNotNone(page_row)
-        self.assertEqual(page_row["page_kind"], "shell")
+        self.assertEqual(page_row["page_kind"], "news_listing")
         for index in range(6):
             article_url = f"https://yz.sample.cn/info/1055/{1000 + index}.htm"
             self.assertEqual(frontier.get(article_url), "pending")

@@ -34,7 +34,7 @@ from .models import (
 )
 from .publication import CLASSIFIER_VERSION, classify_publication
 from .routing import source_id_for_url
-from .scoring import url_priority
+from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_listing, url_priority
 from .sync.models import TombstonePublication, build_publication
 from .sync.outbox import IngestionOutbox, spool_article_objects, wire_manifest
 
@@ -453,6 +453,71 @@ class Store:
                         attempts[source_id] = max(attempts[source_id], attempted)
         return attempts
 
+    def pending_listing_attempts(self, source_ids: set[str]) -> dict[str, int]:
+        """Keep sources with overdue current channels eligible for the next budget."""
+        if not source_ids:
+            return {}
+        marks = ",".join("?" for _ in source_ids)
+        rows = self._core.execute(
+            f"""SELECT p.source_id,p.url,unixepoch(p.fetched_at) AS attempted
+                FROM pages p JOIN frontier f ON f.url=p.url
+                WHERE p.source_id IN ({marks}) AND f.status='pending'
+                  AND p.depth <= 3 AND p.status=200 AND p.access_mode='public'
+                  AND p.page_kind IN ('news_listing','feed')""",
+            tuple(sorted(source_ids)),
+        ).fetchall()
+        attempts: dict[str, int] = {}
+        for row in rows:
+            if is_archive_listing(row["url"]):
+                continue
+            attempted = row["attempted"] or 0
+            source_id = row["source_id"]
+            attempts[source_id] = min(attempts.get(source_id, attempted), attempted)
+        return attempts
+
+    def _restore_publication_listings(self, source_ids: set[str]) -> None:
+        """Recover shallow public listings classified before link-based discovery."""
+        placeholders = ",".join("?" for _ in source_ids)
+        rows = self._core.execute(
+            f"""SELECT url,score_reasons FROM pages
+                WHERE source_id IN ({placeholders}) AND depth <= 3
+                  AND status=200 AND access_mode='public'
+                  AND (page_kind IN ('shell','page','navigation')
+                    OR (page_kind='duplicate' AND NOT EXISTS (
+                        SELECT 1 FROM articles a WHERE a.url=pages.url
+                          OR a.url=pages.canonical_url OR a.url=pages.duplicate_of
+                    )))""",
+            tuple(sorted(source_ids)),
+        ).fetchall()
+        for chunk in batched(rows, 200):
+            urls = [row["url"] for row in chunk]
+            marks = ",".join("?" for _ in urls)
+            links: dict[str, list[str]] = {url: [] for url in urls}
+            for row in self._core.execute(
+                f"SELECT source_url,target_url FROM links WHERE source_url IN ({marks})",
+                tuple(urls),
+            ):
+                links[row["source_url"]].append(row["target_url"])
+            updates = []
+            for row in chunk:
+                count = article_link_count(row["url"], links[row["url"]])
+                if count < MIN_ARTICLE_LINK_SIGNAL:
+                    continue
+                try:
+                    reasons = json.loads(row["score_reasons"] or "[]")
+                except ValueError:
+                    reasons = []
+                if not isinstance(reasons, list):
+                    reasons = []
+                reasons.append(f"{count} same-host publication links; refresh as a listing")
+                updates.append((json.dumps(reasons, ensure_ascii=False), row["url"]))
+            if updates:
+                self._core.executemany(
+                    "UPDATE pages SET page_kind='news_listing',score_reasons=? WHERE url=?",
+                    updates,
+                )
+                self._core.commit()
+
     def reset_seeds_and_listings(self, source_seeds: dict[str, set[str]]) -> int:
         """Re-enqueue seed URLs and news/course listing pages for incremental recrawl.
 
@@ -465,6 +530,7 @@ class Store:
         if not source_seeds:
             return 0
         source_ids = set(source_seeds)
+        self._restore_publication_listings(source_ids)
         placeholders = ",".join("?" for _ in source_ids)
         params = tuple(sorted(source_ids))
         # A previously interrupted incremental run may have left thousands of
@@ -562,7 +628,7 @@ class Store:
             if (
                 int(row["depth"] or 0) > 0
                 and saved
-                and saved["page_kind"] != "error"
+                and saved["page_kind"] not in {"error", "news_listing", "feed"}
                 and int(saved["value_score"] or 0) < min_value_score
             ):
                 filtered.append(
@@ -573,7 +639,15 @@ class Store:
                 )
                 continue
             priority_updates.append(
-                (url_priority(url, row["source_id"], row["discovered_from"] or ""), url)
+                (
+                    url_priority(
+                        url,
+                        row["source_id"],
+                        row["discovered_from"] or "",
+                        page_kind=saved["page_kind"] if saved else "",
+                    ),
+                    url,
+                )
             )
         if filtered:
             self._core.executemany(
@@ -2403,6 +2477,7 @@ class Store:
                 has_article=article is not None,
                 published_at=article.published_at if article else "",
                 link_count=len(page.links),
+                article_links=page.links,
                 document_link_count=sum(1 for target in page.links if document_asset_url(target)),
                 duplicate=bool(duplicate_of),
             )

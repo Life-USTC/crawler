@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlsplit
 
 from .canonicalize import looks_like_uploaded_html_attachment
-from .extract import parse_date
+from .extract import _looks_like_article_url, parse_date
 
 NEWS_RE = re.compile(
     r"(?:news|notice|announcement|press|bulletin|xwdt|tzgg|xwzx|xyxw|news_list|"
@@ -23,6 +23,8 @@ NEWS_RE = re.compile(
     r"/20\d{2}/\d{4}/c\d+a\d+/)",
     re.IGNORECASE,
 )
+MIN_ARTICLE_LINK_SIGNAL = 5
+
 RESOURCE_RE = re.compile(
     r"(?:assignment|homework|exercise|lab(?:work)?|exam|test|answer|solution|"
     r"syllabus|lecture|course[-_ ]?material|作业|习题|实验|报告|答案|参考材料|"
@@ -163,7 +165,19 @@ def is_obvious_low_value_url(url: str) -> tuple[bool, str]:
     return False, ""
 
 
-def url_priority(url: str, source_id: str = "", parent: str = "", published_at: str = "") -> int:
+def is_archive_listing(url: str) -> bool:
+    pagination = re.search(r"/[^/]*list[_-]?(\d+)\.(?:html?|psp)$", urlsplit(url).path, re.I)
+    return bool(pagination and int(pagination.group(1)) > 1)
+
+
+def url_priority(
+    url: str,
+    source_id: str = "",
+    parent: str = "",
+    published_at: str = "",
+    *,
+    page_kind: str = "",
+) -> int:
     """Return a queue priority; higher values are fetched first.
 
     Recent publication dates are boosted so that a resumed crawl fills recent
@@ -205,6 +219,11 @@ def url_priority(url: str, source_id: str = "", parent: str = "", published_at: 
         priority += 250
     elif _is_recent(published_at):
         priority += 120
+    if page_kind in {"news_listing", "feed"}:
+        if is_archive_listing(url):
+            priority = min(priority, 100)
+        else:
+            priority = max(priority, 500)
     return min(priority, 900)
 
 
@@ -220,6 +239,7 @@ def score_page(
     has_article: bool = False,
     published_at: str = "",
     link_count: int = 0,
+    article_links: Iterable[str] = (),
     document_link_count: int = 0,
     duplicate: bool = False,
     blocked_by_robots: bool = False,
@@ -276,9 +296,10 @@ def score_page(
         )
 
     access_mode = "public"
+    publication_links = 0 if has_article else article_link_count(target, article_links)
     if duplicate:
         return PageScore(
-            "duplicate",
+            "news_listing" if publication_links >= MIN_ARTICLE_LINK_SIGNAL else "duplicate",
             access_mode,
             3,
             "not_indexed",
@@ -362,23 +383,25 @@ def score_page(
         page_kind = "shell"
     else:
         page_kind = "page"
+    if page_kind in {"shell", "page", "navigation"}:
+        if publication_links >= MIN_ARTICLE_LINK_SIGNAL:
+            page_kind = "news_listing"
+            reasons.append(f"{publication_links} same-host publication links; refresh as a listing")
     return PageScore(page_kind, access_mode, score, tier, reasons, published)
 
 
 def article_link_count(page_url: str, links: Iterable[str]) -> int:
     """Count same-host links whose URL shape looks like a publication article.
 
-    A server-rendered listing page can have almost no body text (the scorer
-    calls it a shell) while still carrying dozens of article links.  This
-    count lets the crawler keep following such pages without weakening the
-    shell verdict used for indexing.
+    A listing can have almost no body text while carrying article links.
+    These links allow discovery and refresh without raising its index score.
     """
 
     host = (urlsplit(page_url).hostname or "").lower()
     return sum(
         1
-        for link in links
-        if (urlsplit(link).hostname or "").lower() == host and NEWS_RE.search(link)
+        for link in set(links)
+        if (urlsplit(link).hostname or "").lower() == host and _looks_like_article_url(link)
     )
 
 
