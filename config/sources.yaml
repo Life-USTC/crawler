@@ -45,15 +45,12 @@ sources:
       - hs.lib.ustc.edu.cn
       - icdd.lib.ustc.edu.cn
       - start.lib.ustc.edu.cn
-  # course.ustc.edu.cn 的 robots.txt 为 User-Agent: * Disallow: /（全站禁爬），
-  # 且 /portal 需统一身份认证；我们尊重 robots，该来源有意保持 0 篇。
+  # /portal 需要统一身份认证；只归档匿名公开响应，不提交登录凭据。
   - id: course
     name: 网络教学平台
     organization_level: service
     seed_urls: [https://course.ustc.edu.cn/portal]
     allowed_hosts: [course.ustc.edu.cn]
-    # Keep checking robots; only an explicit rule denial is expected here.
-    expected_robots_disallow: true
   - id: teaching
     name: 教务处
     organization_level: office

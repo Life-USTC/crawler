@@ -169,9 +169,6 @@ async def fetch_feeds(
                     response = await fetcher.fetch(
                         feed_url(base, provider, account, page_size, position)
                     )
-                    if response.blocked_by_robots:
-                        error = "robots_" + str(response.robots_reason)
-                        break
                     if response.status != 200 or response.error:
                         error = (
                             f"http_{response.status}"

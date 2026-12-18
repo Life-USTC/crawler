@@ -12,7 +12,7 @@ source config / discovered units
       persistent SQLite frontier
               │
               ▼
- robots policy → HTTP fetch → raw archive
+         HTTP fetch → raw archive
                               │
                               ▼
                    extraction and scoring
@@ -36,7 +36,7 @@ SQLite is the source of truth for crawl state and relationships. Files under `da
 
 - `config.py`, `discover.py`: load configured sources and discover official unit sites.
 - `routing.py`, `canonicalize.py`: normalize URLs and assign one deterministic source owner.
-- `robots.py`, `http.py`: enforce robots policy, per-host rate limits, retries, and response limits.
+- `http.py`: fetch public URLs directly with per-host rate limits, retries, and response limits; no automatic robots.txt lookup.
 - `crawl.py`: coordinate the persistent frontier and incremental crawl lifecycle.
 - `extract.py`, `scoring.py`: turn HTML into page/article documents and classify index value.
 - `store.py`: own the SQLite schema, archive writes, cleanup, article Markdown repair, reindexing, and exports.

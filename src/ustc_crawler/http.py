@@ -10,7 +10,6 @@ from urllib.parse import urlsplit
 import httpx
 
 from .models import FetchResponse
-from .robots import RobotsPolicy
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -61,7 +60,6 @@ class Fetcher:
         retries: int = 2,
         max_body_bytes: int = 30 * 1024 * 1024,
         user_agent: str = USER_AGENT,
-        ignore_robots: bool = False,
         max_connections: int = 64,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -82,29 +80,13 @@ class Fetcher:
             },
         )
         self.rate_limiter = HostRateLimiter(delay)
-        self.robots = RobotsPolicy(self.client, user_agent)
         self.retries = max(0, retries)
         self.max_body_bytes = max_body_bytes
-        self.ignore_robots = ignore_robots
 
     async def close(self) -> None:
         await self.client.aclose()
 
     async def fetch(self, url: str, *, max_bytes: int | None = None) -> FetchResponse:
-        robots = None if self.ignore_robots else await self.robots.decision(url)
-        if robots is not None and not robots.allowed:
-            return FetchResponse(
-                requested_url=url,
-                final_url=url,
-                status=0,
-                content_type="",
-                headers={},
-                body=b"",
-                error="blocked by robots.txt",
-                blocked_by_robots=True,
-                robots_reason=robots.reason,
-                robots_status=robots.http_status,
-            )
         host = (urlsplit(url).hostname or "").lower()
         limit = max_bytes or self.max_body_bytes
         last_error = ""
