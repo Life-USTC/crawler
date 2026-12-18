@@ -112,6 +112,13 @@ def is_obvious_low_value_url(url: str) -> tuple[bool, str]:
     parts = urlsplit(url)
     path = parts.path.lower()
     query = parts.query.lower()
+    # Older crawls persisted these News image placeholders as page links.
+    if (
+        parts.hostname == "news.ustc.edu.cn"
+        and re.fullmatch(r"/_vsl/[0-9a-f]{32}/[0-9a-f]{8}/[0-9a-f]+", path)
+        and (not query or re.fullmatch(r"e=\.(?:jpe?g|png|gif|webp)", query))
+    ):
+        return True, "VSB image placeholder"
     if looks_like_uploaded_html_attachment(url):
         return True, "uploaded HTML attachment"
     if path.endswith("/logout") or "/logout/" in path:

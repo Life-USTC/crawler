@@ -681,6 +681,25 @@ class ExtractTests(unittest.TestCase):
         self.assertNotIn("Copyright", page.article.body_text)
         self.assertIn("https://safetyse.ustc.edu.cn/files/notice.pdf", page.links)
 
+    def test_vsb_image_metadata_is_not_a_page_or_player(self) -> None:
+        html = """
+        <html><head><title>校园新闻</title></head><body>
+        <div id="vsb_content"><p>校园新闻图片和视频报道</p>
+        <img src="/__local/photo.jpg" vurl="/_vsl/placeholder" />
+        <script vurl="/__local/news.mp4">showVsbVideo()</script>
+        <a href="/files/news.pdf">附件</a></div></body></html>
+        """
+        page = extract_page("https://news.ustc.edu.cn/info/1055/97243.htm", html)
+        assert page.article is not None
+        self.assertIn(
+            "https://news.ustc.edu.cn/__local/photo.jpg",
+            [image.url for image in page.article.images],
+        )
+        self.assertNotIn("https://news.ustc.edu.cn/_vsl/placeholder", page.links)
+        self.assertNotIn("https://news.ustc.edu.cn/__local/photo.jpg", page.links)
+        self.assertIn("https://news.ustc.edu.cn/__local/news.mp4", page.links)
+        self.assertIn("https://news.ustc.edu.cn/files/news.pdf", page.links)
+
     def test_video_only_article_container_is_kept_as_an_asset_link(self) -> None:
         html = """
         <html><head><title>校友访谈-中国科学技术大学教育基金会</title></head><body>

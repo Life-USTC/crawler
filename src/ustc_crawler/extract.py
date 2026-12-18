@@ -1104,7 +1104,7 @@ def _content_root(soup: BeautifulSoup) -> Tag:
             )
             has_embedded_document = bool(
                 node.select_one(
-                    "[pdfsrc], [swsrc], [vurl], [sudy-wp-src], video[src], audio[src], source[src]"
+                    "[pdfsrc], [swsrc], [vurl]:not(img), [sudy-wp-src], video[src], audio[src], source[src]"
                 )
             ) or any(
                 "showVsb" in script.get_text(" ", strip=True)
@@ -1450,9 +1450,11 @@ def extract_page(
     )
     root = _content_root(soup)
     root_is_fallback = root is soup.body or root is soup
+    # VSB puts player metadata on ordinary images too. Their real sources
+    # are handled by image extraction, never as embedded documents.
     embedded_documents: list[str] = []
     for node in soup.select(
-        "[pdfsrc], [swsrc], [vurl], [sudy-wp-src], video[src], audio[src], source[src]"
+        "[pdfsrc], [swsrc], [vurl]:not(img), [sudy-wp-src], video[src], audio[src], source[src]"
     ):
         for attribute in ("pdfsrc", "swsrc", "vurl", "sudy-wp-src", "src"):
             target = normalize_url(str(node.get(attribute) or ""), url)
