@@ -1,6 +1,6 @@
 # USTC Public Site Crawler
 
-面向中国科学技术大学公开站点的本地归档与检索工具。它遵守 `robots.txt`，不使用账号凭据、不绕过登录或访问限制，并将抓取结果保存在本地 SQLite 和内容寻址文件中。
+面向中国科学技术大学公开站点的本地归档与检索工具。它不使用账号凭据、不绕过登录或访问限制，并将抓取结果保存在本地 SQLite 和内容寻址文件中。
 
 ## 能力
 
@@ -77,7 +77,7 @@ uv run ustc-crawler crawl \
 `crawl --incremental --secondary-sources 4 --max-pages-per-source 12`。
 这条命令自动加载院系和补充来源，优先选择最久未检查的来源。可发布来源每 24 小时到期，
 探索来源每 7 天到期并留在本地归档，每次合计最多选择四个。检查时间以已完成的 seed
-请求为准，robots 拒绝和抓取错误也计入检查。未及处理的来源会留给后续运行。
+请求为准，抓取错误也计入检查。未及处理的来源会留给后续运行。
 
 ## 检查与预览
 
@@ -181,16 +181,7 @@ workflow 记录 `124`。后两种情况会先等待写入停止，执行 WAL che
 以及逐来源错误计数；每轮最多记录 50 条明细，超出数量会明确汇总。结构化诊断不包含响应正文、
 请求头或异常原文。workflow 通过 `--failure-report diag/crawl-failures.json` 将准确的本轮结果
 保留在诊断附件中，即使抓取退出码为 `2` 而同步成功也保留，不混入历史失败记录。
-`robots_disallowed` 表示 robots 访问门控停止，并不一定是已解析规则明确拒绝。
-新增的 `robots_reason` 区分 `rule_disallowed`、`http_error`、`transport_error` 和
-`decoding_error`；`robots_status` 单独记录已取得的 robots 响应状态，未取得时为 `null`。
-未请求目标页面的 `status` 仍为 `0`，现有访问策略、缓存及临时失败后的重新检查行为不变。
-对已知受 robots 规则限制的来源，可声明 `expected_robots_disallow: true`（目前仅 course）。
-每轮仍检查 robots；只有明确的 `rule_disallowed` 不计入失败或触发抓取错误告警。
-归档仍保留受限页面记录，摘要中的 `expected_unavailable_pages` 和
-`expected_unavailable_sources` 明确报告这些跳过，后者最多列出 50 个来源。
-robots 的 HTTP、网络或解码错误、目标页面的 HTTP 错误及未声明来源的规则拒绝仍计为故障；
-规则恢复允许后会正常抓取，不需要移除该声明。
+抓取直接请求目标公开页面，不预先获取或检查 `robots.txt`。HTTP 错误、网络错误和响应大小限制仍会记录为抓取故障。
 
 旧事件不符合当前必填字段（例如 `imageSources`）时，重新入队失败批次无法重建其
 内容。需要从归档文章生成当前格式事件，可手动运行：
@@ -257,7 +248,7 @@ GitHub Actions 使用锁定依赖执行相同检查。
 ## 访问边界
 
 - 只跟随配置允许域名中的 HTTP(S) 链接。
-- 遵守 `robots.txt`，不提交登录凭据。
+- 直接获取公开页面，不预先请求 `robots.txt`，不提交登录凭据。
 - 登录门槛、403、验证码和不可访问页面只记录状态，不尝试绕过。
 - PDF、Office 等公开文件作为附件归档，不冒充 HTML 文章。
 

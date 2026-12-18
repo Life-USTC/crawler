@@ -45,10 +45,7 @@ def feed(*ids, body="", channel=ACCOUNT.name):
 def run(db, handler, *, accounts=None, mode="backfill", provider="we-mp-rss", **kwargs):
     def mock(request):
         assert "cookie" not in request.headers and "authorization" not in request.headers
-        if request.url.path == "/robots.txt":
-            return httpx.Response(
-                200, text="User-agent: *\nAllow: /", headers={"Set-Cookie": "ignore=1"}
-            )
+        assert request.url.path != "/robots.txt"
         return handler(request)
 
     return asyncio.run(
@@ -158,27 +155,23 @@ def test_failed_repeated_malformed_and_wrong_owner_pages_never_advance(db):
     assert not inventory(db, [ACCOUNT])[0]["scans"][0]["error"]
 
 
-def test_respects_robots_and_redirects(db):
-    def block(request):
-        assert request.url.path == "/robots.txt"
-        return httpx.Response(200, text="User-agent: *\nDisallow: /rss/")
+def test_fetches_feed_directly_and_rejects_redirects(db):
+    calls = []
 
-    result = asyncio.run(
-        fetch_feeds(
-            db,
-            [ACCOUNT],
-            base=ROOT,
-            mode="incremental",
-            provider="we-mp-rss",
-            transport=httpx.MockTransport(block),
-            delay=0,
-        )
-    )
-    assert result[0]["error"] == "robots_rule_disallowed"
+    def send(request):
+        calls.append(request.url.path)
+        assert request.url.path != "/robots.txt"
+        return httpx.Response(200, content=feed(1) if len(calls) == 1 else feed())
+
+    result = run(db, send)
+    assert result[0]["inserted"] == 1
+    assert calls and all(path.startswith("/rss/") for path in calls)
     assert (
-        run(db, lambda r: httpx.Response(302, headers={"location": "https://example.org/"}))[0][
-            "error"
-        ]
+        run(
+            db,
+            lambda r: httpx.Response(302, headers={"location": "https://example.org/"}),
+            restart=True,
+        )[0]["error"]
         == "http_302"
     )
     for value in (

@@ -174,9 +174,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--delay", type=float, default=1.0, help="minimum seconds between requests to one host"
     )
     crawl.add_argument(
-        "--ignore-robots", action="store_true", help="only use with explicit site-owner permission"
-    )
-    crawl.add_argument(
         "--min-value-score",
         type=int,
         default=16,
@@ -726,7 +723,6 @@ def main(argv: list[str] | None = None) -> int:
             max_depth=args.max_depth,
             concurrency=args.concurrency,
             delay=args.delay,
-            ignore_robots=args.ignore_robots,
             min_value_score=args.min_value_score,
             news_first=not args.no_news_first,
             since=args.since,

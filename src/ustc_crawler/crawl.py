@@ -18,7 +18,7 @@ from .crawl_diagnostics import CrawlFailureDiagnostics
 from .discover import discover_units, unit_sources
 from .extract import extract_page
 from .http import Fetcher
-from .models import PageDocument, RobotsBlockReason, SourceConfig
+from .models import PageDocument, SourceConfig
 from .routing import source_id_for_url
 from .scoring import (
     _date_from_url,
@@ -100,7 +100,6 @@ class CrawlOptions:
     max_depth: int = 0
     concurrency: int = 2
     delay: float = 1.0
-    ignore_robots: bool = False
     min_value_score: int = 16
     news_first: bool = True
     since: str = ""
@@ -186,7 +185,7 @@ class AsyncCrawler:
         self.store = Store(options.db_path, options.data_dir)
         self.configured_sources: dict[str, SourceConfig] = {}
         self.sources: dict[str, SourceConfig] = {}
-        self.fetcher = Fetcher(delay=options.delay, ignore_robots=options.ignore_robots)
+        self.fetcher = Fetcher(delay=options.delay)
         self.queue: asyncio.PriorityQueue[tuple[int, int, str, str, int, str]] = (
             asyncio.PriorityQueue()
         )
@@ -277,7 +276,6 @@ class AsyncCrawler:
                         "aliases": sorted(source.aliases),
                         "discovery_only": source.discovery_only,
                         "max_images_per_page": source.max_images_per_page,
-                        "expected_robots_disallow": source.expected_robots_disallow,
                     }
                     for source in sorted(self.configured_sources.values(), key=lambda item: item.id)
                 ],
@@ -527,12 +525,7 @@ class AsyncCrawler:
             self.source_counts[source_id] = self.source_counts.get(source_id, 0) + 1
         self.store.mark_processing(url)
         response = await self.fetcher.fetch(url)
-        if (
-            response.blocked_by_robots
-            or response.error
-            or response.status >= 400
-            or response.status == 0
-        ):
+        if response.error or response.status >= 400 or response.status == 0:
             page = PageDocument(
                 requested_url=url,
                 final_url=response.final_url,
@@ -561,14 +554,6 @@ class AsyncCrawler:
             page.score_reasons = result.score_reasons
             page.published_at = result.published_at
             self.store.save_page(page, source_id, depth, parent)
-            if (
-                source.expected_robots_disallow
-                and response.blocked_by_robots
-                and response.robots_reason is RobotsBlockReason.RULE_DISALLOWED
-            ):
-                self.store.mark_done(url)
-                self.failure_diagnostics.record_expected_unavailable(source_id)
-                return
             self.store.mark_done(url, page.error)
             self.store.failure(url, source_id, page.error, response.status)
             self.errors += 1
@@ -576,17 +561,13 @@ class AsyncCrawler:
                 url,
                 source_id,
                 kind=(
-                    "robots_disallowed"
-                    if response.blocked_by_robots
-                    else "http_status"
+                    "http_status"
                     if response.status >= 400
                     else "body_size_limit"
                     if response.error.startswith("body exceeds ")
                     else "transport_error"
                 ),
                 status=response.status,
-                robots_reason=response.robots_reason,
-                robots_status=response.robots_status,
             )
             return
         if _is_xml(response.content_type, response.final_url):
@@ -856,7 +837,6 @@ class AsyncCrawler:
                 "articles": self.articles,
                 "media": self.media,
                 "errors": self.errors,
-                "expected_unavailable_pages": self.failure_diagnostics.expected_sources.total(),
                 **self.store.stats(),
             }
             if self.options.secondary_sources:

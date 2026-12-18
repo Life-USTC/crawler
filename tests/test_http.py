@@ -107,44 +107,45 @@ class FetchBehaviorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 200)
         self.assertIn("body exceeds", response.error)
 
-    async def test_robots_disallow_blocks_fetch(self) -> None:
-        def handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/robots.txt":
-                return httpx.Response(200, text="User-agent: *\nDisallow: /private\n")
-            return httpx.Response(200, text="ok")
+    async def test_fetches_target_without_requesting_robots(self) -> None:
+        for robots_status in (200, 403, 503, None):
+            with self.subTest(robots_status=robots_status):
+                calls: list[str] = []
 
-        fetcher = _fetcher(handler)
-        try:
-            blocked = await fetcher.fetch("https://example.test/private/page")
-            allowed = await fetcher.fetch("https://example.test/public/page")
-        finally:
-            await fetcher.close()
+                def handler(request):
+                    calls.append(request.url.path)
+                    if request.url.path == "/robots.txt":
+                        if robots_status is None:
+                            raise httpx.ConnectError("robots unavailable", request=request)
+                        return httpx.Response(robots_status, text="User-agent: *\nDisallow: /\n")
+                    return httpx.Response(200, text="page")
 
-        self.assertTrue(blocked.blocked_by_robots)
-        self.assertEqual(blocked.status, 0)
-        self.assertEqual(blocked.robots_reason, "rule_disallowed")
-        self.assertEqual(blocked.robots_status, 200)
-        self.assertEqual(allowed.status, 200)
-        self.assertIsNone(allowed.robots_reason)
-        self.assertIsNone(allowed.robots_status)
+                fetcher = _fetcher(handler)
+                try:
+                    response = await fetcher.fetch("https://example.test/page")
+                finally:
+                    await fetcher.close()
+                self.assertEqual(calls, ["/page"])
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.body, b"page")
+                self.assertFalse(response.blocked_by_robots)
 
-    async def test_ignore_robots_never_fetches_policy_or_attaches_reason(self) -> None:
-        calls: list[str] = []
+    async def test_target_access_errors_are_preserved(self) -> None:
+        for status in (401, 403):
+            with self.subTest(status=status):
+                calls: list[str] = []
 
-        def handler(request):
-            calls.append(request.url.path)
-            return httpx.Response(200, text="page")
+                def handler(request):
+                    calls.append(request.url.path)
+                    return httpx.Response(status)
 
-        fetcher = _fetcher(handler, ignore_robots=True)
-        try:
-            response = await fetcher.fetch("https://example.test/page")
-        finally:
-            await fetcher.close()
-        self.assertEqual(calls, ["/page"])
-        self.assertEqual(response.status, 200)
-        self.assertFalse(response.blocked_by_robots)
-        self.assertIsNone(response.robots_reason)
-        self.assertIsNone(response.robots_status)
+                fetcher = _fetcher(handler)
+                try:
+                    response = await fetcher.fetch("https://example.test/page")
+                finally:
+                    await fetcher.close()
+                self.assertEqual(calls, ["/page"])
+                self.assertEqual(response.status, status)
 
     async def test_transport_error_converges_to_status_zero(self) -> None:
         def handler(request: httpx.Request) -> httpx.Response:
