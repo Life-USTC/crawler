@@ -21,6 +21,7 @@ from .http import Fetcher
 from .models import PageDocument, SourceConfig
 from .routing import source_id_for_url
 from .scoring import (
+    MIN_ARTICLE_LINK_SIGNAL,
     _date_from_url,
     article_link_count,
     document_asset_url,
@@ -31,10 +32,6 @@ from .scoring import (
 from .store import Store
 
 HTML_TYPES = {"text/html", "application/xhtml+xml", ""}
-
-# A page carrying at least this many same-host article-shaped links is a
-# listing worth following even when the scorer sees no text body (shell).
-MIN_ARTICLE_LINK_SIGNAL = 5
 
 # Raw bodies below this size are mostly redirect stubs and empty shells whose
 # digests collide across unrelated hosts; they never mark a page duplicate.
@@ -244,7 +241,10 @@ class AsyncCrawler:
                         owners[url] = source.id
 
             due = []
-            for source_id, last_attempt in self.store.last_seed_attempts(owners).items():
+            attempts = self.store.last_seed_attempts(owners)
+            pending = self.store.pending_listing_attempts(set(attempts))
+            for source_id, last_attempt in attempts.items():
+                last_attempt = min(last_attempt, pending.get(source_id, last_attempt))
                 interval = (
                     DISCOVERY_CRAWL_INTERVAL_SECONDS
                     if eligible_sources[source_id].discovery_only
@@ -481,6 +481,7 @@ class AsyncCrawler:
             if (
                 row["depth"] > 0
                 and saved
+                and saved["page_kind"] not in {"news_listing", "feed"}
                 and int(saved["value_score"] or 0) < self.options.min_value_score
             ):
                 self.store.mark_filtered(
@@ -501,7 +502,11 @@ class AsyncCrawler:
             priority = int(row["priority"] or 0)
             if self.options.news_first:
                 priority = url_priority(
-                    row["url"], source_id, row["discovered_from"] or "", published_at
+                    row["url"],
+                    source_id,
+                    row["discovered_from"] or "",
+                    published_at,
+                    page_kind=saved["page_kind"] if saved else "",
                 )
                 # Seed URLs are given a fair turn before the legacy backlog.
                 if row["depth"] == 0 and not row["discovered_from"]:
@@ -704,6 +709,7 @@ class AsyncCrawler:
             has_article=page.article is not None,
             published_at=page.article.published_at if page.article else "",
             link_count=len(page.links),
+            article_links=page.links,
             document_link_count=document_link_count,
             duplicate=bool(duplicate_of),
         )
