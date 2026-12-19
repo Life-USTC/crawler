@@ -60,4 +60,5 @@ jobs:
           uv sync --locked --no-install-project --no-dev --offline
           uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps dist/*.whl
           cd "$RUNNER_TEMP"
+          "$UV_PROJECT_ENVIRONMENT/bin/ustc-r2-images" --help
           "$UV_PROJECT_ENVIRONMENT/bin/ustc-crawler" db-upgrade --db "archive 100%.sqlite"

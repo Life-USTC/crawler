@@ -7,11 +7,13 @@ requires-python = ">=3.13"
 dependencies = [
   "alembic>=1.16.0",
   "beautifulsoup4>=4.15.0",
+  "boto3>=1.36",
   "defusedxml>=0.7.1",
   "httpx>=0.28.1",
   "markdown-it-py>=4.0.0",
   "markdownify>=1.0.0",
   "pydantic>=2.12.0",
+  "pyjwt>=2.10",
   "pyyaml>=6.0.3",
   "sqlalchemy>=2.0.43",
 ]
@@ -20,6 +22,7 @@ dependencies = [
 browser = ["patchright>=1.58.2"]
 
 [project.scripts]
+ustc-r2-images = "ustc_crawler.sync.r2_images:main"
 ustc-crawler = "ustc_crawler.cli:main"
 
 [project.urls]

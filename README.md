@@ -256,6 +256,29 @@ GitHub Actions 使用锁定依赖执行相同检查。
 
 ### 公告图片归档
 
+生产环境由独立的 `ustc-r2-images` 定时任务直传 R2。文章同步保持
+`USTC_CRAWLER_PREWARM_IMAGES=0`，不再同时执行旧的服务端补抓。在已审核的提交上运行
+`uv sync --locked --no-dev`，定时任务使用该环境的 `ustc-r2-images` 命令。
+将桶级读写凭据保存在仓库外、权限为 0600 的 JSON 文件中。字段为 `account`、`bucket`、
+`access_key`、`secret`。桶名为 `life-ustc-publications`。每次运行签发只允许对
+`publications/images/url-sha256/` 执行 HeadObject 和 PutObject 的短期会话。
+
+```bash
+ustc-r2-images --data-dir data --credentials "$HOME/.config/life-ustc/crawler-r2.json" --limit 60 --budget 210
+```
+
+仅在生产爬虫数据目录使用。首次运行从已确认的新闻和通知事件建立图片索引，可能耗时较长。
+按原始 URL 的 SHA-256 定位对象，先查 R2，再使用校验过的本地文件或从已登记的公开主机下载。
+只允许同主机重定向。检查栅格格式与 10 MiB 上限，条件写入保留已有对象。
+上传中断的文件暂存于 `data/r2-spool`，下次成功确认后删除。
+`data/image-archive.sqlite` 记录进度、重试、源站冷却和最近 30 天的统计事件。
+单张源站失败退避后重试，R2 错误会使本次任务失败，均不阻塞文章同步。
+保留未命中时的公开读取回源，直至历史缺图核对完成。
+
+#### 兼容旧版的服务端归档命令
+
+回滚前先停用直传定时任务并等待本轮结束。保留归档进度和暂存文件，避免两个任务同时写入。
+
 服务端提供图片归档接口后，在现有定时同步任务的环境中设置
 `USTC_CRAWLER_PREWARM_IMAGES=60`，或者调用 `sync --prewarm-images 60`。公告同步
 完成后会从最近七日已确认同步的登记中尝试归档最多 60 张图。优先上传本地文件，缺少
