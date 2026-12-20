@@ -79,6 +79,10 @@ class ScoringTests(unittest.TestCase):
             )
         )
 
+    def test_document_suffix_rejects_encoded_non_space_tails(self) -> None:
+        for path in ("a.pdf%20more", "a.pdf%20/page", "a.pdf%2520", "a.pdf%2F", "?file=a.pdf%20"):
+            self.assertFalse(document_asset_url("https://example.ustc.edu.cn/" + path), path)
+
     def test_video_player_asset_is_a_document_asset(self) -> None:
         self.assertTrue(
             document_asset_url("https://bwc.ustc.edu.cn/_upload/article/videos/anti-fraud.mp4")

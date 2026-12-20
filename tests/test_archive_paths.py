@@ -234,6 +234,24 @@ def test_reindex_tracks_shared_downloads_and_replaces_removed_links(make_store):
         assert len(session.scalars(select(SyncOutbox)).all()) == 3
 
 
+def test_reindex_preserves_encoded_spaces_in_download_urls(make_store):
+    store = make_store()
+    url = "https://news.example.test/slides.PPTX%20%20?download=1"
+    page = extract_page(URL, HTML.replace(DOCUMENT, url), "text/html", "news")
+    store.save_page(page, "news", 1)
+    body = b"PK\x03\x04[Content_Types].xmlppt/presentation.xml"
+    store.save_asset(url=url, source_url=URL, body=body, mime_type="application/octet-stream")
+    assert store.reindex_extractions(page_urls={URL})["enqueued"] == 1
+    assert set(store.asset_paths_for_article(URL)) == {url}
+    with store.database.session_factory() as session:
+        row = session.scalars(select(SyncOutbox)).one()
+    item = next(o for o in json.loads(row.payload_json)["objects"] if o["kind"] == "asset")
+    assert item["sourceUrl"] == url
+    assert item["filename"] == f"{hashlib.sha256(body).hexdigest()}.pptx"
+    assert item["contentType"].endswith("presentationml.presentation")
+    assert sync_backfill(store) == {"scanned": 1, "enqueued": 0, "errors": 0}
+
+
 def test_reindex_keeps_discovery_only_articles_local(make_store, make_source_config):
     store = make_store(make_source_config(discovery_only=True))
     page = extract_page(URL, HTML, "text/html", "news")

@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from .archive_paths import archive_file, archive_path
 from .canonicalize import (
+    asset_path_for_suffix,
     host_matches,
     looks_like_asset,
     looks_like_binary,
@@ -843,7 +844,7 @@ class Store:
         if body and not error:
             extension = (
                 mimetypes.guess_extension(mime_type.split(";", 1)[0])
-                or Path(urlsplit(url).path).suffix.lower()
+                or Path(asset_path_for_suffix(urlsplit(url).path)).suffix.lower()
                 or ".bin"
             )
             extension = extension if len(extension) <= 8 else ".bin"

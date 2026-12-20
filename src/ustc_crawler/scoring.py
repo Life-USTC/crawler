@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlsplit
 
-from .canonicalize import is_xml_media_type, looks_like_uploaded_html_attachment
+from .canonicalize import (
+    asset_path_for_suffix,
+    is_xml_media_type,
+    looks_like_uploaded_html_attachment,
+)
 from .extract import _looks_like_article_url, parse_date
 
 NEWS_RE = re.compile(
@@ -418,7 +422,7 @@ def document_asset_url(url: str) -> bool:
 
     parts = urlsplit(url)
     path = parts.path.lower()
-    if DOCUMENT_RE.search(path):
+    if DOCUMENT_RE.search(asset_path_for_suffix(path)):
         return True
     # University CMS download handlers often hide the real extension behind
     # an id-only endpoint.  These query keys are stable public attachment

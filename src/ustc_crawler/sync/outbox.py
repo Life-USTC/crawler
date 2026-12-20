@@ -14,7 +14,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ..archive_paths import blob_key
-from ..canonicalize import DOCUMENT_HEADER_BYTES, looks_like_document_error
+from ..canonicalize import DOCUMENT_HEADER_BYTES, asset_path_for_suffix, looks_like_document_error
 from ..db.engine import Database
 from ..db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ..db.uow import transaction
@@ -143,7 +143,7 @@ def _document_label(path: Path, source_url: str, content_type: str, head: bytes)
         and head.startswith(b"PK\x03\x04")
         and b"[Content_Types].xml" in head
     ):
-        suffix = Path(urlsplit(source_url).path).suffix.lower()
+        suffix = Path(asset_path_for_suffix(urlsplit(source_url).path)).suffix.lower()
         part = _OFFICE_PARTS.get(suffix)
         if part and part[0] in head:
             mime = "application/vnd.openxmlformats-officedocument." + part[1]

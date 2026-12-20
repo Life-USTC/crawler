@@ -70,6 +70,7 @@ def test_office_downloads_and_redirects_reach_the_article_instead_of_feed_parsin
         ROOT + "guide.docx": (office + "wordprocessingml.document", b"PK\x03\x04word/"),
         ROOT + "schedule.xlsx": (office + "spreadsheetml.sheet", b"PK\x03\x04xl/"),
         ROOT + "slides.pptx": (office + "presentationml.presentation", b"PK\x03\x04ppt/"),
+        ROOT + "deck.ppt%20": ("application/vnd.ms-powerpoint", b"\xd0\xcf\x11\xe0legacy"),
         ROOT + "guide.pdf": ("application/xml", b"%PDF-guide"),
     }
     redirects = {
