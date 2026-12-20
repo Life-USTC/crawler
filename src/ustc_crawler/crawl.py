@@ -855,16 +855,15 @@ class AsyncCrawler:
                 try:
                     source = self.store.source_descriptor(article.source_id)
                     if not source.discovery_only:
-                        if snapshot.missing_assets or not pending[article.url].issubset(
-                            snapshot.asset_paths
-                        ):
+                        assets = snapshot.assets_for_sync()
+                        if not pending[article.url].issubset(assets):
                             raise FileNotFoundError("downloaded attachment missing from archive")
                         _, inserted = outbox.enqueue_article_with_status(
                             article,
                             self.store.data_dir,
                             source=source,
                             run_id=self.sync_run_id,
-                            asset_paths=snapshot.asset_paths,
+                            asset_paths=assets,
                         )
                         created += int(inserted)
                     # Clearing after the immutable insert is safe across crashes.

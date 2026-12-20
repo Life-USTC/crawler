@@ -187,6 +187,11 @@ class ArticleSyncSnapshot:
     asset_paths: dict[str, tuple[str, str]]
     missing_assets: bool = False
 
+    def assets_for_sync(self) -> dict[str, tuple[str, str]]:
+        if self.missing_assets:
+            raise FileNotFoundError("downloaded attachment missing from archive")
+        return self.asset_paths
+
 
 class Store:
     def __init__(self, db_path: str | Path, data_dir: str | Path | None = None) -> None:
@@ -1074,16 +1079,14 @@ class Store:
         article.publication_type = publication_type
         article.classifier_version = CLASSIFIER_VERSION
         if document_urls is None:
-            asset_paths = self.asset_paths_for_article(article.url, article.source_page_url)
+            asset_paths = self.asset_paths_for_article(
+                article.url, article.source_page_url, require_complete=True
+            )
         else:
             # A document may already have been fetched for another page.
             with self.database.session_factory() as session:
                 downloaded = downloaded_documents(session, document_urls)
-            asset_paths = self._asset_paths(downloaded)
-            if len(asset_paths) != len(downloaded):
-                # A new visit must not erase a pending refresh or supersede
-                # a complete revision when an archived file is unavailable.
-                raise FileNotFoundError("downloaded attachment missing from archive")
+            asset_paths = self._asset_paths(downloaded, require_complete=True)
         local_objects = spool_article_objects(
             article,
             self.data_dir,
@@ -1131,7 +1134,9 @@ class Store:
         source = self.source_descriptor(article.source_id)
         if source.discovery_only:
             return None
-        asset_paths = self.asset_paths_for_article(article.url, article.source_page_url)
+        asset_paths = self.asset_paths_for_article(
+            article.url, article.source_page_url, require_complete=True
+        )
         return IngestionOutbox(self.database).enqueue_article(
             article,
             self.data_dir,
@@ -1170,6 +1175,8 @@ class Store:
         self,
         article_url: str,
         source_page_url: str = "",
+        *,
+        require_complete: bool = False,
     ) -> dict[str, tuple[str, str]]:
         """Return only downloaded linked assets for one article snapshot."""
 
@@ -1180,14 +1187,19 @@ class Store:
                 select(Article.document_link_count).where(Article.url == article_url)
             )
             rows = article_assets(session, article_url, source_page_url, tracked)
-        return self._asset_paths(rows)
+        return self._asset_paths(rows, require_complete=require_complete)
 
-    def _asset_paths(self, rows: Iterable[PublicAsset]) -> dict[str, tuple[str, str]]:
-        return {
+    def _asset_paths(
+        self, rows: list[PublicAsset], *, require_complete: bool = False
+    ) -> dict[str, tuple[str, str]]:
+        paths = {
             row.url: (str(path), row.mime_type or "application/octet-stream")
             for row in rows
             if (path := archive_file(self.data_dir, row.local_path, "assets"))
         }
+        if require_complete and len(paths) != len(rows):
+            raise FileNotFoundError("downloaded attachment missing from archive")
+        return paths
 
     def sync_article_page(
         self,
@@ -1390,7 +1402,7 @@ class Store:
                         article,
                         self.data_dir,
                         source=source,
-                        asset_paths=snapshot.asset_paths,
+                        asset_paths=snapshot.assets_for_sync(),
                     )
                     enqueued += 1
                 except (OSError, ValueError, KeyError) as exc:
@@ -2298,7 +2310,7 @@ class Store:
         if limit < 0:
             raise ValueError("reindex limit must not be negative")
         from .crawl import MIN_DEDUP_BODY_TEXT_CHARS, _decode
-        from .extract import extract_page
+        from .extract import article_document_urls, extract_page
         from .scoring import document_asset_url, score_page
 
         scanned = 0
@@ -2318,6 +2330,9 @@ class Store:
         pending_removals: set[str] = set()
         saved_urls: set[str] = set()
         max_reindex_bytes = 8 * 1024 * 1024
+        discovery_sources = {
+            row["id"] for row in self._core.execute("SELECT id FROM sources WHERE discovery_only=1")
+        }
         source_hosts = {
             str(row["id"]): (
                 json.loads(row["allowed_hosts"] or "[]"),
@@ -2528,6 +2543,7 @@ class Store:
                     content_duplicates += 1
                 else:
                     content_keeper[content_key] = article.url
+            documents = {target for target in page.links if document_asset_url(target)}
             result = score_page(
                 url=row["url"],
                 final_url=row["final_url"] or row["url"],
@@ -2540,7 +2556,7 @@ class Store:
                 published_at=article.published_at if article else "",
                 link_count=len(page.links),
                 article_links=page.links,
-                document_link_count=sum(1 for target in page.links if document_asset_url(target)),
+                document_link_count=len(documents),
                 duplicate=bool(duplicate_of),
             )
             self._core.execute(
@@ -2571,10 +2587,6 @@ class Store:
                 self.save_article_hint(target, published_at, row["url"])
             keys = {row["url"], row["final_url"], row["canonical_url"]}
             if article and result.value_score >= 16 and not duplicate_of:
-                # Reindexing can change the article's image list. Remove old
-                # relationships first so exports do not retain stale images.
-                for key in filter(None, keys):
-                    self._core.execute("DELETE FROM article_media WHERE article_url=?", (key,))
                 hint = ""
                 for key in filter(None, keys):
                     hint = self.article_hint(key)
@@ -2582,7 +2594,14 @@ class Store:
                         break
                 if hint and not article.published_at:
                     article.published_at = hint
-                self.save_article(article)
+                links = article_document_urls(article, documents, page_html=html)
+                self.save_article_and_enqueue_for_sync(article, document_urls=links)
+                if article.source_id not in discovery_sources:
+                    enqueued += 1
+                # Keep the previous relationships if the new snapshot could
+                # not be saved, e.g. because a downloaded file disappeared.
+                for key in filter(None, keys):
+                    self._core.execute("DELETE FROM article_media WHERE article_url=?", (key,))
                 # Reindexing is intentionally offline.  Reattach any image
                 # URLs that were already downloaded instead of silently
                 # dropping the article_media relationships when the old
@@ -2610,10 +2629,6 @@ class Store:
                         ),
                     )
                 self._core.commit()
-                # Release the Core connection before the ORM-backed enqueue
-                # helper obtains the source descriptor.
-                if self.enqueue_article_for_sync(article) is not None:
-                    enqueued += 1
                 articles += 1
                 saved_urls.add(article.url)
                 # Retire the stale rows this page replaces (e.g. the http
