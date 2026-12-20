@@ -61,6 +61,7 @@ _VSB_PDF_IMAGE = re.compile(
 )
 
 IMAGE_PROXY_PREFIX = "/api/publications/images/"
+_LOCAL_IMAGE = re.compile(rf"^{IMAGE_PROXY_PREFIX}[0-9a-f]{{64}}$")
 _IMAGE_ALT_CONVERTER = MarkdownConverter(escape_misc=True)
 
 
@@ -99,7 +100,25 @@ class _ArticleConverter(MarkdownConverter):
         # markdownify inserts alt attributes directly into a Markdown label.
         # Escape their literal text so brackets/backslashes cannot introduce
         # nested images or close the label around the registered source URL.
-        el["alt"] = _IMAGE_ALT_CONVERTER.escape(el.get("alt") or "", parent_tags)
+        alt = _IMAGE_ALT_CONVERTER.escape(el.get("alt") or "", parent_tags)
+        # markdownify normally substitutes alt text for every image inside
+        # a cell, even through nested paragraphs and links. Only opt in for
+        # local images. Keep headings and code outside this case unchanged.
+        if (
+            parent_tags & {"td", "th"}
+            and "_noformat" not in parent_tags
+            and _LOCAL_IMAGE.fullmatch(src)
+            and src[len(IMAGE_PROXY_PREFIX) :] in self.options["image_sources"]
+        ):
+            parent_tags = parent_tags - {"_inline"}
+            # A literal label such as 文本框:l would start a Markdown directive.
+            alt = re.sub(r":(?=[a-zA-Z])", r"\\:", re.sub(r"[\r\n]+", " ", alt))
+            # The base converter escapes quotes in titles, but an unescaped
+            # pipe would terminate the cell.
+            if el.get("title"):
+                title = re.sub(r"[\r\n]+", " ", el["title"])
+                el["title"] = title.replace("\\", "\\\\").replace("|", r"\|")
+        el["alt"] = alt
         return super().convert_img(el, text, parent_tags)
 
 
@@ -249,6 +268,25 @@ def _absolutize_images(
                 image.decompose()
         elif strict_image_sources and image_sources is not None:
             image.decompose()
+
+
+def _prepare_image_tables(soup: BeautifulSoup) -> None:
+    """Keep image cells out of code fences and indented code blocks."""
+    for table in soup.find_all("table"):
+        if not table.find("img", src=_LOCAL_IMAGE):
+            continue
+        for block in table.find_all("pre"):
+            if (
+                not block.get_text(strip=True)
+                and block.find("img", src=_LOCAL_IMAGE)
+                and not block.find("code")
+            ):
+                block.unwrap()
+        # markdownify indents definition bodies and every list level. Some
+        # older publications nest li directly in li without a list between.
+        for wrapper in table.find_parents(["dd", "li"]):
+            if wrapper.name == "dd" or wrapper.parent.name == "li":
+                wrapper.name = "div"
 
 
 def _strip_paragraph_layout_whitespace(soup: BeautifulSoup) -> None:
@@ -460,6 +498,10 @@ def html_to_markdown(
             strict_image_sources=strict_image_sources,
         )
         _absolutize_links(soup, base_url)
-    md = _ArticleConverter(heading_style="ATX", bullets="-").convert_soup(soup)
+        if image_sources:
+            _prepare_image_tables(soup)
+    md = _ArticleConverter(
+        heading_style="ATX", bullets="-", image_sources=image_sources or {}
+    ).convert_soup(soup)
     md = re.sub(r"[ \t]+\n", "\n", md)
     return re.sub(r"\n{3,}", "\n\n", md).strip()
