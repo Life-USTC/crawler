@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from .archive_paths import archive_file, archive_path
 from .canonicalize import (
     asset_path_for_suffix,
+    download_media_type,
     host_matches,
     looks_like_asset,
     looks_like_binary,
@@ -844,6 +845,7 @@ class Store:
             error = "document download returned an HTML error page"
         status = "error" if error else "ok"
         if body and not error:
+            mime_type = download_media_type(url, mime_type, body)
             extension = (
                 mimetypes.guess_extension(mime_type.split(";", 1)[0])
                 or Path(asset_path_for_suffix(urlsplit(url).path)).suffix.lower()

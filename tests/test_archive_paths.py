@@ -2,7 +2,9 @@ import hashlib
 import json
 import sqlite3
 from contextlib import chdir, closing
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from sqlalchemy import select
@@ -86,6 +88,78 @@ def test_office_document_label_survives_archive_move(
         assert obj["filename"] == f"{hashlib.sha256(body).hexdigest()}.{suffix}"
         assert obj["sourceUrl"] == url
         assert (moved / path.relative_to(original)).read_bytes() == body
+
+
+def _package(*members):
+    stream = BytesIO()
+    with ZipFile(stream, "w") as package:
+        # Office packages do not require the content type map to come first.
+        package.writestr("media/padding", b"x" * 8192)
+        for name in members:
+            package.writestr(name, b"<xml/>")
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("suffix", "part", "declared", "expected"),
+    [
+        ("docx", "word/document.xml", "application/msword", "wordprocessingml.document"),
+        ("xlsx", "xl/workbook.xml", "application/vnd.ms-excel", "spreadsheetml.sheet"),
+        (
+            "pptx",
+            "ppt/presentation.xml",
+            "application/vnd.ms-powerpoint",
+            "presentationml.presentation",
+        ),
+        ("docx", "word/document.xml", "application/octet-stream", "wordprocessingml.document"),
+    ],
+)
+def test_download_uses_office_directory_before_writing_the_archive(
+    tmp_path, make_source_config, suffix, part, declared, expected
+):
+    root = tmp_path / "original"
+    moved = tmp_path / "moved"
+    url = f"https://news.example.test/file.{suffix.upper()}%20?download=1"
+    article = extract_page(URL, HTML.replace(DOCUMENT, url), source_id="news").article
+    body = _package(part, "[Content_Types].xml")
+    with closing(Store(root / "crawler.sqlite", root)) as store:
+        store.add_source(make_source_config())
+        path = store.save_asset(
+            url=url, source_url=URL, body=body, mime_type=declared + "; charset=utf-8"
+        )
+        assert path.suffix == "." + suffix
+        store.save_article_and_enqueue_for_sync(article, document_urls={url})
+    root.rename(moved)
+    with closing(Store(moved / "crawler.sqlite", moved)) as store:
+        assert sync_backfill(store) == {"scanned": 1, "enqueued": 0, "errors": 0}
+        with store.database.session_factory() as session:
+            row = session.scalars(select(SyncOutbox)).one()
+        obj = next(o for o in json.loads(row.payload_json)["objects"] if o["kind"] == "asset")
+        assert obj["sourceUrl"] == url and obj["filename"] == path.name
+        assert obj["contentType"] == "application/vnd.openxmlformats-officedocument." + expected
+        assert obj["sha256"] == hashlib.sha256(body).hexdigest()
+        assert (moved / path.relative_to(root)).read_bytes() == body
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
+        b"PK\x03\x04[Content_Types].xmlword/document.xml",
+        _package("word/document.xml"),
+        _package("[Content_Types].xml", "word/settings.xml"),
+        _package("[Content_Types].xml", "xl/workbook.xml"),
+        _package("[Content_Types].xml", "word/document.xml", "xl/workbook.xml"),
+        _package("[Content_Types].xml", "word/document.xml")[:200],
+    ],
+    ids=["binary", "fake-prefix", "no-map", "no-main", "wrong-main", "mixed", "truncated"],
+)
+def test_unconfirmed_office_download_keeps_its_label(make_store, body):
+    store = make_store()
+    url = "https://news.example.test/guide.docx"
+    path = store.save_asset(url=url, source_url=URL, body=body, mime_type="application/msword")
+    assert path.suffix == ".doc"
+    assert store.asset_paths_for_article(URL)[url] == (str(path), "application/msword")
 
 
 def test_video_labeled_as_pdf_needs_a_recognizable_mp4_header(tmp_path):
