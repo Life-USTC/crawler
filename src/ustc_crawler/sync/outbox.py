@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from datetime import date, datetime
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
@@ -128,6 +129,36 @@ def _content_type(value: str) -> str:
     return value.split(";", 1)[0].strip().lower()
 
 
+_OFFICE_PARTS = {
+    ".docx": (b"word/", "wordprocessingml.document"),
+    ".xlsx": (b"xl/", "spreadsheetml.sheet"),
+    ".pptx": (b"ppt/", "presentationml.presentation"),
+}
+
+
+def _document_label(path: Path, source_url: str, content_type: str, head: bytes) -> tuple[str, str]:
+    """Correct known bad download labels without renaming content-addressed files."""
+    if (
+        content_type in {"text/plain", "application/octet-stream"}
+        and head.startswith(b"PK\x03\x04")
+        and b"[Content_Types].xml" in head
+    ):
+        suffix = Path(urlsplit(source_url).path).suffix.lower()
+        part = _OFFICE_PARTS.get(suffix)
+        if part and part[0] in head:
+            mime = "application/vnd.openxmlformats-officedocument." + part[1]
+            return path.with_suffix(suffix).name, mime
+    # Some CMS migrations copied an MP4 into an explicitly PDF-labeled path.
+    # An ftyp box alone can also indicate an image or audio container.
+    if content_type == "application/pdf" and head[4:12] == b"ftypisom":
+        box_size = int.from_bytes(head[:4], "big")
+        if 20 <= box_size <= len(head) and any(
+            head[i : i + 4] == b"avc1" for i in range(16, box_size - 3, 4)
+        ):
+            return path.with_suffix(".mp4").name, "video/mp4"
+    return path.name, content_type
+
+
 def spool_bytes(
     data_dir: str | Path,
     body: bytes,
@@ -176,6 +207,7 @@ def spool_file(
     *,
     kind: ObjectKind,
     content_type: str,
+    source_url: str | None = None,
     sort_order: int | None = None,
     alt_text: str | None = None,
 ) -> LocalObjectManifest:
@@ -189,11 +221,17 @@ def spool_file(
         raise _DocumentErrorPage("archived document is an HTML error page")
     if size > MAX_OBJECT_SIZE:
         raise ValueError(f"object exceeds server limit of {MAX_OBJECT_SIZE} bytes")
+    mime = _content_type(content_type)
+    filename = None
+    if kind == "asset" and source_url:
+        filename, mime = _document_label(target, source_url, mime, head)
     return LocalObjectManifest(
         kind=kind,
         sha256=digest,
         size=size,
-        contentType=_content_type(content_type),
+        contentType=mime,
+        filename=filename[:500] if filename else None,
+        sourceUrl=source_url,
         sortOrder=sort_order,
         altText=alt_text,
         local_path=str(target),
@@ -251,18 +289,13 @@ def spool_article_objects(
         if not path.is_file():
             continue
         try:
-            file = spool_file(path, kind="asset", content_type=content_type)
+            manifest = spool_file(
+                path, kind="asset", content_type=content_type, source_url=asset_url
+            )
         except _DocumentErrorPage:
             # Legacy archives may contain HTTP 200 error pages. Other
             # documents on the same article are still valid.
             continue
-        manifest = LocalObjectManifest.model_validate(
-            {
-                **file.model_dump(),
-                "filename": path.name[:500],
-                "source_url": asset_url,
-            }
-        )
         if manifest.sha256 not in seen_assets:
             if len(objects) >= MAX_PUBLICATION_OBJECTS:
                 raise ValueError(f"publication exceeds limit of {MAX_PUBLICATION_OBJECTS} objects")

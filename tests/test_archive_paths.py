@@ -14,7 +14,7 @@ from ustc_crawler.store import Store
 from ustc_crawler.sync.backfill import sync_backfill
 from ustc_crawler.sync.client import ImmutableObjectChangedError, IngestionSyncClient
 from ustc_crawler.sync.image_archive import local_images
-from ustc_crawler.sync.outbox import IngestionOutbox
+from ustc_crawler.sync.outbox import IngestionOutbox, spool_article_objects
 from ustc_crawler.sync.r2_images import cached
 from ustc_crawler.web import DashboardStore
 
@@ -54,6 +54,57 @@ def moved_archive(tmp_path, make_source_config, request):
         asset.write_bytes(b"old root")
         with closing(Store(moved / "crawler.sqlite", moved)) as store:
             yield store, moved / relative_asset
+
+
+@pytest.mark.parametrize(
+    ("suffix", "part", "declared", "expected"),
+    [
+        ("docx", b"word/", "text/plain", "wordprocessingml.document"),
+        ("xlsx", b"xl/", "text/plain; charset=utf-8", "spreadsheetml.sheet"),
+        ("pptx", b"ppt/", "application/octet-stream", "presentationml.presentation"),
+    ],
+)
+def test_office_document_label_survives_archive_move(
+    tmp_path, make_source_config, suffix, part, declared, expected
+):
+    original = tmp_path / "first"
+    moved = tmp_path / "renamed"
+    url = f"https://news.example.test/notice.{suffix}?download=1"
+    body = b"PK\x03\x04[Content_Types].xml" + part + b"document.xml"
+    article = extract_page(URL, HTML.replace(DOCUMENT, url), source_id="news").article
+    with closing(Store(original / "crawler.sqlite", original)) as store:
+        store.add_source(make_source_config())
+        path = store.save_asset(url=url, source_url=URL, body=body, mime_type=declared)
+        store.save_article_and_enqueue_for_sync(article, document_urls={url})
+    original.rename(moved)
+    with closing(Store(moved / "crawler.sqlite", moved)) as store:
+        assert sync_backfill(store) == {"scanned": 1, "enqueued": 0, "errors": 0}
+        with store.database.session_factory() as session:
+            row = session.scalars(select(SyncOutbox)).one()
+        obj = next(o for o in json.loads(row.payload_json)["objects"] if o["kind"] == "asset")
+        assert obj["contentType"] == "application/vnd.openxmlformats-officedocument." + expected
+        assert obj["filename"] == f"{hashlib.sha256(body).hexdigest()}.{suffix}"
+        assert obj["sourceUrl"] == url
+        assert (moved / path.relative_to(original)).read_bytes() == body
+
+
+def test_video_labeled_as_pdf_needs_a_recognizable_mp4_header(tmp_path):
+    article = extract_page(URL, HTML, source_id="news").article
+    path = tmp_path / "report.pdf"
+
+    def document(body, url=DOCUMENT, mime="application/pdf"):
+        path.write_bytes(body)
+        objects = spool_article_objects(article, tmp_path, asset_paths={url: (path, mime)})
+        return next(o for o in objects if o.kind == "asset")
+
+    movie = document(b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41")
+    assert (movie.filename, movie.content_type) == ("report.mp4", "video/mp4")
+    assert movie.source_url == DOCUMENT
+    for body in (PDF, b"\x00\x00\x00\x20ftypheic", b"%PDF-ftypisom avc1", b"\0\0\0 ftypisom"):
+        obj = document(body)
+        assert (obj.filename, obj.content_type) == ("report.pdf", "application/pdf")
+    unknown = document(b"PK\x03\x04[Content_Types].xmlxl/", DOCUMENT + ".docx", "text/plain")
+    assert (unknown.filename, unknown.content_type) == ("report.pdf", "text/plain")
 
 
 def test_backfill_and_replay_after_move_preserve_immutable_manifests(moved_archive):
