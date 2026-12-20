@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlsplit
 
 from .canonicalize import (
-    asset_path_for_suffix,
+    document_asset_url,
     is_xml_media_type,
     looks_like_uploaded_html_attachment,
 )
@@ -43,11 +43,6 @@ AUTH_RE = re.compile(
 NAV_RE = re.compile(
     r"(?:search|query|stats?|statistics|gradebook|submission|calendar|dashboard|"
     r"notification|logout|登录|搜索|查询|统计|成绩|提交记录|日历|仪表盘)",
-    re.IGNORECASE,
-)
-DOCUMENT_RE = re.compile(
-    r"\.(?:pdf|docx?|pptx?|ppsx?|xlsx?|csv|odt|ods|odp|rtf|wps|et|dps|caj|epub|tex|txt|md|pages|numbers|key|"
-    r"mp4|webm|mov|mkv|avi|mp3|m4a|wav|ogg)(?:$|[?#])",
     re.IGNORECASE,
 )
 
@@ -416,21 +411,3 @@ def article_link_count(page_url: str, links: Iterable[str]) -> int:
         for link in set(links)
         if (urlsplit(link).hostname or "").lower() == host and _looks_like_article_url(link)
     )
-
-
-def document_asset_url(url: str) -> bool:
-    """Whether an asset URL is worth downloading as a document."""
-
-    parts = urlsplit(url)
-    path = parts.path.lower()
-    if DOCUMENT_RE.search(asset_path_for_suffix(path)):
-        return True
-    # University CMS download handlers often hide the real extension behind
-    # an id-only endpoint.  These query keys are stable public attachment
-    # markers, unlike session/token parameters filtered elsewhere.
-    if path.endswith(("/download", "/download/", "/download.jsp", "/download.aspx")):
-        query = parts.query.lower()
-        return any(
-            key in query for key in ("attachment", "fileid", "wbfileid", "urltype", "download")
-        )
-    return False
