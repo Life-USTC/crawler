@@ -615,6 +615,116 @@ def test_refresh_of_old_article_respects_limits(make_store, make_source_config, 
     assert not store.pending()
 
 
+def test_webplus_titles_follow_the_verified_file_across_attachment_refresh(
+    make_store, make_source_config
+):
+    store = make_store()
+    base = ROOT + "_upload/article/files/"
+    guide, group, alias = (base + name for name in ("a.pdf", "b.pdf", "c.pdf"))
+    body = """
+        <a href="/_upload/article/files/a.pdf" sudyfile-attr="{'title':'课程指南.pdf'}"></a>
+        <a href="/_upload/article/files/b.pdf" sudyfile-attr="{'title':'2503(1).pdf'}">2503(1).pdf</a>
+        <a href="/_upload/article/files/c.pdf">下载</a>"""
+    html = _html("秋季学期课表", []).replace("</article>", body + "</article>")
+    article = extract_page(URL, html, "text/html", "news").article
+    links = article_document_urls(article, {guide, group, alias})
+    assert links == {guide, group, alias}
+    assert "课程指南" not in article.body_markdown
+    original = article.body_markdown
+    store.save_article_and_enqueue_for_sync(article, document_urls=links)
+    for url, data in ((alias, b"%PDF-guide"), (group, b"%PDF-group"), (guide, b"%PDF-guide")):
+        path = store.save_asset(
+            url=url,
+            source_url=URL,
+            body=data,
+            mime_type="application/pdf",
+            refresh_publications=True,
+        )
+        assert path.stem == hashlib.sha256(data).hexdigest()
+    assert _resume(store, make_source_config(seed_urls=[]))["attachment_updates"] == 1
+    item = _batch(store, "named").items[0]
+    assert {o.source_url: o.filename for o in item.objects if o.kind == "asset"} == {
+        guide: "课程指南.pdf",
+        group: "秋季学期课表 - 2503(1).pdf",
+    }
+    assert item.raw_metadata["attachmentAliases"] == {
+        alias: hashlib.sha256(b"%PDF-guide").hexdigest()
+    }
+    IngestionOutbox(store.database).mark_batch("named", status="acked")
+    store.save_article_and_enqueue_for_sync(article, document_urls=links)
+    assert _batch(store, "again") is None
+    assert store.enqueue_article_for_sync(article) == IngestionOutbox.event_id(item)
+    assert article.body_markdown == original
+
+
+def test_webplus_metadata_cannot_choose_the_extension_or_overwrite_a_local_name(tmp_path):
+    urls = [ROOT + f"_upload/article/files/{i}.docx" for i in range(3)]
+    links = "".join(
+        f"""<a href="{url}" sudyfile-attr="{{'title':'课程申请表.docx'}}"></a>""" for url in urls
+    )
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", links + "</article>"), "text/html", "news"
+    ).article
+    paths = {}
+    for url, suffix in zip(urls, (".doc", ".xls", ".docx"), strict=True):
+        data = url.encode()
+        stem = "自定义标题" if suffix == ".docx" else hashlib.sha256(data).hexdigest()
+        path = tmp_path / (stem + suffix)
+        path.write_bytes(data)
+        paths[url] = (path, "application/octet-stream")
+    files = {
+        o.source_url: o
+        for o in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if o.kind == "asset"
+    }
+    assert files[urls[0]].filename == "课程申请表.doc"
+    assert files[urls[1]].filename == paths[urls[1]][0].name
+    assert files[urls[2]].filename == "自定义标题.docx"
+    assert all(f.local_path == str(paths[url][0]) for url, f in files.items())
+
+
+def test_webplus_fallback_ignores_ambiguous_unsafe_or_unrelated_names(tmp_path):
+    base = ROOT + "_upload/article/files/"
+    paths = {}
+    anchors = []
+    for index, (name, label) in enumerate(
+        [
+            ("../其他.pdf", ""),
+            ("表格.exe.pdf", ""),
+            ("隐藏\u202e.pdf", ""),
+            ("错配.xlsx", ""),
+            ("附件1.pdf", ""),
+            ("旧文件名.pdf", "正式课程说明.pdf"),
+            ("CON.pdf", ""),
+            ("202303.pdf", ""),
+            ("原稿.pdf", ""),
+            ("修订版.pdf", ""),
+        ]
+    ):
+        url = base + f"{index}.pdf"
+        # The last two URLs point at the same archived bytes.
+        data = f"%PDF-{min(index, 8)}".encode()
+        path = tmp_path / (hashlib.sha256(data).hexdigest() + ".pdf")
+        path.write_bytes(data)
+        paths[url] = (path, "application/pdf")
+        anchors.append(f"""<a href="{url}" sudyfile-attr="{{'title':'{name}'}}">{label}</a>""")
+    # A title on an unrelated URL with an identical basename cannot be borrowed.
+    anchors.append(
+        """<a href="https://other.example.test/0.pdf" sudyfile-attr="{'title':'说明.pdf'}"></a>"""
+    )
+    article = extract_page(
+        URL,
+        _html(urls=[]).replace("</article>", "".join(anchors) + "</article>"),
+        "text/html",
+        "news",
+    ).article
+    files = [
+        o for o in spool_article_objects(article, tmp_path, asset_paths=paths) if o.kind == "asset"
+    ]
+    assert len(files) == 9
+    assert all(f.filename == f.sha256 + ".pdf" for f in files)
+
+
 def test_same_document_keeps_all_public_urls_with_one_upload(make_store, make_source_config):
     store = make_store()
     first, different = DOCUMENTS
