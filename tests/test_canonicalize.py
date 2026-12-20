@@ -22,6 +22,8 @@ class CanonicalizeTests(unittest.TestCase):
 
     def test_assets(self) -> None:
         self.assertTrue(looks_like_asset("https://a.ustc.edu.cn/a.pdf"))
+        self.assertTrue(looks_like_asset("https://a.ustc.edu.cn/a.ppt%20%20?download=1"))
+        self.assertFalse(looks_like_asset("https://a.ustc.edu.cn/a.pdf%20.html"))
         self.assertFalse(looks_like_asset("https://a.ustc.edu.cn/article/1"))
 
     def test_ustc_uploaded_html_attachment_is_an_asset(self) -> None:

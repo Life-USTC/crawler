@@ -154,8 +154,15 @@ def looks_like_uploaded_html_attachment(url: str) -> bool:
     return "/_upload/article/files/" in path and path.endswith((".htm", ".html"))
 
 
+def asset_path_for_suffix(path: str) -> str:
+    """Ignore trailing encoded spaces only when checking a file extension."""
+    if path.endswith("%20"):
+        return re.sub(r"(?:%20)+\Z", "", path)
+    return path
+
+
 def looks_like_asset(url: str) -> bool:
-    path = urlsplit(url).path.lower()
+    path = asset_path_for_suffix(urlsplit(url).path).lower()
     return looks_like_uploaded_html_attachment(url) or any(
         path.endswith(ext) for ext in ASSET_EXTENSIONS
     )
