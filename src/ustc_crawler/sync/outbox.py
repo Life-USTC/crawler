@@ -355,6 +355,27 @@ class IngestionOutbox:
     ) -> str:
         """Insert one immutable revision event and return its stable event id."""
 
+        return self.enqueue_publication_in_session_with_status(
+            session,
+            publication,
+            source=source,
+            local_objects=local_objects,
+            run_id=run_id,
+            created_at=created_at,
+        )[0]
+
+    def enqueue_publication_in_session_with_status(
+        self,
+        session: Session,
+        publication: PublicationItem,
+        *,
+        source: PublicationSourceDescriptor,
+        local_objects: Iterable[LocalObjectManifest] = (),
+        run_id: str | None = None,
+        created_at: str | None = None,
+    ) -> tuple[str, bool]:
+        """Return the event id and whether the caller's transaction added it."""
+
         if source.id != publication.source_id:
             raise ValueError("source descriptor does not match publication sourceId")
         self._ensure_ingestion_source(source)
@@ -403,7 +424,7 @@ class IngestionOutbox:
                 or existing.source_json != source_json
             ):
                 raise ValueError(f"immutable outbox event changed: {event_id}")
-            return event_id
+            return event_id, False
         session.add(
             SyncOutbox(
                 event_id=event_id,
@@ -420,7 +441,7 @@ class IngestionOutbox:
                 updated_at=now,
             )
         )
-        return event_id
+        return event_id, True
 
     def enqueue_publication(
         self,
@@ -450,11 +471,8 @@ class IngestionOutbox:
     ) -> tuple[str, bool]:
         """Insert an event and report whether this call created its row."""
 
-        self._ensure_ingestion_source(source)
         with transaction(self.database) as session:
-            event_id = self.event_id(publication)
-            created = session.get(SyncOutbox, event_id) is None
-            event_id = self.enqueue_publication_in_session(
+            return self.enqueue_publication_in_session_with_status(
                 session,
                 publication,
                 source=source,
@@ -462,7 +480,6 @@ class IngestionOutbox:
                 run_id=run_id,
                 created_at=created_at,
             )
-            return event_id, created
 
     def delete_unbatched_discovery_only_events(self) -> int:
         """Delete legacy discovery-only events that were never batched.

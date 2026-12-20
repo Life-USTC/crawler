@@ -436,7 +436,9 @@ def test_failed_event_insert_rolls_back_article_and_links_together(make_store):
     store = make_store()
     article = extract_page(URL, _html(), "text/html", "news").article
     with patch.object(
-        IngestionOutbox, "enqueue_publication_in_session", side_effect=ValueError("invalid")
+        IngestionOutbox,
+        "enqueue_publication_in_session_with_status",
+        side_effect=ValueError("invalid"),
     ):
         with pytest.raises(ValueError, match="invalid"):
             store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))

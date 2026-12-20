@@ -223,10 +223,10 @@ def test_reindex_tracks_shared_downloads_and_replaces_removed_links(make_store):
     assert not store.linked_document(old) and store.linked_document(DOCUMENT)
     assert not store.pending_article_assets()
     assert sync_backfill(store) == {"scanned": 1, "enqueued": 0, "errors": 0}
-    store.reindex_extractions(page_urls={URL})
+    assert store.reindex_extractions(page_urls={URL})["enqueued"] == 0
     page = extract_page(URL, HTML.replace(DOCUMENT, "about.htm"), "text/html", "news")
     store.save_page(page, "news", 1)
-    store.reindex_extractions(page_urls={URL})
+    assert store.reindex_extractions(page_urls={URL})["enqueued"] == 1
     assert not store.linked_document(DOCUMENT)
     assert not store.asset_paths_for_article(URL)
     assert not store.sync_article_snapshot_page()[0].asset_paths
@@ -252,6 +252,29 @@ def test_reindex_preserves_encoded_spaces_in_download_urls(make_store):
     assert sync_backfill(store) == {"scanned": 1, "enqueued": 0, "errors": 0}
 
 
+@pytest.mark.parametrize("repair", ["reindex_extractions", "rebuild_markdown"])
+def test_offline_repairs_count_only_new_article_events(make_store, repair):
+    store = make_store()
+    page = extract_page(URL, HTML, "text/html", "news")
+    store.save_page(page, "news", 1)
+    store.save_article(page.article)
+    store.save_asset(url=DOCUMENT, source_url=URL, body=PDF, mime_type="application/pdf")
+    run = getattr(store, repair)
+    assert run()["enqueued"] == 1
+    assert run()["enqueued"] == 0
+    outbox = IngestionOutbox(store.database)
+    batch = outbox.build_batch(
+        run_id="run", batch_id="original", producer_version="test", observed_at="2026-12-20"
+    )
+    assert len(batch.items) == 1
+    outbox.mark_batch("original", status="acked")
+    result = run()
+    assert result["scanned"] == 1 and result["enqueued"] == 0
+    assert not result.get("errors")
+    with store.database.session_factory() as session:
+        assert session.scalars(select(SyncOutbox)).one().status == "acked"
+
+
 def test_reindex_keeps_discovery_only_articles_local(make_store, make_source_config):
     store = make_store(make_source_config(discovery_only=True))
     page = extract_page(URL, HTML, "text/html", "news")
@@ -260,6 +283,7 @@ def test_reindex_keeps_discovery_only_articles_local(make_store, make_source_con
     result = store.reindex_extractions(page_urls={URL})
     assert result["articles"] == 1 and result["enqueued"] == 0
     assert store.article_exists(URL)
+    assert store.rebuild_markdown()["enqueued"] == 0
     with store.database.session_factory() as session:
         assert not session.scalars(select(SyncOutbox)).all()
 

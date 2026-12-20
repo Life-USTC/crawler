@@ -135,7 +135,8 @@ uv run ustc-crawler rebuild-markdown \
 需要重新分类或抽取正文时，使用 `reindex` 应用完整解析规则。它按实际重建的文章 URL
 直接入队，页面游标只用于重建。已经按新规则抓取的文章，以及已重建但未入队的文章，
 可以运行 `sync-backfill` 补充同步。该命令有独立的 `--after-url` 和 `--limit`，
-同样按文章 URL 排序。
+同样按文章 URL 排序。这三个命令的 `enqueued` 只统计本次新建的文章版本事件。
+复用待发送或已确认的版本不会增加计数。
 
 ```bash
 uv run ustc-crawler sync-backfill \
