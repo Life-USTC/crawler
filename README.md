@@ -192,6 +192,8 @@ uv run ustc-crawler sync \
 Word、Excel 和 PowerPoint 的 Office Open XML 文件按附件归档。RSS、Atom 和站点地图
 仍用于发现页面，XHTML 页面按网页解析。校内下载链接跳转到无扩展名的处理程序时，
 可识别的二进制文档仍以文章中的原始链接关联。
+文档下载和平台单个对象的上限均为 32 MiB。超限会记录 `body_size_limit`，
+下载到的片段不会作为附件投递。普通网页仍使用 30 MiB 上限。
 
 部分下载地址在拒绝访问或登录过期时仍会返回 HTTP 200 和文档类型。抓取会把可识别的
 HTML 错误页或登录表单记为 `document_error_page`。预览和新建同步事件会跳过旧归档中

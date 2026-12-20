@@ -31,6 +31,7 @@ MAX_PUBLICATION_OBJECTS = 200
 MAX_PUBLICATION_BATCH_ITEMS = 100
 MAX_PUBLICATION_BATCH_SOURCES = 500
 MAX_OBJECT_PLAN_OBJECTS = 100
+MAX_OBJECT_SIZE = 32 * 1024 * 1024
 MAX_PUBLICATION_TITLE_LENGTH = 1_000
 MAX_PUBLICATION_AUTHOR_LENGTH = 500
 MAX_PUBLICATION_CATEGORY_LENGTH = 500
@@ -244,7 +245,7 @@ class ObjectManifest(ProtocolModel):
 
     kind: ObjectKind
     sha256: Sha256
-    size: int = Field(ge=0, le=32 * 1024 * 1024)
+    size: int = Field(ge=0, le=MAX_OBJECT_SIZE)
     content_type: ContentType = Field(alias="contentType")
     sort_order: int | None = Field(default=None, alias="sortOrder", ge=0, le=10_000)
     alt_text: TrimmedOptionalText = Field(default=None, alias="altText", max_length=1_000)
