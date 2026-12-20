@@ -184,6 +184,13 @@ class ExtractTests(unittest.TestCase):
             ("hospital", "中国科学技术大学医院", "欢迎报名"),
             ("hospital", "中国科学技术大学医院义诊", "中国科学技术大学医院义诊"),
             ("unit-env-ustc-edu-cn", "学校描述", "欢迎报名"),
+            ("unit-www-nsrl-ustc-edu-cn", "国家同步辐射实验室", "欢迎报名"),
+            (
+                "unit-www-nsrl-ustc-edu-cn",
+                "国家同步辐射实验室开放日",
+                "国家同步辐射实验室开放日",
+            ),
+            ("news", "国家同步辐射实验室", "国家同步辐射实验室"),
             ("unit-sz-ustc-edu-cn", "中国科学技术大学,苏州高等研究院,", "欢迎报名"),
             ("supercomputing", "国科学技术大学", "欢迎报名"),
             ("supercomputing", "中国科学技术大学", "中国科学技术大学"),
