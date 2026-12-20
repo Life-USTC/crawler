@@ -12,6 +12,93 @@ from ustc_crawler.markdown import (
 
 
 class HtmlToMarkdownTests(unittest.TestCase):
+    def test_table_image_needs_a_registered_source_and_keeps_literal_alt(self) -> None:
+        url = "https://example.ustc.edu.cn/photo.jpg"
+        local = local_image_url(url)
+        cell = '<table><tr><td><img src="{}" alt="文本框:l"></td></tr></table>'
+        self.assertNotIn(local, html_to_markdown(cell.format(local)))
+        md = html_to_markdown(
+            cell.format(url),
+            base_url=url,
+            image_sources={image_source_hash(url): url},
+        )
+        self.assertIn(rf"![文本框\:l]({local})", md)
+
+    def test_image_tables_do_not_turn_into_code_in_layout_wrappers(self) -> None:
+        url = "https://example.ustc.edu.cn/photo.jpg"
+        local = local_image_url(url)
+        table = '<table><tr><td><pre> <img src="/photo.jpg"> </pre></td></tr></table>'
+        for block in (
+            f"<dl><dt>相册</dt><dd>说明{table}作者</dd></dl>",
+            f"<ul><li>相册<li>说明<li>作者{table}</li></li></li></ul>",
+        ):
+            with self.subTest(block=block):
+                md = html_to_markdown(
+                    block,
+                    base_url=url,
+                    image_sources={image_source_hash(url): url},
+                    strict_image_sources=True,
+                )
+                self.assertIn(f"![]({local})", md)
+                self.assertNotIn("~~~", md)
+                self.assertNotIn("```", md)
+                self.assertNotRegex(md, r"(?m)^    +\|")
+                for label in ("相册", "说明", "作者"):
+                    self.assertIn(label, md)
+
+    def test_table_code_stays_code(self) -> None:
+        url = "https://example.ustc.edu.cn/photo.jpg"
+        md = html_to_markdown(
+            '<table><tr><td><pre>example <img src="/photo.jpg" alt="示例"></pre>'
+            "</td><td><code>value</code></td></tr></table>",
+            base_url=url,
+            image_sources={image_source_hash(url): url},
+            strict_image_sources=True,
+        )
+        self.assertIn("example 示例", md)
+        self.assertNotIn("/api/publications/images/", md)
+
+    def test_table_images_use_the_registered_source_in_place(self) -> None:
+        base = "https://example.ustc.edu.cn/news/1"
+        url = "https://example.ustc.edu.cn/hall.jpg"
+        local = local_image_url(url)
+        md = html_to_markdown(
+            '<table><tr><th><img src="/hall.jpg" alt="场馆"></th><th>介绍</th></tr>'
+            '<tr><td><p><a href="/visit"><span><img data-src="/hall.jpg" '
+            'alt="东|西" title="一|二"></span></a></p></td><td>预约</td></tr>'
+            '<tr><td><img src="/private.jpg" alt="未登记"><img src="data:,abc"></td>'
+            '<td><img src="/hall.jpg"></td></tr></table>',
+            base_url=base,
+            image_sources={image_source_hash(url): url},
+            strict_image_sources=True,
+        )
+        self.assertEqual(
+            md.splitlines(),
+            [
+                f"| ![场馆]({local}) | 介绍 |",
+                "| --- | --- |",
+                f'| [![东\\|西]({local} "一\\|二")](https://example.ustc.edu.cn/visit) | 预约 |',
+                f"|  | ![]({local}) |",
+            ],
+        )
+
+    def test_table_image_labels_cannot_add_columns_or_new_rows(self) -> None:
+        url = "https://example.ustc.edu.cn/hall.jpg"
+        md = html_to_markdown(
+            '<h2>非表格<img src="/hall.jpg" alt="标题"></h2>'
+            '<table><tr><td><img src="/hall.jpg" alt="a]&#10;| [b" '
+            'title="说明&#10;| &quot;图&quot;"></td><td>右栏</td></tr></table>',
+            base_url=url,
+            image_sources={image_source_hash(url): url},
+            strict_image_sources=True,
+        )
+        self.assertEqual(md.count("!["), 1)
+        self.assertIn("## 非表格标题", md)
+        self.assertEqual(
+            md.splitlines()[-1],
+            rf'| ![a\] \| \[b]({local_image_url(url)} "说明 \| \"图\"") | 右栏 |',
+        )
+
     def test_news_form_in_layout_tables_keeps_paragraphs_and_files(self) -> None:
         html = (
             '<table><tbody><tr><td><form name="_newscontent_fromname">'
