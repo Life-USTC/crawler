@@ -837,6 +837,62 @@ def test_template_documents_outside_extracted_text_exclude_navigation():
     assert article_document_urls(article, set(DOCUMENTS), page_html=original) == {guide}
 
 
+@pytest.mark.parametrize("marker", ['class="wp_articlecontent"', 'id="wp_articlecontent"'])
+def test_article_card_footer_keeps_named_forms_in_the_publication(make_store, marker):
+    store = make_store()
+    guide, schedule = DOCUMENTS
+    unrelated = ROOT + "other.pdf"
+    html = (
+        _html(urls=[])
+        .replace("</h1>", f"</h1><div {marker}>")
+        .replace(
+            "</article>",
+            f"""<div class="card-footer text-muted"><ul>
+        <li><a href="/schedule.pdf">参观日程.pdf</a></li>
+        <li><a href="/guide.pdf">报名指南.pdf</a></li>
+        </ul></div>
+        <aside><div class="card-footer"><a href="{unrelated}">热门下载</a></div></aside>
+        <div class="card-footer"><a href="/index.htm">网站导航</a></div>
+        <footer><a href="{unrelated}">站点下载</a></footer></div></article>""",
+        )
+    )
+    page = extract_page(URL, html, "text/html", "news")
+    assert page.article
+    assert [link for link in page.links if link in DOCUMENTS] == [schedule, guide]
+    markdown = page.article.body_markdown
+    assert markdown.index(f"[参观日程.pdf]({schedule})") < markdown.index(
+        f"[报名指南.pdf]({guide})"
+    )
+    assert all(label not in markdown for label in ("网站导航", "热门下载", "站点下载"))
+    links = article_document_urls(page.article, set(page.links), page_html=html)
+    assert links == set(DOCUMENTS)
+    for url in DOCUMENTS:
+        _save(store, url)
+    store.save_page(page, "news", 1)
+    previous = extract_page(URL, _html(urls=[]), "text/html", "news")
+    store.save_article_and_enqueue_for_sync(previous.article, document_urls=set())
+    assert store.reindex_extractions(page_urls={URL})["enqueued"] == 1
+    assert set(store.asset_paths_for_article(URL)) == links
+    assert store.reindex_extractions(page_urls={URL})["enqueued"] == 0
+    item = _batch(store, "forms").items[0]
+    assert {o.source_url for o in item.objects if o.kind == "asset"} == set(DOCUMENTS)
+
+
+def test_card_footers_outside_the_article_do_not_enter_the_body():
+    guide, other = DOCUMENTS
+    html = _html(urls=[]).replace(
+        "</article>",
+        f"""<div class="card-footer"><a href="{guide}">友情链接</a></div>
+        <div class="recent-posts"><div class="card-footer">
+        <a href="{other}">推荐阅读</a></div></div></article>""",
+    )
+    page = extract_page(URL, html, "text/html", "news")
+    assert page.article
+    assert not article_document_urls(page.article, set(page.links), page_html=html)
+    assert "友情链接" not in page.article.body_text
+    assert "推荐阅读" not in page.article.body_text
+
+
 def test_recrawl_with_missing_archive_preserves_pending_refresh(make_store):
     store = make_store()
     article = extract_page(URL, _html(), "text/html", "news").article

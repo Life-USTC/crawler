@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
 
 from .adapters import adapter_for
-from .canonicalize import normalize_url
+from .canonicalize import document_asset_url, normalize_url
 from .markdown import html_to_markdown, image_source_hash, image_source_urls
 from .models import ArticleDocument, ImageRef, PageDocument
 
@@ -1159,7 +1159,24 @@ def _content_root(soup: BeautifulSoup) -> Tag:
     return soup.body or soup
 
 
-def _clean_root(root: Tag) -> None:
+def _article_attachment_footer(node: Tag, base_url: str) -> bool:
+    # Some WebPlus articles put the application forms in a Bootstrap card
+    # footer directly inside the article. The generic footer rule removes
+    # them from both the Markdown and the subsequent link discovery pass.
+    parent = node.parent
+    if node.name != "div" or "card-footer" not in node.get("class", []) or not parent:
+        return False
+    if parent.get("id") != "wp_articlecontent" and "wp_articlecontent" not in parent.get(
+        "class", []
+    ):
+        return False
+    return any(
+        document_asset_url(normalize_url(str(anchor["href"]), base_url))
+        for anchor in node.find_all("a", href=True)
+    )
+
+
+def _clean_root(root: Tag, base_url: str) -> None:
     for node in reversed(root.find_all(True)):
         if _is_hidden(node):
             node.decompose()
@@ -1210,7 +1227,7 @@ def _clean_root(root: Tag) -> None:
         ):
             node.decompose()
     for node in reversed(root.find_all(True)):
-        if _is_shell_container(node):
+        if _is_shell_container(node) and not _article_attachment_footer(node, base_url):
             node.decompose()
 
 
@@ -1504,7 +1521,7 @@ def extract_page(
         or _category_from_breadcrumbs(soup, source_id=source_id, title=title)
         or _first_non_generic_section_heading(soup, title)
     )
-    _clean_root(root)
+    _clean_root(root, url)
     _remove_repeated_title(root, title)
     if not title:
         # Some legacy USTC templates leave the title element and detail h1 as

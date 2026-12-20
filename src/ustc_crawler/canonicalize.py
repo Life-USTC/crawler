@@ -200,6 +200,31 @@ def download_media_type(url: str, declared: str, body: bytes) -> str:
     return "application/vnd.openxmlformats-officedocument." + subtype
 
 
+DOCUMENT_RE = re.compile(
+    r"\.(?:pdf|docx?|pptx?|ppsx?|xlsx?|csv|odt|ods|odp|rtf|wps|et|dps|caj|epub|tex|txt|md|pages|numbers|key|"
+    r"mp4|webm|mov|mkv|avi|mp3|m4a|wav|ogg)(?:$|[?#])",
+    re.IGNORECASE,
+)
+
+
+def document_asset_url(url: str) -> bool:
+    """Whether an asset URL is worth downloading as a document."""
+
+    parts = urlsplit(url)
+    path = parts.path.lower()
+    if DOCUMENT_RE.search(asset_path_for_suffix(path)):
+        return True
+    # University CMS download handlers often hide the real extension behind
+    # an id-only endpoint.  These query keys are stable public attachment
+    # markers, unlike session/token parameters filtered elsewhere.
+    if path.endswith(("/download", "/download/", "/download.jsp", "/download.aspx")):
+        query = parts.query.lower()
+        return any(
+            key in query for key in ("attachment", "fileid", "wbfileid", "urltype", "download")
+        )
+    return False
+
+
 def looks_like_asset(url: str) -> bool:
     path = asset_path_for_suffix(urlsplit(url).path).lower()
     return looks_like_uploaded_html_attachment(url) or any(
