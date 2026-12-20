@@ -19,6 +19,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from .archive_paths import archive_file, archive_path
 from .canonicalize import host_matches, looks_like_asset, looks_like_binary, normalize_url
 from .db import ALEMBIC_HEAD, Database, upgrade_database
 from .db.core import CoreConnection, RowMapping
@@ -382,7 +383,9 @@ class Store:
                 "url": row.url,
                 "article_url": row.article_url or "",
                 "source_page_url": row.source_page_url or "",
-                "local_path": row.local_path or "",
+                "local_path": str(archive_path(self.data_dir, row.local_path))
+                if row.local_path
+                else "",
                 "status": row.status,
                 "size": row.size,
             }
@@ -1076,11 +1079,11 @@ class Store:
             ).all()
             return {
                 str(row.url): (
-                    str(row.local_path),
+                    str(path),
                     str(row.mime_type or "application/octet-stream"),
                 )
                 for row in rows
-                if row.local_path and Path(row.local_path).is_file()
+                if (path := archive_file(self.data_dir, row.local_path, "media"))
             }
 
     def asset_paths_for_article(
@@ -1094,19 +1097,29 @@ class Store:
         if not source_urls:
             return {}
         with self.database.session_factory() as session:
-            rows = session.scalars(
+            rows = self._public_assets(session, source_urls)
+        return self._asset_paths(rows)
+
+    @staticmethod
+    def _public_assets(session: Session, source_urls: set[str]) -> list[Asset]:
+        return list(
+            session.scalars(
                 select(Asset)
-                .where(Asset.source_url.in_(source_urls), Asset.status == "ok")
-                .order_by(Asset.url)
-            ).all()
-            return {
-                str(row.url): (
-                    str(row.local_path),
-                    str(row.mime_type or "application/octet-stream"),
+                .where(
+                    Asset.source_url.in_(source_urls),
+                    Asset.status == "ok",
+                    Asset.access_mode == "public",
                 )
-                for row in rows
-                if row.local_path and Path(row.local_path).is_file()
-            }
+                .order_by(Asset.url)
+            )
+        )
+
+    def _asset_paths(self, rows: Iterable[Asset]) -> dict[str, tuple[str, str]]:
+        return {
+            row.url: (str(path), row.mime_type or "application/octet-stream")
+            for row in rows
+            if (path := archive_file(self.data_dir, row.local_path, "assets"))
+        }
 
     def sync_article_page(
         self,
@@ -1156,16 +1169,7 @@ class Store:
             source_urls = {
                 url for row in rows for url in (row.url, row.source_page_url or row.url) if url
             }
-            asset_rows = []
-            if source_urls:
-                asset_rows = session.scalars(
-                    select(Asset)
-                    .where(Asset.source_url.in_(source_urls), Asset.status == "ok")
-                    .order_by(Asset.url)
-                ).all()
-
-            # Copy all scalar fields while the session is alive, then close it
-            # before checking local files in the maps below.
+            asset_rows = self._public_assets(session, source_urls)
             article_values = [
                 {
                     "url": row.url,
@@ -1187,19 +1191,11 @@ class Store:
                 }
                 for row in rows
             ]
-            asset_values = [
-                {
-                    "url": asset.url,
-                    "source_url": asset.source_url,
-                    "local_path": asset.local_path,
-                    "mime_type": asset.mime_type,
-                }
-                for asset in asset_rows
-            ]
 
-        assets_by_source: dict[str, list[dict[str, Any]]] = {}
-        for asset in asset_values:
-            assets_by_source.setdefault(str(asset["source_url"]), []).append(asset)
+        # Resolve files only after releasing the database connection.
+        assets_by_source: dict[str, list[Asset]] = {}
+        for asset in asset_rows:
+            assets_by_source.setdefault(asset.source_url, []).append(asset)
 
         result: list[ArticleSyncSnapshot] = []
         for values in article_values:
@@ -1237,17 +1233,11 @@ class Store:
                 publication_type=values["publication_type"],
                 classifier_version=values["classifier_version"],
             )
-            asset_paths: dict[str, tuple[str, str]] = {}
-            for source_url in dict.fromkeys((article_url, source_page_url)):
-                for asset in assets_by_source.get(source_url, ()):
-                    if not asset["local_path"]:
-                        continue
-                    path = Path(str(asset["local_path"]))
-                    if path.is_file():
-                        asset_paths[str(asset["url"])] = (
-                            str(path),
-                            str(asset["mime_type"] or "application/octet-stream"),
-                        )
+            asset_paths = self._asset_paths(
+                asset
+                for source_url in dict.fromkeys((article_url, source_page_url))
+                for asset in assets_by_source.get(source_url, ())
+            )
 
             result.append(
                 ArticleSyncSnapshot(
@@ -2126,7 +2116,7 @@ class Store:
         scanned = 0
         saved = 0
         for row in self._core.execute(
-            """SELECT url,final_url,discovered_from,raw_path,content_type,access_mode,value_score,score_reasons
+            """SELECT url,final_url,discovered_from,raw_path,sha256,content_type,access_mode,value_score,score_reasons
                FROM pages WHERE status=200 AND raw_path IS NOT NULL AND raw_path != ''"""
         ).fetchall():
             target = row["final_url"] or row["url"]
@@ -2135,16 +2125,14 @@ class Store:
                 ("text/html", "application/xhtml", "text/xml", "application/xml", "application/rss")
             ):
                 continue
-            path = Path(row["raw_path"])
-            if not path.exists():
-                candidate = self.db_path.parent / path
-                if candidate.exists():
-                    path = candidate
-            if not path.exists():
+            path = archive_file(self.data_dir, row["raw_path"], "pages")
+            if path is None:
                 continue
             try:
                 body = path.read_bytes()
             except OSError:
+                continue
+            if row["sha256"] and sha256_bytes(body) != row["sha256"]:
                 continue
             scanned += 1
             try:
@@ -2373,16 +2361,15 @@ class Store:
             content_type = (row["content_type"] or "").lower()
             if content_type and "html" not in content_type and "xhtml" not in content_type:
                 continue
-            raw_path = Path(row["raw_path"])
-            if not raw_path.exists():
-                candidate = self.db_path.parent / raw_path
-                if candidate.exists():
-                    raw_path = candidate
-            if not raw_path.exists():
+            raw_path = archive_file(self.data_dir, row["raw_path"], "pages")
+            if raw_path is None:
                 continue
             scanned += 1
             try:
                 body = raw_path.read_bytes()
+                digest = sha256_bytes(body)
+                if row["sha256"] and digest != row["sha256"]:
+                    continue
                 if looks_like_asset(row["final_url"] or row["url"]) or looks_like_binary(body):
                     document_url = row["final_url"] or row["url"]
                     document_title = Path(urlsplit(document_url).path).name or "document"
@@ -2437,7 +2424,7 @@ class Store:
                 )
             except (OSError, UnicodeError):
                 continue
-            duplicate_of = duplicate_first.get(sha256_bytes(body))
+            duplicate_of = duplicate_first.get(digest)
             if duplicate_of == row["url"]:
                 duplicate_of = None
             article = page.article

@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from ..archive_paths import archive_path
 from ..models import sanitize_text
 from .client import _server_base
 
@@ -65,7 +66,6 @@ def local_images(
 ) -> dict[str, LocalImage]:
     """Load local images in recency order, or for a server-ordered inventory scan."""
     data_dir = data_dir.resolve()
-    path_base = data_dir.parent
     sql = """
         SELECT m.url, m.local_path, m.size, m.sha256, lower(trim(m.mime_type))
         FROM media m
@@ -114,7 +114,7 @@ def local_images(
                         for key, image in local_images(db, data_dir, source).items()
                         if previous.get(key, ("", 0))[0] not in completed
                     }
-            path = path_base / raw_path
+            path = archive_path(data_dir, raw_path)
             images[digest] = LocalImage(path, size, sha256, content_type, data_dir)
     return images
 

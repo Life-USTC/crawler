@@ -23,6 +23,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from .. import __version__
+from ..archive_paths import archive_path
 from ..db.models import Article, SyncBatch, SyncBatchItem, SyncRun
 from .backfill import sync_backfill
 from .models import (
@@ -785,27 +786,11 @@ class IngestionSyncClient:
         ):
             raise SyncProtocolError("object_upload_identity_mismatch")
 
-    def _object_path(self, local_path: str) -> Path:
-        path = Path(local_path)
-        if path.is_absolute():
-            return path
-        parts = path.parts
-        # Legacy manifests store cwd-relative paths that include the data dir
-        # prefix (e.g. "data/sync-objects/..."); strip it and anchor at this
-        # client's data dir so sync works from any working directory.
-        if parts[-5:-2] == (self.data_dir.name, "sync-objects", "sha256"):
-            # A nested --data-dir such as work/archive also appears in the
-            # manifest. Anchor the spool exactly once, even after changing cwd.
-            path = Path(*parts[-4:])
-        elif parts and parts[0] == self.data_dir.name:
-            path = Path(*parts[1:])
-        return self.data_dir / path
-
     def _object_bytes(self, entry: BatchObject, *, batch_id: str) -> bytes:
         self._raise_if_stopping()
         manifest = entry.manifest
         try:
-            body = self._object_path(manifest.local_path).read_bytes()
+            body = archive_path(self.data_dir, manifest.local_path).read_bytes()
         except OSError:
             return self._archived_object_bytes(entry, batch_id=batch_id)
         if len(body) != manifest.size or hashlib.sha256(body).hexdigest() != manifest.sha256:

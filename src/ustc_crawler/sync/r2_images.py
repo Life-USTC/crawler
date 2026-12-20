@@ -23,6 +23,7 @@ import jwt
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from ..archive_paths import archive_path
 from ..http import USER_AGENT
 from .image_archive import HASH, MAX_BYTES, RASTER_TYPES, LocalImage, _origin_retry_at
 
@@ -280,7 +281,7 @@ def cached(crawler, root, url):
         "SELECT local_path,size,sha256 FROM media WHERE url=? AND status='ok'", (url,)
     ).fetchone()
     if row and row[0] and row[1] and 0 < row[1] <= MAX_BYTES and row[2]:
-        return LocalImage(root.parent / row[0], row[1], row[2], "", root).verified_body()
+        return LocalImage(archive_path(root, row[0]), row[1], row[2], "", root).verified_body()
     return None
 
 
