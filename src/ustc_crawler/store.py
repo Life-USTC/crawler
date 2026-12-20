@@ -618,7 +618,9 @@ class Store:
         return self._core.execute(
             # Within a priority, visit seeds first, then untouched and least
             # recently fetched links so repeated small runs rotate listings.
-            f"""SELECT * FROM frontier WHERE {" AND ".join(clauses)}
+            f"""SELECT frontier.*, EXISTS(
+                    SELECT 1 FROM article_assets WHERE asset_url=frontier.url
+                ) AS linked_document FROM frontier WHERE {" AND ".join(clauses)}
                 ORDER BY priority DESC, depth=0 DESC, fetched_at, depth, discovered_at{limit_sql}""",
             params,
         ).fetchall()
