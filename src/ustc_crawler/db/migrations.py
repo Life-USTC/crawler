@@ -10,7 +10,7 @@ from alembic import command
 
 from .engine import Database
 
-ALEMBIC_HEAD = "0009_article_duplicate_index"
+ALEMBIC_HEAD = "0010_article_assets"
 
 
 def _config(database_path: Path) -> Config:

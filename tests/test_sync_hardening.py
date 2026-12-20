@@ -228,7 +228,7 @@ class PoisonPillTests(SyncHardeningTestCase):
             root = Path(temp)
             store = self._store(root)
             try:
-                # The poison event sorts first (oldest created_at).
+                # The newer healthy item fits before the oversized event is inspected.
                 store.enqueue_article_for_sync(self._article(1, body_size=64 * 1024))
                 store.enqueue_article_for_sync(self._article(2))
                 outbox = IngestionOutbox(store.database)

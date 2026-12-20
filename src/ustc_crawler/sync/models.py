@@ -136,7 +136,9 @@ def _json_value(value: Any) -> Any:
     return sanitize_json_value(value)
 
 
-def normalize_publication_timestamp(value: str | date | datetime) -> str:
+def normalize_publication_timestamp(
+    value: str | date | datetime, *, observation: bool = False
+) -> str:
     """Normalize USTC date text to an Asia/Shanghai ISO timestamp.
 
     The crawler database intentionally retains source text.  The server
@@ -163,7 +165,12 @@ def normalize_publication_timestamp(value: str | date | datetime) -> str:
         parsed = parsed.replace(tzinfo=SHANGHAI)
     else:
         parsed = parsed.astimezone(SHANGHAI)
-    return parsed.isoformat(timespec="seconds")
+    # The server orders revisions by observedAt, then by hash. Preserve the
+    # millisecond part of observations while leaving source dates and old
+    # whole-second batches byte-for-byte replayable.
+    return parsed.isoformat(
+        timespec="milliseconds" if observation and parsed.microsecond >= 1000 else "seconds"
+    )
 
 
 def _wire_timestamp(value: str | date | datetime | None) -> str | None:
@@ -222,7 +229,7 @@ def _validate_optional_urls(values: list[str] | None) -> list[str] | None:
 
 
 def _normalize_required_timestamp(value: str) -> str:
-    return normalize_publication_timestamp(value)
+    return normalize_publication_timestamp(value, observation=True)
 
 
 def _normalize_optional_timestamp(value: str | None) -> str | None:
@@ -712,7 +719,7 @@ def build_publication(
         sourceId=values["sourceId"],
         canonicalUrl=values["canonicalUrl"],
         revisionHash=revision_hash,
-        observedAt=normalize_publication_timestamp(observation),
+        observedAt=normalize_publication_timestamp(observation, observation=True),
         publicationType=values["publicationType"],
         title=values["title"],
         author=values["author"],

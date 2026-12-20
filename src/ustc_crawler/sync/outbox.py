@@ -324,7 +324,9 @@ class IngestionOutbox:
         )
         source_json = _wire_json(source)
         event_id = self.event_id(publication)
-        now = created_at or datetime.now().astimezone().isoformat(timespec="seconds")
+        # Several revisions can be observed within a second as documents arrive.
+        # Keep the stored ordering and tie-breaker for already claimed batches.
+        now = created_at or datetime.now().astimezone().isoformat(timespec="microseconds")
         if run_id is not None and session.get(SyncRun, run_id) is None:
             raise ValueError(f"sync run does not exist: {run_id}")
         existing = session.get(SyncOutbox, event_id)
@@ -853,7 +855,14 @@ class IngestionOutbox:
                         if previous is None:
                             next_size += 1 + len(_wire_json(source).encode("utf-8"))
                     if next_size > max_payload_bytes:
-                        if not rows:
+                        # A healthy item can now sort before an oversized one
+                        # in the same second. Retire the latter only when it
+                        # cannot fit even as the sole item in a fresh batch.
+                        if (
+                            not rows
+                            or len(assemble([publication], [source]).payload_bytes())
+                            > max_payload_bytes
+                        ):
                             candidate.status = "failed"
                             candidate.last_error = "event_too_large"
                             candidate.updated_at = (
