@@ -12,6 +12,71 @@ from ustc_crawler.markdown import (
 
 
 class HtmlToMarkdownTests(unittest.TestCase):
+    def test_news_form_in_layout_tables_keeps_paragraphs_and_files(self) -> None:
+        html = (
+            '<table><tbody><tr><td><form name="_newscontent_fromname">'
+            '<table><tr><td><p>各有关单位：</p><p>请参阅<a href="/form.pdf">申请表</a>。</p>'
+            '<p><img src="/map.jpg"></p></td></tr></table>'
+            "</form></td></tr><tr><td><br></td></tr></tbody></table>"
+        )
+        base = "https://kyb.ustc.edu.cn/news/1.htm"
+        src = "https://kyb.ustc.edu.cn/map.jpg"
+        self.assertEqual(image_source_urls(html, base_url=base), (src,))
+        md = html_to_markdown(
+            html,
+            base_url=base,
+            image_sources={image_source_hash(src): src},
+            strict_image_sources=True,
+        )
+        self.assertEqual(
+            md,
+            "各有关单位：\n\n请参阅[申请表](https://kyb.ustc.edu.cn/form.pdf)。"
+            f"\n\n![]({local_image_url(src)})",
+        )
+
+    def test_news_form_preserves_data_table_and_continuation_outside_vsb_content(self) -> None:
+        html = (
+            '<form name="_newscontent_fromname"><div class="date">昨天</div>'
+            '<div id="vsb_content_2"><div class="v_news_content"><p>课表</p>'
+            "<table><tr><th>课程</th><th>地点</th></tr><tr><td>化学</td><td>教室</td></tr>"
+            '</table></div></div><p class="Custom_UnionStyle">下周开课</p>'
+            '<p><a href="/next">下一篇</a></p></form>'
+        )
+        md = html_to_markdown(html)
+        self.assertIn("课表", md)
+        self.assertIn("| 课程 | 地点 |", md)
+        self.assertIn("| 化学 | 教室 |", md)
+        self.assertIn("下周开课", md)
+        self.assertNotIn("昨天", md)
+        self.assertNotIn("下一篇", md)
+
+    def test_empty_news_section_and_interactive_forms_stay_out(self) -> None:
+        for form in (
+            '<form name="_newscontent_fromname"><div class="v_news_content"></div>'
+            '<p><a href="/prev">上一篇</a></p></form>',
+            '<form name="_newscontent_fromname" action="/login"><p>账户</p></form>',
+            '<form name="_newscontent_fromname"><input type="hidden"><p>登录</p></form>',
+            '<form name="_newscontent_fromname"><textarea>留言</textarea></form>',
+            '<form name="_newscontent_fromname"><button>提交</button></form>',
+            '<form name="_newscontent_fromname"><select><option>选项</option></select></form>',
+            '<form name="_newscontent_fromname"><form><p>嵌套表单</p></form></form>',
+            '<form name="search"><p>检索</p></form>',
+        ):
+            with self.subTest(form=form):
+                self.assertEqual(html_to_markdown("<p>正文</p>" + form), "正文")
+
+    def test_news_form_keeps_a_second_data_row_and_unlabelled_columns(self) -> None:
+        for extra in ("</tr><tr><td>乙</td>", "<td>乙</td>"):
+            with self.subTest(extra=extra):
+                html = (
+                    '<form name="_newscontent_fromname"><table><tr><td><p>第一行</p>'
+                    f"<p>甲</p></td>{extra}</tr></table></form>"
+                )
+                md = html_to_markdown(html)
+                self.assertIn("| --- |", md)
+                self.assertIn("甲", md)
+                self.assertIn("乙", md)
+
     def test_headings_lists_tables_and_images_survive(self) -> None:
         html = (
             "<div><h2>一、总则</h2><p>第一段</p><ul><li>甲</li><li>乙</li></ul>"

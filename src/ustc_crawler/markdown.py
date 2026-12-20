@@ -334,6 +334,57 @@ def _strip_noise(soup: BeautifulSoup, strip_selectors: tuple[str, ...]) -> None:
                 parent.decompose()
 
 
+def _flatten_news_layout(table: Tag) -> None:
+    """Unwrap a prose cell, optionally followed by a single blank spacer row."""
+    if table.find(["table", "caption", "th", "thead", "tfoot", "colgroup"]):
+        return
+    cells = table.find_all("td")
+    if (
+        len(cells) == 2
+        and len(table.find_all("tr")) == 2
+        and cells[0].parent is not cells[1].parent
+    ):
+        spacer = cells[1]
+        if not spacer.get_text(strip=True) and all(tag.name == "br" for tag in spacer.find_all()):
+            cells.pop()
+    if len(cells) != 1 or len(cells[0].find_all("p", limit=2)) < 2:
+        return
+    if cells[0].has_attr("rowspan") or cells[0].has_attr("colspan"):
+        return
+    # Keep the children in source order, even in a malformed Word export.
+    for node in table.find_all(["tbody", "tr", "td"]):
+        node.unwrap()
+    table.name = "div"
+
+
+def _strip_forms(soup: BeautifulSoup) -> None:
+    for form in soup.find_all("form"):
+        if not form.parent:
+            continue
+        # VSB wraps static articles in a form with this exact name. WebPlus
+        # also embeds these exports between two one-cell layout tables.
+        if form.attrs != {"name": "_newscontent_fromname"} or form.find(
+            ["input", "select", "button", "textarea", "fieldset", "form"]
+        ):
+            form.decompose()
+            continue
+        outer = form.find_parent("table")
+        # Broken exports can close v_news_content halfway through an article.
+        # Keep its continuation but skip the date and previous/next navigation.
+        if form.select_one(".v_news_content"):
+            for child in form.find_all(recursive=False):
+                if "date" in child.get("class", []) or (
+                    (child.name == "a" or child.find("a"))
+                    and re.match(r"^(?:上|下)一篇(?:[：:\s]|$)", child.get_text(" ", strip=True))
+                ):
+                    child.decompose()
+        form.name = "div"
+        for table in reversed(form.find_all("table")):
+            _flatten_news_layout(table)
+        if outer:
+            _flatten_news_layout(outer)
+
+
 def _prepare_soup(
     html: str,
     *,
@@ -342,8 +393,9 @@ def _prepare_soup(
 ) -> BeautifulSoup:
     soup = BeautifulSoup(_restore_escaped_tags(html), "html.parser")
     _inline_pdf_viewer_images(soup, base_url)
-    for node in soup.find_all(["script", "style", "form", "noscript"]):
+    for node in soup.find_all(["script", "style", "noscript"]):
         node.decompose()
+    _strip_forms(soup)
     _replace_players(soup, base_url)
     _replace_videos(soup, base_url)
     _drop_empty_headings(soup)
