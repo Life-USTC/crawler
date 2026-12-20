@@ -1060,7 +1060,7 @@ class SigtermTests(SyncHardeningTestCase):
             for number in (1, 2):
                 store.save_article(self._article(number))
             store.close()
-            original = IngestionOutbox.enqueue_article
+            original = IngestionOutbox.enqueue_article_with_status
 
             def enqueue_and_interrupt(outbox, article, data_dir, **kwargs):
                 result = original(outbox, article, data_dir, **kwargs)
@@ -1069,7 +1069,7 @@ class SigtermTests(SyncHardeningTestCase):
 
             before = signal.getsignal(signal.SIGTERM)
             with unittest.mock.patch.object(
-                IngestionOutbox, "enqueue_article", enqueue_and_interrupt
+                IngestionOutbox, "enqueue_article_with_status", enqueue_and_interrupt
             ):
                 code = main(
                     [
@@ -1086,7 +1086,9 @@ class SigtermTests(SyncHardeningTestCase):
             try:
                 with store.database.session_factory() as session:
                     self.assertEqual(len(session.scalars(select(SyncOutbox)).all()), 1)
-                self.assertEqual(store.rebuild_markdown()["errors"], 0)
+                resumed = store.rebuild_markdown()
+                self.assertEqual(resumed["errors"], 0)
+                self.assertEqual(resumed["enqueued"], 1)
                 with store.database.session_factory() as session:
                     self.assertEqual(len(session.scalars(select(SyncOutbox)).all()), 2)
             finally:

@@ -1062,13 +1062,26 @@ class Store:
     ) -> str:
         """Snapshot spool objects and write the article/event in one UoW."""
 
+        return self._save_article_with_sync_event(
+            article, run_id=run_id, document_urls=document_urls
+        )[0]
+
+    def _save_article_with_sync_event(
+        self,
+        article: ArticleDocument,
+        *,
+        run_id: str | None = None,
+        document_urls: set[str] | None = None,
+    ) -> tuple[str, bool]:
+        """Return the content hash and whether this save added a publication event."""
+
         self._core.commit()
         sanitize_article_document(article)
         source = self.source_descriptor(article.source_id)
         if source.discovery_only:
             # Discovery sources still populate the local archive, but are not
             # publication ingestion inputs.
-            return self.save_article(article)
+            return self.save_article(article), False
         content_hash = sha256_bytes(article.body_text.encode("utf-8", errors="replace"))
         publication_type = classify_publication(
             url=article.url,
@@ -1114,14 +1127,14 @@ class Store:
                         ArticleAsset(article_url=article.url, asset_url=url)
                         for url in sorted(document_urls)
                     )
-            outbox.enqueue_publication_in_session(
+            _, created = outbox.enqueue_publication_in_session_with_status(
                 session,
                 publication,
                 source=source,
                 local_objects=local_objects,
                 run_id=run_id,
             )
-        return content_hash
+        return content_hash, created
 
     def enqueue_article_for_sync(
         self,
@@ -1399,13 +1412,13 @@ class Store:
                     source = source_for_page(article.source_id)
                     if source.discovery_only:
                         continue
-                    outbox.enqueue_article(
+                    _, created = outbox.enqueue_article_with_status(
                         article,
                         self.data_dir,
                         source=source,
                         asset_paths=snapshot.assets_for_sync(),
                     )
-                    enqueued += 1
+                    enqueued += int(created)
                 except (OSError, ValueError, KeyError) as exc:
                     errors += 1
                     if progress is not None:
@@ -2331,9 +2344,6 @@ class Store:
         pending_removals: set[str] = set()
         saved_urls: set[str] = set()
         max_reindex_bytes = 8 * 1024 * 1024
-        discovery_sources = {
-            row["id"] for row in self._core.execute("SELECT id FROM sources WHERE discovery_only=1")
-        }
         source_hosts = {
             str(row["id"]): (
                 json.loads(row["allowed_hosts"] or "[]"),
@@ -2596,9 +2606,8 @@ class Store:
                 if hint and not article.published_at:
                     article.published_at = hint
                 links = article_document_urls(article, documents, page_html=html)
-                self.save_article_and_enqueue_for_sync(article, document_urls=links)
-                if article.source_id not in discovery_sources:
-                    enqueued += 1
+                _, created = self._save_article_with_sync_event(article, document_urls=links)
+                enqueued += int(created)
                 # Keep the previous relationships if the new snapshot could
                 # not be saved, e.g. because a downloaded file disappeared.
                 for key in filter(None, keys):
