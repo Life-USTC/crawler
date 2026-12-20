@@ -1,0 +1,91 @@
+"""Recover WebPlus editor labels for otherwise anonymous article downloads."""
+
+import re
+from collections import defaultdict
+from pathlib import Path
+
+from bs4 import BeautifulSoup, Tag
+
+from ..canonicalize import normalize_url
+from ..models import ArticleDocument
+from .models import LocalObjectManifest
+
+# Read the simple title record only. Never interpret a script, accept a path or
+# take an extension from an editor field.
+_STEM = re.compile(r"[\w +\-()（）【】《》，、]{1,60}")
+_TITLE = re.compile(r"\{\s*'title'\s*:\s*'([^']{1,100})\.(pdf|docx?|xlsx?|pptx?)'\s*\}", re.I)
+_GENERIC = re.compile(
+    r"(?:附件|下载|点击下载|文件|download) *[0-9]*|con|prn|aux|nul|com\d|lpt\d", re.I
+)
+_GROUP = re.compile(r"[0-9]{3,4}(?: *[（(][0-9]{1,2}[）)])?")
+_FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"})
+
+
+def _filename(link: Tag, title: str, suffix: str) -> str | None:
+    match = _TITLE.fullmatch(str(link.get("sudyfile-attr", "")).strip())
+    if not match:
+        return None
+    # Legacy Office objects can have a .doc storage name and a .docx title.
+    # Compare only within the same product family and retain the verified suffix.
+    ext = "." + match[2].lower()
+    if not any(ext in family and suffix.lower() in family for family in _FAMILIES):
+        return None
+    stem = match[1].strip()
+    if not _STEM.fullmatch(stem) or _GENERIC.fullmatch(stem) or re.search(r"[a-fA-F0-9]{12}", stem):
+        return None
+    label = link.get_text(strip=True)
+    if _GROUP.fullmatch(stem) and _STEM.fullmatch(title) and len(title) + len(stem) + 3 <= 60:
+        if label and label != f"{match[1]}.{match[2]}":
+            return None
+        return f"{title} - {stem}{suffix}"
+    if not any(c.isalpha() for c in stem) or (label and not _GENERIC.fullmatch(label)):
+        return None
+    return stem + suffix
+
+
+def attachment_titles(
+    article: ArticleDocument, objects: list[LocalObjectManifest], aliases: dict[str, str]
+) -> dict[str, str]:
+    """Return unambiguous editor labels for generated filenames in this snapshot."""
+    if "sudyfile-attr" not in article.body_html:
+        return {}
+    by_url: dict[str, set[str]] = defaultdict(set)
+    suffixes = {}
+    for obj in objects:
+        if obj.kind == "asset" and obj.source_url and "@" not in obj.source_url:
+            by_url[normalize_url(obj.source_url)].add(obj.sha256)
+            if obj.filename and Path(obj.filename).stem == obj.sha256:
+                suffixes[obj.sha256] = Path(obj.filename).suffix
+    if not suffixes:
+        return {}
+    for url, digest in aliases.items():
+        if "@" not in url:
+            by_url[normalize_url(url)].add(digest)
+
+    # Competing file titles or descriptive labels on another link to these
+    # same bytes take precedence over the editor's fallback.
+    choices: dict[str, set[str | None]] = defaultdict(set)
+    base = article.source_page_url or article.url
+    soup = BeautifulSoup(article.body_html, "html.parser")
+    for link in soup.select("a[href]"):
+        href = str(link["href"]).strip()
+        if not href or href.startswith("#") or "@" in href:
+            continue
+        url = normalize_url(href, base)
+        owners = by_url.get(url)
+        if not url or not owners or len(owners) != 1:
+            continue
+        digest = next(iter(owners))
+        if digest not in suffixes:
+            continue
+        if link.get("title"):
+            choices[digest].add(None)
+        elif link.has_attr("sudyfile-attr"):
+            choices[digest].add(_filename(link, article.title, suffixes[digest]))
+        elif (label := link.get_text(strip=True)) and not _GENERIC.fullmatch(label):
+            choices[digest].add(None)
+    return {
+        digest: name
+        for digest, names in choices.items()
+        if len(names) == 1 and (name := next(iter(names)))
+    }
