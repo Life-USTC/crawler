@@ -381,7 +381,7 @@ class AsyncCrawler:
     ) -> None:
         url = normalize_url(url)
         source = self._source_for_url(url) if url else None
-        if source is None:
+        if source is None or (fresh_attachment and source.discovery_only):
             return
         is_sitemap = urlsplit(url).path.lower().endswith("sitemap.xml")
         is_document = document_asset_url(url)
@@ -406,7 +406,7 @@ class AsyncCrawler:
         # In incremental mode, avoid re-crawling old document attachments that
         # were discovered from listing pages.  PDF/Word/etc. notices without a
         # date hint are assumed to be legacy attachments; new attachments are
-        # still downloaded when linked from freshly published articles.
+        # still downloaded when linked from an accepted article.
         if self.options.incremental and is_document and not published_at and not fresh_attachment:
             self.store.mark_filtered(url, "incremental skip: document without date hint")
             return
@@ -720,6 +720,7 @@ class AsyncCrawler:
         page.status = response.status
         page.fetched_at = datetime.now().astimezone().isoformat(timespec="seconds")
         page.raw_body = response.body
+        owner = None
         if page.article:
             # The page source records where the response was fetched, while
             # the article belongs to the configured source that owns its
@@ -816,7 +817,7 @@ class AsyncCrawler:
         self.store.save_links(url, source_id, links)
         for target, published_at in page.link_dates.items():
             self.store.save_article_hint(target, published_at, url)
-        saved_fresh_article = False
+        fresh_attachment_links: set[str] = set()
         if article and result.value_score >= self.options.min_value_score and not duplicate_of:
             hint = self.store.article_hint(article.url) or self.store.article_hint(url)
             if hint and not article.published_at:
@@ -831,7 +832,20 @@ class AsyncCrawler:
                 document_urls=documents,
             )
             self.articles += 1
-            saved_fresh_article = not refresh_existing_before_cutoff
+            if (
+                self.options.incremental
+                and documents
+                and owner is not None
+                and not owner.discovery_only
+                and result.access_mode == "public"
+            ):
+                # An old article can gain its first documents on a real refetch.
+                # Keep previous downloads and retry decisions intact.
+                fresh_attachment_links = (
+                    self.store.unseen_document_urls(documents)
+                    if refresh_existing_before_cutoff
+                    else documents
+                )
         should_follow = (
             depth == 0
             or result.value_score >= self.options.min_value_score
@@ -844,17 +858,17 @@ class AsyncCrawler:
             # pages contain archive navigation and related-content links that
             # otherwise expand back through the full historical site.
             should_follow = False
-        fresh_attachment_links: set[str] = set()
         if should_follow:
             # A duplicate page is kept out of the article index, but its
             # outlinks are still discovery evidence (e.g. a mirrored listing
             # whose copy is the only copy ever fetched).
-            follow_targets = list(page.links)
-        elif self.options.incremental and saved_fresh_article and not duplicate_of:
-            # Attachments of a freshly published article are still downloaded
-            # in incremental mode; only generic page links are suppressed.
-            follow_targets = [target for target in page.links if target in documents]
-            fresh_attachment_links = documents
+            # A date hint must not turn a rejected article into a document source.
+            if self.options.incremental and article:
+                follow_targets = [target for target in page.links if target not in documents]
+            else:
+                follow_targets = list(page.links)
+        elif fresh_attachment_links:
+            follow_targets = [target for target in page.links if target in fresh_attachment_links]
         else:
             follow_targets = []
         for target in follow_targets:

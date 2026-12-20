@@ -36,6 +36,7 @@ from .db.models import (
     Article,
     ArticleAsset,
     ArticleMedia,
+    Asset,
     Frontier,
     Media,
     Page,
@@ -897,6 +898,29 @@ class Store:
             ).fetchone()
             is not None
         )
+
+    def unseen_document_urls(self, urls: set[str]) -> set[str]:
+        """Exclude every prior attempt, including blocked pages and legacy HTTP downloads."""
+        candidates = {url: url for url in urls}
+        for url in urls:
+            if not url.startswith("https://"):
+                continue
+            legacy = "http:" + url[len("https:") :]
+            if normalize_url(legacy) == url:
+                candidates[legacy] = url
+        unseen = urls.copy()
+        with self.database.session_factory() as session:
+            for chunk in batched(candidates, 300):
+                known = (
+                    select(Asset.url)
+                    .where(Asset.url.in_(chunk))
+                    .union_all(
+                        select(Page.url).where(Page.url.in_(chunk)),
+                        select(Frontier.url).where(Frontier.url.in_(chunk)),
+                    )
+                )
+                unseen.difference_update(candidates[url] for url in session.scalars(known))
+        return unseen
 
     def pending_article_assets(self, after_url: str = "", limit: int = 100) -> dict[str, set[str]]:
         """Page by owner so a single refresh includes all its completed downloads."""
