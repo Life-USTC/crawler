@@ -12,7 +12,7 @@ from ustc_crawler.db.models import Article, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.models import FetchResponse
 from ustc_crawler.store import Store
-from ustc_crawler.sync.outbox import IngestionOutbox
+from ustc_crawler.sync.outbox import IngestionOutbox, spool_article_objects
 from ustc_crawler.web import DashboardStore
 
 ROOT = "https://news.example.test/"
@@ -285,3 +285,51 @@ def test_recrawl_with_missing_archive_preserves_pending_refresh(make_store):
     with pytest.raises(FileNotFoundError, match="attachment missing"):
         store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
     assert store.pending_article_assets() == {URL: {guide}}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"\xef\xbb\xbf \n<HTML><HEAD><TITLE>403 Forbidden</TITLE>",
+        b'<style type="text/css">#kohana_error {}</style><div id="kohana_error">error</div>',
+        b"<html><form action='/login'><input type='password'></form></html>",
+    ],
+)
+def test_error_pages_never_become_public_documents(make_store, tmp_path, payload):
+    store = make_store()
+    url = ROOT + "broken.doc"
+    assert (
+        store.save_asset(url=url, source_url=URL, body=payload, mime_type="application/msword")
+        is None
+    )
+    assert store.asset_paths_for_article(URL) == {}
+    # Already archived before this check existed. Preserve the file for audit.
+    article = extract_page(URL, _html(), "text/html", "news").article
+    path = store.data_dir / "assets" / "legacy.doc"
+    path.write_bytes(payload)
+    with closing(DashboardStore(store.db_path, store.data_dir)) as dashboard:
+        assert dashboard.local_path("assets/legacy.doc", "assets") is None
+    good = tmp_path / "guide.pdf"
+    good.write_bytes(b"%PDF-<html><title>403 Forbidden</title></html>")
+    assets = {url: path, ROOT + "guide.pdf": good}
+    objects = spool_article_objects(article, tmp_path, asset_paths=assets)
+    assert [o.source_url for o in objects if o.kind == "asset"] == [ROOT + "guide.pdf"]
+    assert path.read_bytes() == payload
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"<html><head><title>Quarterly Report</title></head><body>403 Forbidden</body>",
+        b"Troubleshooting: <html><title>403 Forbidden</title>",
+        b"PK\x03\x04<html><title>403 Forbidden</title>",
+        b"<html><h1>2026 schedules</h1></html>",
+        b"<html><h1>500 students enrolled</h1></html>",
+    ],
+)
+def test_html_office_exports_text_and_binary_downloads_are_kept(make_store, payload):
+    store = make_store()
+    path = store.save_asset(
+        url=ROOT + "report.doc", source_url=URL, body=payload, mime_type="application/msword"
+    )
+    assert path.read_bytes() == payload
