@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlsplit
 
-from .canonicalize import looks_like_uploaded_html_attachment
+from .canonicalize import is_xml_media_type, looks_like_uploaded_html_attachment
 from .extract import _looks_like_article_url, parse_date
 
 NEWS_RE = re.compile(
@@ -373,7 +373,7 @@ def score_page(
         content_type
         and "html" not in content_type.lower()
         and "xhtml" not in content_type.lower()
-        and "xml" not in content_type.lower()
+        and not is_xml_media_type(content_type)
     )
     if is_document:
         page_kind = "document"

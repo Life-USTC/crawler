@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import event, select
 
-from ustc_crawler.crawl import CrawlOptions, run_crawl
+from ustc_crawler.crawl import CrawlOptions, _is_xml, run_crawl
 from ustc_crawler.db.models import Article, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.models import FetchResponse
@@ -32,6 +32,77 @@ def _batch(store, name):
     return IngestionOutbox(store.database).build_batch(
         run_id="run", batch_id=name, producer_version="test", observed_at="2026-12-20"
     )
+
+
+@pytest.mark.parametrize(
+    ("mime", "path", "expected"),
+    [
+        ("application/xml", "sitemap", True),
+        ("text/xml; charset=utf-8", "rss", True),
+        ("application/rss+xml", "feed", True),
+        ("application/atom+xml", "feed", True),
+        ("application/rdf+xml", "feed", True),
+        ("text/plain", "sitemap.xml", True),
+        ("", "news.atom", True),
+        ("application/xhtml+xml", "page.htm", False),
+        ("image/svg+xml", "picture.svg", False),
+        (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "a.docx",
+            False,
+        ),
+        ("application/pdf; name=xml", "a.pdf", False),
+    ],
+)
+def test_feed_detection_uses_the_media_type_and_discovery_paths(mime, path, expected):
+    assert _is_xml(mime, ROOT + path) is expected
+
+
+def test_office_downloads_and_redirects_reach_the_article_instead_of_feed_parsing(
+    make_store, make_source_config
+):
+    store = make_store()
+    source = make_source_config()
+    office = "application/vnd.openxmlformats-officedocument."
+    downloads = {
+        ROOT + "guide.docx": (office + "wordprocessingml.document", b"PK\x03\x04word/"),
+        ROOT + "schedule.xlsx": (office + "spreadsheetml.sheet", b"PK\x03\x04xl/"),
+        ROOT + "slides.pptx": (office + "presentationml.presentation", b"PK\x03\x04ppt/"),
+        ROOT + "guide.pdf": ("application/xml", b"%PDF-guide"),
+    }
+    redirects = {
+        ROOT + "outside.docx": ("https://other.example.test/get", "application/zip", b"PK\x03\x04"),
+        ROOT + "image.docx": (ROOT + "image", "image/png", b"\x89PNG\r\n\x1a\n"),
+    }
+
+    async def fetch(url, **kwargs):
+        final = url
+        if url.endswith("sitemap.xml"):
+            mime, body = "application/xml", b"<urlset/>"
+        elif url == URL:
+            mime = "application/xhtml+xml"
+            body = _html(urls=downloads.keys() | redirects.keys()).encode()
+        elif url in redirects:
+            final, mime, body = redirects[url]
+        elif url in downloads:
+            mime, body = downloads[url]
+            if url.endswith(".xlsx"):
+                final = ROOT + "serve?id=2"
+        else:
+            mime, body = "text/html", f'<a href="{URL}">实验室参观报名通知</a>'.encode()
+        return FetchResponse(url, final, 200, mime, {"content-type": mime}, body)
+
+    with patch("ustc_crawler.crawl.Fetcher.fetch", side_effect=fetch):
+        result = _resume(store, source)
+    assert result["errors"] == 0
+    assert result["attachment_updates"] == 1
+    assert store.page_snapshot(ROOT + "sitemap.xml")["page_kind"] == "sitemap"
+    assert all(store.page_snapshot(url)["page_kind"] == "document" for url in downloads)
+    batch = _batch(store, "office")
+    assert batch and len(batch.items) == 1 and batch.items[0].canonical_url == URL
+    assert {o.source_url: o.sha256 for o in batch.items[0].objects if o.kind == "asset"} == {
+        url: hashlib.sha256(body).hexdigest() for url, (_, body) in downloads.items()
+    }
 
 
 @pytest.mark.parametrize("split", [False, True])

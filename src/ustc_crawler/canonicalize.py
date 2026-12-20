@@ -161,6 +161,12 @@ def looks_like_asset(url: str) -> bool:
     )
 
 
+def is_xml_media_type(content_type: str) -> bool:
+    """Match XML subtypes without mistaking Office Open XML archives for feeds."""
+    mime = content_type.partition(";")[0].strip().lower()
+    return mime in {"application/xml", "text/xml"} or mime.endswith("+xml")
+
+
 def looks_like_binary(body: bytes) -> bool:
     """Identify common document/archive/image payloads before text decoding."""
 

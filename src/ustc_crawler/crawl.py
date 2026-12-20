@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from .canonicalize import (
+    is_xml_media_type,
     looks_like_asset,
     looks_like_binary,
     looks_like_document_error,
@@ -141,7 +142,7 @@ def _decode(body: bytes, headers: dict[str, str]) -> str:
 def _is_html(content_type: str, url: str, body: bytes) -> bool:
     if looks_like_binary(body):
         return False
-    if content_type in HTML_TYPES or content_type.startswith("text/html"):
+    if content_type.partition(";")[0].strip().lower() in HTML_TYPES:
         return True
     if looks_like_asset(url):
         return False
@@ -151,8 +152,11 @@ def _is_html(content_type: str, url: str, body: bytes) -> bool:
 
 def _is_xml(content_type: str, url: str) -> bool:
     path = urlsplit(url).path.lower()
+    mime = content_type.partition(";")[0].strip().lower()
+    if mime == "application/xhtml+xml" or mime.startswith("image/"):
+        return False
     return (
-        "xml" in content_type
+        is_xml_media_type(mime)
         or path.endswith("sitemap.xml")
         or path.endswith(".rss")
         or path.endswith(".atom")
@@ -600,7 +604,9 @@ class AsyncCrawler:
                 status=response.status,
             )
             return
-        if _is_xml(response.content_type, response.final_url):
+        if _is_xml(response.content_type, response.final_url) and not looks_like_binary(
+            response.body
+        ):
             xml_text = _decode(response.body, response.headers)
             page = PageDocument(
                 requested_url=url,
@@ -627,7 +633,17 @@ class AsyncCrawler:
             self.store.mark_done(url)
             return
         if not _is_html(response.content_type, response.final_url, response.body):
-            if response.status == 200 and document_asset_url(response.final_url or url):
+            # Some download handlers redirect to an opaque path. Keep the
+            # requested URL as the key used by the article's document link.
+            if response.status == 200 and (
+                document_asset_url(response.final_url or url)
+                or (
+                    document_asset_url(url)
+                    and looks_like_binary(response.body)
+                    and not response.content_type.startswith("image/")
+                    and self._source_for_url(response.final_url) is not None
+                )
+            ):
                 asset_result = score_page(
                     url=url,
                     final_url=response.final_url,
