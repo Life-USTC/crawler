@@ -12,6 +12,7 @@ from typing import NamedTuple
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
+from ..archive_paths import blob_key
 from ..db.engine import Database
 from ..db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ..db.uow import transaction
@@ -174,6 +175,8 @@ def spool_file(
 
     target = Path(path)
     digest, size = _sha256_file(target)
+    if blob_key(target) is not None and target.stem != digest:
+        raise ValueError("archived file content differs from its storage key")
     if size > MAX_OBJECT_SIZE:
         raise ValueError(f"object exceeds server limit of {MAX_OBJECT_SIZE} bytes")
     return LocalObjectManifest(
@@ -254,6 +257,18 @@ def _wire_json(value: PublicationItem | PublicationSourceDescriptor) -> str:
     return canonical_json(value.model_dump(by_alias=True, mode="json", exclude_none=True))
 
 
+def _portable_manifests(raw: str) -> str:
+    """Ignore only the root of managed blobs when comparing immutable events."""
+    objects = json.loads(raw)
+    if not isinstance(objects, list):
+        raise ValueError("invalid object manifests")
+    for obj in objects:
+        key = blob_key(Path(obj["local_path"]))
+        if key is not None:
+            obj["local_path"] = str(key)
+    return canonical_json(objects)
+
+
 class IngestionOutbox:
     """Durable immutable revision events and deterministic batch construction."""
 
@@ -322,12 +337,16 @@ class IngestionOutbox:
                 existing_payload_digest = hashlib.sha256(
                     existing.payload_json.encode("utf-8")
                 ).hexdigest()
-            except (TypeError, ValueError, AttributeError) as exc:
+                same_objects = existing.object_manifest_json == object_manifest_json or (
+                    _portable_manifests(existing.object_manifest_json)
+                    == _portable_manifests(object_manifest_json)
+                )
+            except (TypeError, ValueError, AttributeError, KeyError) as exc:
                 raise ValueError(f"invalid immutable outbox event: {event_id}") from exc
             if (
                 existing.payload_sha256 != existing_payload_digest
                 or existing_payload != current_payload
-                or existing.object_manifest_json != object_manifest_json
+                or not same_objects
                 or existing.source_json != source_json
             ):
                 raise ValueError(f"immutable outbox event changed: {event_id}")

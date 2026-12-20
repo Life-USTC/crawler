@@ -16,6 +16,7 @@ from sqlalchemy import URL, create_engine, event
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
+from .archive_paths import archive_file
 from .canonicalize import normalize_url
 from .db import ALEMBIC_HEAD
 from .publication import publication_type_sql
@@ -301,19 +302,7 @@ class DashboardStore:
 
     def local_path(self, value: str, kind: str) -> Path | None:
         """Resolve only files inside data/media or data/assets."""
-        raw = Path(unquote(value))
-        root = self.data_dir / kind
-        if raw.is_absolute():
-            candidate = raw.resolve()
-        elif raw.parts and raw.parts[0] == self.data_dir.name:
-            candidate = (self.data_dir.parent / raw).resolve()
-        else:
-            candidate = (self.data_dir / raw).resolve()
-        try:
-            candidate.relative_to(root.resolve())
-        except ValueError:
-            return None
-        return candidate if candidate.is_file() else None
+        return archive_file(self.data_dir, unquote(value), kind)
 
 
 def _escape(value: object) -> str:
