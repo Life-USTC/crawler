@@ -275,6 +275,64 @@ def test_crawl_delivers_late_documents_without_recrawling_the_article(tmp_path, 
         assert _batch(store, "nothing-left") is None
 
 
+@pytest.mark.parametrize(
+    ("max_pages", "per_source", "backlog"),
+    [(4, 0, False), (0, 4, False), (4, 8, True), (8, 4, True)],
+)
+def test_new_article_documents_share_priority_with_the_starting_queue(
+    make_store, make_source_config, max_pages, per_source, backlog
+):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    store.enqueue(URL, source.id, 1, ROOT)
+    for i in range(8):
+        store.enqueue(ROOT + f"news/{i}/", source.id, 2, ROOT)
+    old = ROOT + "previous.pdf"
+    if backlog:
+        page = extract_page(ROOT + "info/1/12345.htm", _html(urls=[old]), "text/html", source.id)
+        store.save_article_and_enqueue_for_sync(page.article, document_urls={old})
+        store.enqueue(old, source.id, 2, page.article.url)
+    fetched = []
+
+    async def fetch(url, **kwargs):
+        fetched.append(url)
+        if url.endswith(".pdf"):
+            body, mime = DOCUMENTS.get(url, b"%PDF-previous"), "application/pdf"
+        else:
+            body, mime = (_html() if url == URL else "<html>news</html>").encode(), "text/html"
+        return FetchResponse(url, url, 200, mime, {}, body)
+
+    options = CrawlOptions(
+        db_path=str(store.db_path),
+        data_dir=str(store.data_dir),
+        incremental=True,
+        max_pages=max_pages,
+        max_pages_per_source=per_source,
+        concurrency=1,
+        delay=0,
+    )
+    with (
+        patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
+        patch("ustc_crawler.crawl.Fetcher.fetch", side_effect=fetch),
+    ):
+        result = run_crawl(options)
+        assert result["errors"] == 0 and result["processed"] == len(fetched) == 4
+        assert URL in fetched
+        assert len([u for u in fetched if u.endswith(".pdf")]) == 1
+        assert (old in fetched) == backlog
+        assert result["attachment_updates"] == 1
+        batch = _batch(store, "first")
+        current = next(item for item in batch.items if item.canonical_url == URL)
+        assert {o.source_url for o in current.objects if o.kind == "asset"} == (
+            set(fetched) & DOCUMENTS.keys()
+        )
+        assert all(r["priority"] <= 500 for r in store.pending() if r["url"] in DOCUMENTS)
+        IngestionOutbox(store.database).mark_batch("first", status="acked")
+        assert run_crawl(options)["attachment_updates"] == 1
+        assert fetched.count(URL) == 1
+        assert len(set(fetched) & DOCUMENTS.keys()) == (1 if backlog else 2)
+
+
 @pytest.mark.parametrize(("max_pages", "per_source"), [(4, 0), (0, 4), (4, 12), (12, 4)])
 def test_incremental_budgets_drain_article_documents_among_recurring_seeds(
     make_store, make_source_config, max_pages, per_source

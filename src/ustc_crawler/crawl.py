@@ -206,6 +206,7 @@ class AsyncCrawler:
         )
         self.enqueued: set[str] = set()
         self._queue_sequence = 0
+        self._promoted_documents: Counter[str] = Counter()
         self.source_counts: dict[str, int] = {}
         self.processed = 0
         self.articles = 0
@@ -428,24 +429,48 @@ class AsyncCrawler:
         ):
             self.enqueued.add(url)
             if source.id in self.sources:
-                self._queue_sequence += 1
-                await self.queue.put(
-                    (-priority, self._queue_sequence, url, source.id, depth, parent)
+                await self._queue_url(
+                    url,
+                    source,
+                    depth,
+                    parent,
+                    priority,
+                    linked_document=fresh_attachment and is_document,
                 )
 
-    async def _queue_existing(
-        self, url: str, source_id: str, depth: int, parent: str, priority: int
+    async def _queue_url(
+        self,
+        url: str,
+        source: SourceConfig,
+        depth: int,
+        parent: str,
+        priority: int,
+        *,
+        linked_document: bool,
     ) -> None:
+        # Both the starting queue and newly accepted articles draw from one
+        # allowance. Keep this temporary boost out of the persisted frontier.
+        total = self.options.max_pages
+        per_source = self.options.max_pages_per_source
+        if (
+            linked_document
+            and self.options.incremental
+            and self.options.news_first
+            and not source.discovery_only
+            and (total or per_source)
+            and (not total or self._promoted_documents.total() < _attachment_slots(total))
+            and (
+                not per_source
+                or self._promoted_documents[source.id] < _attachment_slots(per_source)
+            )
+        ):
+            priority = MAX_URL_PRIORITY + 1
+            self._promoted_documents[source.id] += 1
         self._queue_sequence += 1
-        await self.queue.put((-priority, self._queue_sequence, url, source_id, depth, parent))
+        await self.queue.put((-priority, self._queue_sequence, url, source.id, depth, parent))
 
     async def _seed_queue(self) -> None:
         rows = self.store.pending()
-        total = self.options.max_pages
-        per_source = self.options.max_pages_per_source
-        slots = _attachment_slots(total) if total else len(rows)
-        source_slots = _attachment_slots(per_source) if per_source else len(rows)
-        promoted: Counter[str] = Counter()
         # Use the same ordered frontier for deduplication and queueing. Workers
         # start after this pass, so every pending URL is known before discovery.
         for row in rows:
@@ -538,26 +563,13 @@ class AsyncCrawler:
                 if row["depth"] == 0 and not row["discovered_from"]:
                     priority = max(500, priority)
                 self.store.set_frontier_priority(row["url"], priority)
-                # Recurring listings can consume the whole budget every run.
-                # Promote only previously queued article documents, in memory,
-                # after the same ownership, depth and cutoff checks as other URLs.
-                if (
-                    self.options.incremental
-                    and (total or per_source)
-                    and slots > 0
-                    and promoted[source_id] < source_slots
-                    and not owner.discovery_only
-                    and linked_document
-                ):
-                    priority = MAX_URL_PRIORITY + 1
-                    slots -= 1
-                    promoted[source_id] += 1
-            await self._queue_existing(
+            await self._queue_url(
                 row["url"],
-                source_id,
+                owner,
                 row["depth"],
                 row["discovered_from"] or "",
                 priority,
+                linked_document=linked_document,
             )
 
     async def _process(self, url: str, source_id: str, depth: int, parent: str) -> None:
