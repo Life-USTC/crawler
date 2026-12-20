@@ -248,9 +248,11 @@ def spool_article_objects(
             }
         )
         if manifest.sha256 not in seen_assets:
+            if len(objects) >= MAX_PUBLICATION_OBJECTS:
+                raise ValueError(f"publication exceeds limit of {MAX_PUBLICATION_OBJECTS} objects")
             seen_assets.add(manifest.sha256)
             objects.append(manifest)
-    return tuple(objects[:MAX_PUBLICATION_OBJECTS])
+    return tuple(objects)
 
 
 def _wire_json(value: PublicationItem | PublicationSourceDescriptor) -> str:

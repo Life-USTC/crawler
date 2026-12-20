@@ -665,10 +665,19 @@ class SyncClientTests(unittest.TestCase):
             root = Path(temp)
             store = self._store(root)
             client = httpx.Client(transport=httpx.MockTransport(handler))
+            sync = IngestionSyncClient(
+                store.database,
+                store.data_dir,
+                self.server,
+                self.ingestion_secret,
+                http_client=client,
+            )
             try:
                 outbox = IngestionOutbox(store.database)
                 source = store.source_descriptor("source")
                 for number in range(100):
+                    # One publication spans two object plans. The batch
+                    # still exercises the 100-article boundary.
                     local_objects = tuple(
                         spool_bytes(
                             root / "data",
@@ -676,7 +685,7 @@ class SyncClientTests(unittest.TestCase):
                             kind="asset",
                             content_type="application/octet-stream",
                         )
-                        for index in range(6)
+                        for index in range(148 if number == 0 else 6)
                     )
                     outbox.enqueue_publication(
                         build_publication(
@@ -686,18 +695,11 @@ class SyncClientTests(unittest.TestCase):
                         source=source,
                         local_objects=local_objects,
                     )
-                sync = IngestionSyncClient(
-                    store.database,
-                    store.data_dir,
-                    self.server,
-                    self.ingestion_secret,
-                    http_client=client,
-                )
                 summary = sync.sync(options=SyncOptions(batch_size=100))
                 self.assertEqual(summary["acked"], 1)
                 self.assertEqual(summary["failed"], 0)
                 plan_sizes = [len(request["objects"]) for request in plan_requests]
-                self.assertEqual(plan_sizes, [MAX_OBJECT_PLAN_OBJECTS] * 6)
+                self.assertEqual(plan_sizes, [MAX_OBJECT_PLAN_OBJECTS] * 7 + [42])
                 object_keys = [
                     (item["kind"], item["sha256"])
                     for request in plan_requests
