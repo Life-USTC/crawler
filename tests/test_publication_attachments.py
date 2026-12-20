@@ -5,7 +5,7 @@ from datetime import datetime
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from ustc_crawler.crawl import CrawlOptions, run_crawl
 from ustc_crawler.db.models import Article, SyncOutbox
@@ -220,6 +220,93 @@ def test_pending_download_is_retryable_and_never_recreates_a_committed_event(
         assert len(session.scalars(select(SyncOutbox)).all()) == 2
     item = _batch(store, "recovered").items[0]
     assert [o.source_url for o in item.objects if o.kind == "asset"] == [second]
+
+
+def test_canonical_documents_reuse_public_campus_http_bytes_for_all_owners(make_store):
+    store = make_store()
+    legacy = "http://lib.ustc.edu.cn/download/guide.pdf?id=27&v=2"
+    current = legacy.replace("http:", "https:")
+    body = b"%PDF-archived"
+    path = store.save_asset(url=legacy, source_url=ROOT, body=body, mime_type="application/pdf")
+    owners = {URL, ROOT + "info/1001/23502.htm"}
+    for url in owners:
+        page = extract_page(url, _html(urls=[legacy]), "text/html", "news")
+        links = article_document_urls(page.article, set(page.links))
+        assert links == {current}
+        store.save_article_and_enqueue_for_sync(page.article, document_urls=links)
+    batch = _batch(store, "legacy")
+    assert {item.canonical_url for item in batch.items} == owners
+    for item in batch.items:
+        assert [(o.source_url, o.sha256) for o in item.objects if o.kind == "asset"] == [
+            (current, hashlib.sha256(body).hexdigest())
+        ]
+    IngestionOutbox(store.database).mark_batch("legacy", status="acked")
+    statements = []
+
+    def count_queries(_conn, _cursor, statement, *_):
+        if statement.lstrip().upper().startswith(("SELECT", "WITH")):
+            statements.append(statement)
+
+    event.listen(store.database.engine, "before_cursor_execute", count_queries)
+    try:
+        snapshots = store.sync_article_snapshot_page()
+    finally:
+        event.remove(store.database.engine, "before_cursor_execute", count_queries)
+    assert len(statements) == 2
+    assert {s.article.url for s in snapshots} == owners
+    with closing(DashboardStore(store.db_path, store.data_dir)) as dashboard:
+        for snapshot in snapshots:
+            url = snapshot.article.url
+            assert not snapshot.missing_assets
+            assert snapshot.asset_paths == {current: (str(path), "application/pdf")}
+            assert store.asset_paths_for_article(url) == snapshot.asset_paths
+            files = dashboard.article_attachments(dashboard.article(url))
+            assert set(files) == {current} and files[current].size == len(body)
+            store.enqueue_article_for_sync(snapshot.article)
+    assert _batch(store, "replay") is None
+    updated = store.save_asset(
+        url=current,
+        source_url=URL,
+        body=b"%PDF-updated",
+        mime_type="application/pdf",
+        refresh_publications=True,
+    )
+    assert store.pending_article_assets() == {url: {current} for url in owners}
+    assert all(
+        s.asset_paths[current][0] == str(updated) for s in store.sync_article_snapshot_page()
+    )
+    assert _batch(store, "legacy") == batch
+
+
+@pytest.mark.parametrize(
+    ("legacy", "current", "old_options", "new_options"),
+    [
+        ("example.test/a.pdf", "example.test/a.pdf", {}, None),
+        ("ustc.edu.cn.example.test/a.pdf", "ustc.edu.cn.example.test/a.pdf", {}, None),
+        ("ustc.edu.cn:8080/a.pdf", "ustc.edu.cn:8080/a.pdf", {}, None),
+        ("ustc.edu.cn/a.pdf?id=1", "ustc.edu.cn/a.pdf?id=2", {}, None),
+        ("ustc.edu.cn/a.pdf", "ustc.edu.cn/a.pdf", {"access_mode": "login_required"}, None),
+        ("ustc.edu.cn/a.pdf", "ustc.edu.cn/a.pdf", {}, {"access_mode": "login_required"}),
+        ("ustc.edu.cn/a.pdf", "ustc.edu.cn/a.pdf", {}, {"error": "removed"}),
+    ],
+)
+def test_http_alias_cannot_override_a_current_row_or_cross_url_boundaries(
+    make_store, legacy, current, old_options, new_options
+):
+    store = make_store()
+    doc = "https://" + current
+    for url, options in (("http://" + legacy, old_options), (doc, new_options)):
+        if options is not None:
+            store.save_asset(
+                url=url, source_url=URL, body=b"%PDF-file", mime_type="application/pdf", **options
+            )
+    article = extract_page(URL, _html(urls=[doc]), "text/html", "news").article
+    store.save_article_and_enqueue_for_sync(article, document_urls={doc})
+    assert not any(o.kind == "asset" for o in _batch(store, "excluded").items[0].objects)
+    assert not store.asset_paths_for_article(URL)
+    assert not store.sync_article_snapshot_page()[0].asset_paths
+    with closing(DashboardStore(store.db_path, store.data_dir)) as dashboard:
+        assert not dashboard.article_attachments(dashboard.article(URL))
 
 
 def test_download_respects_source_policy_at_refresh_time(make_store, make_source_config):

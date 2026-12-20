@@ -15,7 +15,7 @@ from stat import S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import delete, func, literal, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -28,12 +28,12 @@ from .canonicalize import (
     normalize_url,
 )
 from .db import ALEMBIC_HEAD, Database, upgrade_database
+from .db.assets import PublicAsset, article_assets, downloaded_documents, public_article_assets
 from .db.core import CoreConnection, RowMapping
 from .db.models import (
     Article,
     ArticleAsset,
     ArticleMedia,
-    Asset,
     Frontier,
     Media,
     Page,
@@ -1078,17 +1078,7 @@ class Store:
         else:
             # A document may already have been fetched for another page.
             with self.database.session_factory() as session:
-                downloaded = [
-                    asset
-                    for chunk in batched(sorted(document_urls), 500)
-                    for asset in session.scalars(
-                        select(Asset).where(
-                            Asset.url.in_(chunk),
-                            Asset.status == "ok",
-                            Asset.access_mode == "public",
-                        )
-                    )
-                ]
+                downloaded = downloaded_documents(session, document_urls)
             asset_paths = self._asset_paths(downloaded)
             if len(asset_paths) != len(downloaded):
                 # A new visit must not erase a pending refresh or supersede
@@ -1183,52 +1173,16 @@ class Store:
     ) -> dict[str, tuple[str, str]]:
         """Return only downloaded linked assets for one article snapshot."""
 
-        source_urls = {value for value in (article_url, source_page_url) if value}
-        if not source_urls:
+        if not article_url and not source_page_url:
             return {}
         with self.database.session_factory() as session:
             tracked = session.scalar(
                 select(Article.document_link_count).where(Article.url == article_url)
             )
-            rows = self._public_assets(
-                session,
-                source_urls if tracked is None else set(),
-                {article_url} if tracked else set(),
-            )
-        return self._asset_paths(asset for assets in rows.values() for asset in assets)
+            rows = article_assets(session, article_url, source_page_url, tracked)
+        return self._asset_paths(rows)
 
-    @staticmethod
-    def _public_assets(
-        session: Session, legacy_urls: set[str], tracked_urls: set[str]
-    ) -> dict[tuple[bool, str], list[Asset]]:
-        # Legacy archives only recorded the page that first fetched a file.
-        # Explicit links also cover redirects and documents shared by articles.
-        if not legacy_urls and not tracked_urls:
-            return {}
-        legacy = select(
-            literal(False).label("tracked"), Asset.source_url.label("owner"), Asset.url.label("url")
-        ).where(Asset.source_url.in_(legacy_urls))
-        linked = select(
-            literal(True).label("tracked"),
-            ArticleAsset.article_url.label("owner"),
-            ArticleAsset.asset_url.label("url"),
-        ).where(ArticleAsset.article_url.in_(tracked_urls))
-        if legacy_urls and tracked_urls:
-            owners = legacy.union_all(linked).subquery()
-        else:
-            owners = (legacy if legacy_urls else linked).subquery()
-        rows = session.execute(
-            select(owners.c.tracked, owners.c.owner, Asset)
-            .join(Asset, Asset.url == owners.c.url)
-            .where(Asset.status == "ok", Asset.access_mode == "public")
-            .order_by(Asset.url)
-        )
-        result: dict[tuple[bool, str], list[Asset]] = {}
-        for tracked, owner, asset in rows:
-            result.setdefault((tracked, owner), []).append(asset)
-        return result
-
-    def _asset_paths(self, rows: Iterable[Asset]) -> dict[str, tuple[str, str]]:
+    def _asset_paths(self, rows: Iterable[PublicAsset]) -> dict[str, tuple[str, str]]:
         return {
             row.url: (str(path), row.mime_type or "application/octet-stream")
             for row in rows
@@ -1292,7 +1246,7 @@ class Store:
                 if url
             }
             tracked_urls = {row.url for row in rows if row.document_link_count}
-            assets_by_source = self._public_assets(session, legacy_urls, tracked_urls)
+            assets_by_source = public_article_assets(session, legacy_urls, tracked_urls)
             article_values = [
                 {
                     "url": row.url,
