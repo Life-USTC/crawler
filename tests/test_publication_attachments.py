@@ -575,6 +575,50 @@ def test_refresh_of_old_article_respects_limits(make_store, make_source_config, 
     assert not store.pending()
 
 
+def test_same_document_keeps_all_public_urls_with_one_upload(make_store, make_source_config):
+    store = make_store()
+    first, different = DOCUMENTS
+    duplicate = ROOT + "second-location/guide.pdf"
+    private = ROOT + "private/guide.pdf"
+    article = extract_page(
+        URL, _html(urls=[duplicate, first, different, private]), "text/html", "news"
+    ).article
+    _save(store, first)
+    _save(store, different)
+    store.save_article_and_enqueue_for_sync(
+        article, document_urls={first, duplicate, different, private}
+    )
+    initial = _batch(store, "original").items[0]
+    assert "attachmentAliases" not in (initial.raw_metadata or {})
+    IngestionOutbox(store.database).mark_batch("original", status="acked")
+
+    for url, mode in [(private, "login_required"), (duplicate, "public")]:
+        store.save_asset(
+            url=url,
+            source_url=URL,
+            body=DOCUMENTS[first],
+            mime_type="application/pdf",
+            access_mode=mode,
+            refresh_publications=True,
+        )
+    assert _resume(store, make_source_config(seed_urls=[]))["attachment_updates"] == 1
+    updated = _batch(store, "aliases").items[0]
+    assert updated.objects == initial.objects
+    assert [o.source_url for o in updated.objects if o.kind == "asset"] == [first, different]
+    assert updated.revision_hash != initial.revision_hash
+    assert updated.raw_metadata["attachmentAliases"] == {
+        duplicate: hashlib.sha256(DOCUMENTS[first]).hexdigest()
+    }
+    IngestionOutbox(store.database).mark_batch("aliases", status="acked")
+    # Re-extraction and a deferred snapshot must converge to the very same event.
+    store.save_article_and_enqueue_for_sync(
+        article, document_urls={first, different, duplicate, private}
+    )
+    assert _batch(store, "again") is None
+    assert "attachmentAliases" not in article.raw_metadata
+    assert store.enqueue_article_for_sync(article) == IngestionOutbox.event_id(updated)
+
+
 def test_current_document_links_exclude_navigation_and_survive_shared_downloads(
     make_store, make_source_config
 ):

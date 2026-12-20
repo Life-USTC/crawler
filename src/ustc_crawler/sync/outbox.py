@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -264,7 +265,17 @@ def spool_article_objects(
     require locally downloaded media for publication sync.
     """
 
+    objects, _ = _spool_snapshot(article, data_dir, asset_paths)
+    return objects
+
+
+def _spool_snapshot(
+    article: ArticleDocument,
+    data_dir: str | Path,
+    asset_paths: dict[str, LocalObjectInput] | None,
+) -> tuple[tuple[LocalObjectManifest, ...], dict[str, str]]:
     objects: list[LocalObjectManifest] = []
+    aliases: dict[str, str] = {}
     if article.body_html:
         objects.append(
             spool_bytes(
@@ -296,12 +307,35 @@ def spool_article_objects(
             # Legacy archives may contain HTTP 200 error pages. Other
             # documents on the same article are still valid.
             continue
-        if manifest.sha256 not in seen_assets:
+        if manifest.sha256 in seen_assets:
+            aliases[asset_url] = manifest.sha256
+        else:
             if len(objects) >= MAX_PUBLICATION_OBJECTS:
                 raise ValueError(f"publication exceeds limit of {MAX_PUBLICATION_OBJECTS} objects")
             seen_assets.add(manifest.sha256)
             objects.append(manifest)
-    return tuple(objects)
+    return tuple(objects), aliases
+
+
+def spool_publication(
+    article: ArticleDocument,
+    data_dir: str | Path,
+    *,
+    asset_paths: dict[str, LocalObjectInput] | None,
+    observed_at: str | date | datetime | None = None,
+) -> tuple[IngestionPublication, tuple[LocalObjectManifest, ...]]:
+    """Keep verified alternate links on the revision, not on the shared file."""
+    objects, aliases = _spool_snapshot(article, data_dir, asset_paths)
+    if aliases or "attachmentAliases" in article.raw_metadata:
+        metadata = article.raw_metadata.copy()
+        metadata.pop("attachmentAliases", None)
+        if aliases:
+            metadata["attachmentAliases"] = aliases
+        article = replace(article, raw_metadata=metadata)
+    publication = build_publication(
+        article, objects=[wire_manifest(item) for item in objects], observed_at=observed_at
+    )
+    return publication, objects
 
 
 def _wire_json(value: PublicationItem | PublicationSourceDescriptor) -> str:
@@ -529,16 +563,8 @@ class IngestionOutbox:
         """Snapshot an article and report whether its immutable event was new."""
 
         self._ensure_ingestion_source(source)
-        local_objects = spool_article_objects(
-            article,
-            data_dir,
-            asset_paths=asset_paths,
-        )
-        wire_objects = [wire_manifest(item) for item in local_objects]
-        publication = build_publication(
-            article,
-            objects=wire_objects,
-            observed_at=observed_at,
+        publication, local_objects = spool_publication(
+            article, data_dir, asset_paths=asset_paths, observed_at=observed_at
         )
         return self.enqueue_publication_with_status(
             publication,
@@ -1141,6 +1167,7 @@ __all__ = [
     "DEFAULT_MAX_BATCH_BYTES",
     "IngestionOutbox",
     "spool_article_objects",
+    "spool_publication",
     "spool_bytes",
     "spool_file",
     "wire_manifest",

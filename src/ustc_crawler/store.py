@@ -55,8 +55,8 @@ from .models import (
 from .publication import CLASSIFIER_VERSION, classify_publication
 from .routing import source_id_for_url
 from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_listing, url_priority
-from .sync.models import TombstonePublication, build_publication
-from .sync.outbox import IngestionOutbox, spool_article_objects, wire_manifest
+from .sync.models import TombstonePublication
+from .sync.outbox import IngestionOutbox, spool_publication
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -1136,14 +1136,10 @@ class Store:
             with self.database.session_factory() as session:
                 downloaded = downloaded_documents(session, document_urls)
             asset_paths = self._asset_paths(downloaded, require_complete=True)
-        local_objects = spool_article_objects(
+        publication, local_objects = spool_publication(
             article,
             self.data_dir,
             asset_paths=asset_paths,
-        )
-        publication = build_publication(
-            article,
-            objects=[wire_manifest(item) for item in local_objects],
         )
         self.write_article_bundle(article, content_hash)
         now = utc_now()
