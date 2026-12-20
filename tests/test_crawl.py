@@ -1333,6 +1333,34 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
         store.close()
         self.assertIsNone(link)
 
+    async def test_html_error_with_word_mime_is_a_failed_download(self) -> None:
+        crawler = self._crawler()
+        url = "https://news.example.test/files/notice.doc?e=.doc"
+
+        async def fake_fetch(requested: str) -> FetchResponse:
+            return FetchResponse(
+                requested_url=requested,
+                final_url=requested,
+                status=200,
+                content_type="application/msword",
+                headers={},
+                body=b"<html><head><title>403 Forbidden</title></head><body>private</body>",
+            )
+
+        crawler.fetcher.fetch = fake_fetch
+        try:
+            await crawler._process(url, "news", 1, "https://news.example.test/notice")
+            self.assertEqual(crawler.errors, 1)
+            failure = crawler.failure_diagnostics.details[0]
+            self.assertEqual(failure["kind"], "document_error_page")
+            self.assertNotIn("private", str(failure))
+            self.assertFalse(
+                crawler.store.asset_paths_for_article("https://news.example.test/notice")
+            )
+            self.assertFalse(crawler.store.pending_article_assets())
+        finally:
+            await crawler.close()
+
     async def test_incremental_article_page_still_enqueues_document_attachments(self) -> None:
         url = "https://news.example.test/article/with-attachment"
         attachment = "https://news.example.test/files/notice.pdf"

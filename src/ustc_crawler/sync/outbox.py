@@ -13,6 +13,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ..archive_paths import blob_key
+from ..canonicalize import DOCUMENT_HEADER_BYTES, looks_like_document_error
 from ..db.engine import Database
 from ..db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ..db.uow import transaction
@@ -105,14 +106,21 @@ def _release_batch_events(
     return batch_items, outbox_rows
 
 
-def _sha256_file(path: Path) -> tuple[str, int]:
+class _DocumentErrorPage(ValueError):
+    """The archived bytes are a failure page, despite the recorded success."""
+
+
+def _sha256_file(path: Path) -> tuple[str, int, bytes]:
     digest = hashlib.sha256()
     size = 0
+    head = b""
     with path.open("rb") as handle:
         while chunk := handle.read(1024 * 1024):
+            if not size:
+                head = chunk[:DOCUMENT_HEADER_BYTES]
             digest.update(chunk)
             size += len(chunk)
-    return digest.hexdigest(), size
+    return digest.hexdigest(), size, head
 
 
 def _content_type(value: str) -> str:
@@ -138,7 +146,7 @@ def spool_bytes(
     root.mkdir(parents=True, exist_ok=True)
     target = root / digest
     if target.exists():
-        saved_digest, saved_size = _sha256_file(target)
+        saved_digest, saved_size, _ = _sha256_file(target)
         if saved_digest != digest or saved_size != len(body):
             raise RuntimeError(f"content-addressed spool collision: {target}")
     else:
@@ -174,9 +182,11 @@ def spool_file(
     """Validate an existing file and create its immutable object manifest."""
 
     target = Path(path)
-    digest, size = _sha256_file(target)
+    digest, size, head = _sha256_file(target)
     if blob_key(target) is not None and target.stem != digest:
         raise ValueError("archived file content differs from its storage key")
+    if kind == "asset" and looks_like_document_error(head):
+        raise _DocumentErrorPage("archived document is an HTML error page")
     if size > MAX_OBJECT_SIZE:
         raise ValueError(f"object exceeds server limit of {MAX_OBJECT_SIZE} bytes")
     return LocalObjectManifest(
@@ -240,9 +250,15 @@ def spool_article_objects(
         path, content_type = _media_input(value)
         if not path.is_file():
             continue
+        try:
+            file = spool_file(path, kind="asset", content_type=content_type)
+        except _DocumentErrorPage:
+            # Legacy archives may contain HTTP 200 error pages. Other
+            # documents on the same article are still valid.
+            continue
         manifest = LocalObjectManifest.model_validate(
             {
-                **spool_file(path, kind="asset", content_type=content_type).model_dump(),
+                **file.model_dump(),
                 "filename": path.name[:500],
                 "source_url": asset_url,
             }

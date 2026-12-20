@@ -168,6 +168,30 @@ def looks_like_binary(body: bytes) -> bool:
     return any(sample.startswith(signature) for signature in BINARY_SIGNATURES)
 
 
+DOCUMENT_HEADER_BYTES = 4096
+
+
+def looks_like_document_error(body: bytes) -> bool:
+    """Recognize HTML failure responses served with a download MIME and HTTP 200."""
+    if looks_like_binary(body):
+        return False
+    head = body[:DOCUMENT_HEADER_BYTES].removeprefix(b"\xef\xbb\xbf").lstrip().lower()
+    if not head.startswith(b"<"):
+        return False
+    # Some real Word and Excel exports are HTML or XML. Require evidence
+    # of an error in the heading, a framework error panel or a login form.
+    return bool(
+        re.search(
+            rb"<(?:title|h1)\b[^>]*>\s*(?:[45]\d\d\s*(?:</|[-:]\s*)|"
+            rb"(?:[45]\d\d\s+)?(?:forbidden|access denied|not found|unauthorized|"
+            rb"bad request|bad gateway|service unavailable|internal server error)\b)",
+            head,
+        )
+        or re.search(rb"""<div\b[^>]*\bid\s*=\s*['"]kohana_error['"]""", head)
+        or (b"<form" in head and re.search(rb"""<input\b[^>]*\btype\s*=\s*['"]?password\b""", head))
+    )
+
+
 def same_origin(url_a: str, url_b: str) -> bool:
     a, b = urlsplit(url_a), urlsplit(url_b)
     return a.scheme.lower() == b.scheme.lower() and a.netloc.lower() == b.netloc.lower()

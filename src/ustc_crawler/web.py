@@ -17,7 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
 from .archive_paths import archive_file
-from .canonicalize import normalize_url
+from .canonicalize import DOCUMENT_HEADER_BYTES, looks_like_document_error, normalize_url
 from .db import ALEMBIC_HEAD
 from .publication import publication_type_sql
 
@@ -306,7 +306,15 @@ class DashboardStore:
 
     def local_path(self, value: str, kind: str) -> Path | None:
         """Resolve only files inside data/media or data/assets."""
-        return archive_file(self.data_dir, unquote(value), kind)
+        path = archive_file(self.data_dir, unquote(value), kind)
+        if path and kind == "assets":
+            try:
+                with path.open("rb") as handle:
+                    if looks_like_document_error(handle.read(DOCUMENT_HEADER_BYTES)):
+                        return None
+            except OSError:
+                return None
+        return path
 
 
 def _escape(value: object) -> str:

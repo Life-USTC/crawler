@@ -12,7 +12,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
-from .canonicalize import looks_like_asset, looks_like_binary, normalize_url
+from .canonicalize import (
+    looks_like_asset,
+    looks_like_binary,
+    looks_like_document_error,
+    normalize_url,
+)
 from .config import load_config
 from .crawl_diagnostics import CrawlFailureDiagnostics
 from .discover import discover_units, unit_sources
@@ -540,6 +545,14 @@ class AsyncCrawler:
             self.source_counts[source_id] = self.source_counts.get(source_id, 0) + 1
         self.store.mark_processing(url)
         response = await self.fetcher.fetch(url)
+        invalid_document = (
+            not response.error
+            and response.status == 200
+            and (document_asset_url(url) or document_asset_url(response.final_url))
+            and looks_like_document_error(response.body)
+        )
+        if invalid_document:
+            response.error = "document download returned an HTML error page"
         if response.error or response.status >= 400 or response.status == 0:
             page = PageDocument(
                 requested_url=url,
@@ -576,7 +589,9 @@ class AsyncCrawler:
                 url,
                 source_id,
                 kind=(
-                    "http_status"
+                    "document_error_page"
+                    if invalid_document
+                    else "http_status"
                     if response.status >= 400
                     else "body_size_limit"
                     if response.error.startswith("body exceeds ")

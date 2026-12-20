@@ -181,6 +181,10 @@ uv run ustc-crawler sync \
 抓取中断或文件校验失败时，下一轮抓取会重试未完成的更新，无需重新下载正文。校验失败会计入
 `errors` 并产生 `attachment_refresh` 诊断。已改为仅发现链接的来源不会补发。
 
+部分下载地址在拒绝访问或登录过期时仍会返回 HTTP 200 和文档类型。抓取会把可识别的
+HTML 错误页或登录表单记为 `document_error_page`。预览和新建同步事件会跳过旧归档中
+的这类响应，保留原文件和已创建的批次。
+
 所有批次共用最多 8 个对象上传工作线程，对象内容仅在工作线程开始执行时读取，并按各批次的计划顺序验证结果；可通过 `--object-concurrency` 或 `SyncOptions.object_concurrency` 调整到 1 至 64。批次默认串行投递；可通过 `--batch-concurrency` 或 `SyncOptions.batch_concurrency` 调整到 1 至 16。批次始终由协调线程串行认领并持久化，只有已认领的不可变批次并行投递；已保存的重试批次全部完成后才会认领新批次。`--max-batches` 仍按本次运行认领的批次数精确限制。
 
 ### 定时同步与修复

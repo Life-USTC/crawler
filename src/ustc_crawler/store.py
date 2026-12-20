@@ -20,7 +20,13 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from .archive_paths import archive_file, archive_path
-from .canonicalize import host_matches, looks_like_asset, looks_like_binary, normalize_url
+from .canonicalize import (
+    host_matches,
+    looks_like_asset,
+    looks_like_binary,
+    looks_like_document_error,
+    normalize_url,
+)
 from .db import ALEMBIC_HEAD, Database, upgrade_database
 from .db.core import CoreConnection, RowMapping
 from .db.models import (
@@ -826,6 +832,8 @@ class Store:
         digest = sha256_bytes(body) if body else ""
         local_path: Path | None = None
         error = error or ("empty response body" if not body else "")
+        if not error and looks_like_document_error(body):
+            error = "document download returned an HTML error page"
         status = "error" if error else "ok"
         if body and not error:
             extension = (
@@ -2251,7 +2259,7 @@ class Store:
                 reasons = json.loads(row["score_reasons"] or "[]")
             except json.JSONDecodeError:
                 reasons = []
-            self.save_asset(
+            saved_path = self.save_asset(
                 url=row["url"],
                 source_url=row["discovered_from"] or "",
                 body=body,
@@ -2260,7 +2268,8 @@ class Store:
                 value_score=int(row["value_score"] or 0),
                 score_reasons=reasons if isinstance(reasons, list) else [],
             )
-            saved += 1
+            if saved_path:
+                saved += 1
         return {"scanned": scanned, "saved": saved}
 
     def retext_article_bodies(self, source_ids: set[str] | None = None) -> dict[str, int]:
