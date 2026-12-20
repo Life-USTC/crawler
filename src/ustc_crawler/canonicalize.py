@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import posixpath
 import re
+from io import BytesIO
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from zipfile import BadZipFile, ZipFile
 
 TRACKING_QUERY_KEYS = {
     "fbclid",
@@ -159,6 +161,43 @@ def asset_path_for_suffix(path: str) -> str:
     if path.endswith("%20"):
         return re.sub(r"(?:%20)+\Z", "", path)
     return path
+
+
+_OFFICE_DOCUMENTS = {
+    ".docx": ("word/document.xml", "wordprocessingml.document"),
+    ".xlsx": ("xl/workbook.xml", "spreadsheetml.sheet"),
+    ".pptx": ("ppt/presentation.xml", "presentationml.presentation"),
+}
+
+
+def download_media_type(url: str, declared: str, body: bytes) -> str:
+    """Refine generic or legacy labels only for a matching Office package."""
+    if not body.startswith(b"PK\x03\x04") or declared.partition(";")[0].strip().lower() not in {
+        "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.ms-powerpoint",
+        "application/octet-stream",
+        "application/zip",
+        "text/plain",
+    }:
+        return declared
+    suffix = posixpath.splitext(asset_path_for_suffix(urlsplit(url).path))[1].lower()
+    if suffix not in _OFFICE_DOCUMENTS:
+        return declared
+    # ZipFile builds a Python object per entry. Bound this optional inspection
+    # even for archives with many tiny members. Never decompress a member.
+    if body.count(b"PK\x01\x02") > 8192:
+        return declared
+    try:
+        with ZipFile(BytesIO(body)) as package:
+            members = {entry.filename for entry in package.infolist() if entry.file_size}
+    except (BadZipFile, ValueError, NotImplementedError):
+        return declared
+    main, subtype = _OFFICE_DOCUMENTS[suffix]
+    parts = {part for part, _ in _OFFICE_DOCUMENTS.values() if part in members}
+    if "[Content_Types].xml" not in members or parts != {main}:
+        return declared
+    return "application/vnd.openxmlformats-officedocument." + subtype
 
 
 def looks_like_asset(url: str) -> bool:

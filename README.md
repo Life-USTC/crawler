@@ -195,8 +195,11 @@ uv run ustc-crawler sync \
 规范化后与该链接一致的旧 HTTP 公开文件。已有 HTTPS 记录时始终以它为准，包括下载失败
 或需要登录的记录。此规则不适用于校外域名和非默认端口。
 
-Word、Excel 和 PowerPoint 的 Office Open XML 文件按附件归档。RSS、Atom 和站点地图
-仍用于发现页面，XHTML 页面按网页解析。校内下载链接跳转到无扩展名的处理程序时，
+Word、Excel 和 PowerPoint 的 Office Open XML 文件按附件归档。若源站返回旧版 Office
+或通用文件类型，归档时会核对链接扩展名、压缩包目录中的类型清单和主文档路径。
+三者一致时使用对应的 DOCX、XLSX 或 PPTX 类型，文件内容、原始链接和已有批次保持不变。
+RSS、Atom 和站点地图仍用于发现页面，XHTML 页面按网页解析。
+校内下载链接跳转到无扩展名的处理程序时，
 可识别的二进制文档仍以文章中的原始链接关联。
 文档下载和平台单个对象的上限均为 32 MiB。超限会记录 `body_size_limit`，
 下载到的片段不会作为附件投递。普通网页仍使用 30 MiB 上限。
