@@ -286,8 +286,8 @@ def spool_article_objects(
     seen_assets: set[str] = set()
     for asset_url, value in sorted((asset_paths or {}).items()):
         path, content_type = _media_input(value)
-        if not path.is_file():
-            continue
+        # Every supplied path is a completed download. A file disappearing
+        # between the snapshot and the read must fail the whole revision.
         try:
             manifest = spool_file(
                 path, kind="asset", content_type=content_type, source_url=asset_url

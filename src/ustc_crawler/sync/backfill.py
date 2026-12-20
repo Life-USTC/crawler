@@ -57,7 +57,7 @@ def sync_backfill(
                     article,
                     store.data_dir,
                     source=source,
-                    asset_paths=snapshot.asset_paths,
+                    asset_paths=snapshot.assets_for_sync(),
                 )
             except (OSError, ValueError, KeyError):
                 result["errors"] += 1
