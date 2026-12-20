@@ -1337,7 +1337,8 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
         crawler = self._crawler()
         url = "https://news.example.test/files/notice.doc?e=.doc"
 
-        async def fake_fetch(requested: str) -> FetchResponse:
+        async def fake_fetch(requested: str, *, max_bytes: int | None = None) -> FetchResponse:
+            self.assertEqual(max_bytes, 32 * 1024 * 1024)
             return FetchResponse(
                 requested_url=requested,
                 final_url=requested,

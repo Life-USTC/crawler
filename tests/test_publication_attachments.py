@@ -4,12 +4,14 @@ from contextlib import closing
 from datetime import datetime
 from unittest.mock import patch
 
+import httpx
 import pytest
 from sqlalchemy import event, select
 
 from ustc_crawler.crawl import CrawlOptions, _is_xml, run_crawl
-from ustc_crawler.db.models import Article, SyncOutbox
+from ustc_crawler.db.models import Article, Page, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
+from ustc_crawler.http import Fetcher
 from ustc_crawler.models import FetchResponse
 from ustc_crawler.store import Store
 from ustc_crawler.sync.outbox import IngestionOutbox, spool_article_objects
@@ -103,6 +105,43 @@ def test_office_downloads_and_redirects_reach_the_article_instead_of_feed_parsin
     assert {o.source_url: o.sha256 for o in batch.items[0].objects if o.kind == "asset"} == {
         url: hashlib.sha256(body).hexdigest() for url, (_, body) in downloads.items()
     }
+
+
+def test_document_streams_match_the_platform_limit(make_store, make_source_config):
+    store = make_store()
+    accepted, oversized = DOCUMENTS
+    chunk = b"%PDF-".ljust(1024 * 1024, b"x")
+
+    async def stream(extra):
+        for _ in range(32):
+            yield chunk
+        if extra:
+            yield b"x"
+
+    def handler(request):
+        url = str(request.url)
+        if url in DOCUMENTS:
+            return httpx.Response(
+                200, content=stream(url == oversized), headers={"content-type": "application/pdf"}
+            )
+        if url.endswith("sitemap.xml"):
+            return httpx.Response(
+                200, text="<urlset/>", headers={"content-type": "application/xml"}
+            )
+        html = _html() if url == URL else f'<a href="{URL}">实验室参观报名通知</a>'
+        return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+
+    fetcher = Fetcher(delay=0, transport=httpx.MockTransport(handler))
+    with patch("ustc_crawler.crawl.Fetcher", return_value=fetcher):
+        result = _resume(store, make_source_config())
+    assert result["errors"] == 1
+    with store.database.session_factory() as session:
+        assert session.get(Page, oversized).error == "body exceeds 33554432 bytes"
+    batch = _batch(store, "document-limit")
+    assert batch and len(batch.items) == 1
+    assert [(o.source_url, o.size) for o in batch.items[0].objects if o.kind == "asset"] == [
+        (accepted, 32 * 1024 * 1024)
+    ]
 
 
 @pytest.mark.parametrize("split", [False, True])

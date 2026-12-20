@@ -36,6 +36,7 @@ from .scoring import (
     url_priority,
 )
 from .store import Store
+from .sync.models import MAX_OBJECT_SIZE
 from .sync.outbox import IngestionOutbox
 
 HTML_TYPES = {"text/html", "application/xhtml+xml", ""}
@@ -548,7 +549,9 @@ class AsyncCrawler:
             self.processed += 1
             self.source_counts[source_id] = self.source_counts.get(source_id, 0) + 1
         self.store.mark_processing(url)
-        response = await self.fetcher.fetch(url)
+        response = await self.fetcher.fetch(
+            url, max_bytes=MAX_OBJECT_SIZE if document_asset_url(url) else None
+        )
         invalid_document = (
             not response.error
             and response.status == 200

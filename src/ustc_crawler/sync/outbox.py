@@ -21,6 +21,7 @@ from ..db.uow import transaction
 from ..models import ArticleDocument, sanitize_text
 from .models import (
     INGESTION_PROTOCOL_VERSION,
+    MAX_OBJECT_SIZE,
     MAX_PUBLICATION_BATCH_ITEMS,
     MAX_PUBLICATION_BATCH_SOURCES,
     MAX_PUBLICATION_OBJECTS,
@@ -38,7 +39,6 @@ from .models import (
 )
 
 type LocalObjectInput = str | Path | tuple[str | Path, str]
-MAX_OBJECT_SIZE = 32 * 1024 * 1024
 DEFAULT_MAX_BATCH_BYTES = 2 * 1024 * 1024
 MAX_ERROR_DETAIL_CHARS = 500
 
