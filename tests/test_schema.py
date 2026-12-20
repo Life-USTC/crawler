@@ -105,7 +105,10 @@ class SchemaIndexTests(unittest.TestCase):
             upgrade_database(db_path)
             with closing(sqlite3.connect(db_path)) as db:
                 self.assertEqual(
-                    db.execute("SELECT document_link_count FROM articles").fetchall(), [(None,)]
+                    db.execute(
+                        "SELECT document_link_count, publication_images_json FROM articles"
+                    ).fetchall(),
+                    [(None, None)],
                 )
                 self.assertEqual(db.execute("SELECT * FROM article_assets").fetchall(), [])
                 self.assertEqual(

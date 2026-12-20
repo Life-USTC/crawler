@@ -110,6 +110,13 @@ def article_bundle_path(data_dir: str | Path, url: str, suffix: str = ".json") -
     return Path(data_dir) / "articles" / f"{article_bundle_key(url)}{suffix}"
 
 
+def _image_records(images: list[ImageRef]) -> list[dict[str, str]]:
+    return [
+        {"url": image.url, "alt": image.alt, "title": image.title, "caption": image.caption}
+        for image in images
+    ]
+
+
 def _bundle_image_refs(data_dir: str | Path, article_url: str) -> list[ImageRef] | None:
     """Read source image metadata from an article bundle when available."""
 
@@ -141,34 +148,31 @@ def _article_image_refs(
     article_url: str,
     body_html: str,
     source_page_url: str,
+    publication_images_json: str | None,
 ) -> list[ImageRef]:
-    """Build source image metadata from archived HTML and bundle metadata.
+    """Preserve registered previews even when they came from outside the body HTML."""
+    if publication_images_json is not None:
+        return [
+            ImageRef(article_url=article_url, **record)
+            for record in json.loads(publication_images_json)
+        ]
+    return _body_image_refs(
+        article_url, body_html, source_page_url, _bundle_image_refs(data_dir, article_url) or []
+    )
 
-    The normalized body HTML is authoritative for which image sources are
-    present and their order.  The existing bundle only supplies metadata for
-    those sources.
-    """
 
-    bundle_refs = _bundle_image_refs(data_dir, article_url) or []
-    bundle_by_url = {image.url: image for image in bundle_refs}
-    refs: list[ImageRef] = []
-    for source_url in image_source_urls(
-        body_html,
-        base_url=source_page_url or article_url,
-    ):
-        metadata = bundle_by_url.get(source_url)
-        refs.append(
-            ImageRef(
-                url=source_url,
-                alt=metadata.alt if metadata else "",
-                title=metadata.title if metadata else "",
-                caption=metadata.caption if metadata else "",
-                article_url=article_url,
-            )
-        )
-    for image in refs:
-        image.article_url = article_url
-    return refs
+def _body_image_refs(
+    article_url: str, body_html: str, source_page_url: str, metadata: list[ImageRef]
+) -> list[ImageRef]:
+    """Legacy reads and explicit Markdown repairs use the normalized body as authority."""
+    by_url = {}
+    for image in metadata:
+        # Match build_publication's first occurrence rule for captions.
+        by_url.setdefault(image.url, image)
+    return [
+        by_url.get(url) or ImageRef(url=url, article_url=article_url)
+        for url in image_source_urls(body_html, base_url=source_page_url or article_url)
+    ]
 
 
 def utc_now() -> str:
@@ -189,6 +193,7 @@ class ArticleSyncSnapshot:
     article: ArticleDocument
     asset_paths: dict[str, tuple[str, str]]
     missing_assets: bool = False
+    has_image_registry: bool = False
 
     def assets_for_sync(self) -> dict[str, tuple[str, str]]:
         if self.missing_assets:
@@ -1070,6 +1075,8 @@ class Store:
         record.extraction_method = article.extraction_method
         record.source_page_url = article.source_page_url
         record.raw_json = raw_json
+        # A local-only replacement invalidates the previous publication's registry.
+        record.publication_images_json = None
         record.content_hash = content_hash
         record.publication_type = article.publication_type or classify_publication(
             url=article.url,
@@ -1143,6 +1150,9 @@ class Store:
         outbox = IngestionOutbox(self.database)
         with self.database.session_factory.begin() as session:
             record = self._save_article_record(session, article, content_hash, now)
+            record.publication_images_json = json.dumps(
+                _image_records(article.images), ensure_ascii=False
+            )
             if document_urls is not None:
                 if record.document_link_count:
                     session.execute(
@@ -1317,6 +1327,7 @@ class Store:
                     "extraction_method": row.extraction_method or "",
                     "source_page_url": row.source_page_url or row.url,
                     "document_link_count": row.document_link_count,
+                    "publication_images_json": row.publication_images_json,
                     "raw_json": row.raw_json,
                     "publication_type": row.publication_type,
                     "classifier_version": row.classifier_version,
@@ -1357,6 +1368,7 @@ class Store:
                     article_url,
                     str(values["body_html"]),
                     source_page_url,
+                    values["publication_images_json"],
                 ),
                 publication_type=values["publication_type"],
                 classifier_version=values["classifier_version"],
@@ -1371,6 +1383,7 @@ class Store:
                     article=article,
                     asset_paths=asset_paths,
                     missing_assets=len(asset_paths) != len(assets),
+                    has_image_registry=values["publication_images_json"] is not None,
                 )
             )
         return result
@@ -1417,6 +1430,10 @@ class Store:
                 scanned += 1
                 try:
                     images = article.images
+                    if snapshot.has_image_registry:
+                        images = _body_image_refs(
+                            article.url, article.body_html, article.source_page_url, article.images
+                        )
                     image_sources = {
                         image_source_hash(image.url): image.url for image in images if image.url
                     }
@@ -1426,13 +1443,18 @@ class Store:
                         image_sources=image_sources,
                         strict_image_sources=True,
                     )
-                    if body_markdown != article.body_markdown:
+                    if body_markdown != article.body_markdown or images != article.images:
                         self._core.execute(
-                            "UPDATE articles SET body_markdown=? WHERE url=?",
-                            (body_markdown, article.url),
+                            "UPDATE articles SET body_markdown=?, publication_images_json=? WHERE url=?",
+                            (
+                                body_markdown,
+                                json.dumps(_image_records(images), ensure_ascii=False),
+                                article.url,
+                            ),
                         )
                         self._core.commit()
-                        changed += 1
+                        changed += int(body_markdown != article.body_markdown)
+                    article.images = images
                     article.body_markdown = body_markdown
                     self.write_article_bundle(article)
                     # Release the single pooled SQLite connection before ORM reads.
@@ -1498,17 +1520,7 @@ class Store:
             "extraction_method": article.extraction_method,
             "source_page_url": article.source_page_url,
             "raw_metadata": article.raw_metadata,
-            "images": [
-                image.__dict__
-                if hasattr(image, "__dict__")
-                else {
-                    "url": image.url,
-                    "alt": image.alt,
-                    "title": image.title,
-                    "caption": image.caption,
-                }
-                for image in article.images
-            ],
+            "images": _image_records(article.images),
         }
         _write_bundle_bytes(
             base.with_suffix(".json"),
@@ -1545,6 +1557,7 @@ class Store:
                     article_url,
                     str(row["body_html"] or ""),
                     str(row["source_page_url"] or article_url),
+                    row["publication_images_json"],
                 ),
             )
             self.write_article_bundle(article, str(row["content_hash"] or ""))
