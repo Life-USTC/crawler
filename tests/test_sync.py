@@ -208,7 +208,7 @@ class IngestionProtocolTests(unittest.TestCase):
                 size=1,
                 contentType="application/octet-stream",
             )
-            for index in range(101)
+            for index in range(200)
         ]
 
         publication = build_publication(article, objects=objects)
@@ -219,7 +219,11 @@ class IngestionProtocolTests(unittest.TestCase):
         self.assertEqual(len(publication.summary or ""), 20_000)
         self.assertEqual(len(publication.body_text or ""), 5_000_000)
         self.assertEqual(len(publication.extraction_method or ""), 200)
-        self.assertEqual(len(publication.objects), 100)
+        self.assertEqual(publication.objects, objects)
+        oversized = [*objects, objects[0].model_copy(update={"sha256": "f" * 64})]
+        for build in (build_publication, revision_hash_for_article):
+            with self.assertRaisesRegex(ValueError, "200 objects"):
+                build(article, objects=oversized)
 
     def test_publication_builder_accepts_an_image_only_article_body(self) -> None:
         article = ArticleDocument(
@@ -677,6 +681,38 @@ class OrmAndOutboxTests(unittest.TestCase):
             extraction_method="article",
             source_page_url="https://example.edu/news/1",
         )
+
+    def test_document_collection_preserves_every_object_and_bounds_unique_bytes(self) -> None:
+        article = self._article()
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            paths = {}
+
+            def add_document(number: int) -> None:
+                path = root / f"{number:03d}.pdf"
+                path.write_bytes(f"%PDF-{number}".encode())
+                paths[f"https://example.edu/files/{path.name}"] = path
+
+            for index in range(146):
+                add_document(index)
+            objects = spool_article_objects(article, root, asset_paths=paths)
+            self.assertEqual(len(objects), 148)
+            self.assertEqual({obj.source_url for obj in objects if obj.kind == "asset"}, set(paths))
+            wire = [wire_manifest(obj) for obj in objects]
+            publication = build_publication(article, objects=wire)
+            self.assertNotEqual(
+                publication.revision_hash, revision_hash_for_article(article, objects=wire[:-1])
+            )
+            self.assertEqual(
+                publication.revision_hash, revision_hash_for_article(article, objects=wire[::-1])
+            )
+            for index in range(146, 198):
+                add_document(index)
+            paths["https://example.edu/second-copy.pdf"] = root / "000.pdf"
+            self.assertEqual(len(spool_article_objects(article, root, asset_paths=paths)), 200)
+            add_document(198)
+            with self.assertRaisesRegex(ValueError, "200 objects"):
+                spool_article_objects(article, root, asset_paths=paths)
 
     def test_article_spool_does_not_require_or_upload_image_media(self) -> None:
         source_url = "https://example.edu/uploads/diagram.png"

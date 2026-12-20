@@ -27,7 +27,7 @@ from ..publication import CLASSIFIER_VERSION, PublicationType, classify_publicat
 
 INGESTION_PROTOCOL_VERSION = "1"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-MAX_PUBLICATION_OBJECTS = 100
+MAX_PUBLICATION_OBJECTS = 200
 MAX_PUBLICATION_BATCH_ITEMS = 100
 MAX_PUBLICATION_BATCH_SOURCES = 500
 MAX_OBJECT_PLAN_OBJECTS = 100
@@ -213,7 +213,10 @@ def _bounded_body_text(value: str | None, max_length: int) -> str | None:
 def _bounded_objects(
     objects: list[ObjectManifest] | tuple[ObjectManifest, ...],
 ) -> list[ObjectManifest]:
-    return list(objects[:MAX_PUBLICATION_OBJECTS])
+    # Truncation would give distinct document collections the same revision hash.
+    if len(objects) > MAX_PUBLICATION_OBJECTS:
+        raise ValueError(f"publication exceeds limit of {MAX_PUBLICATION_OBJECTS} objects")
+    return list(objects)
 
 
 def _validate_urls(values: list[str]) -> list[str]:
