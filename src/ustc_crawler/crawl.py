@@ -16,7 +16,7 @@ from .canonicalize import looks_like_asset, looks_like_binary, normalize_url
 from .config import load_config
 from .crawl_diagnostics import CrawlFailureDiagnostics
 from .discover import discover_units, unit_sources
-from .extract import extract_page
+from .extract import article_document_urls, extract_page
 from .http import Fetcher
 from .models import PageDocument, SourceConfig
 from .routing import source_id_for_url
@@ -30,6 +30,7 @@ from .scoring import (
     url_priority,
 )
 from .store import Store
+from .sync.outbox import IngestionOutbox
 
 HTML_TYPES = {"text/html", "application/xhtml+xml", ""}
 
@@ -381,7 +382,7 @@ class AsyncCrawler:
         # parsed from surrounding listing text, which may belong to a nearby
         # link or banner.
         published_at = _date_from_url(url) or published_at or self.store.article_hint(url)
-        if self.options.incremental and not published_at and depth > 4:
+        if self.options.incremental and not published_at and depth > 4 and not fresh_attachment:
             self.store.mark_filtered(url, "incremental skip: undated deep link")
             return
         before_cutoff, cutoff_reason = self._before_cutoff(url, source.id, depth, published_at)
@@ -490,7 +491,12 @@ class AsyncCrawler:
                 )
                 continue
             published_at = _date_from_url(row["url"]) or self.store.article_hint(row["url"])
-            if self.options.incremental and not published_at and int(row["depth"] or 0) > 4:
+            if (
+                self.options.incremental
+                and not published_at
+                and int(row["depth"] or 0) > 4
+                and not (document_asset_url(row["url"]) and self.store.linked_document(row["url"]))
+            ):
                 self.store.mark_filtered(row["url"], "incremental skip: undated deep link")
                 continue
             before_cutoff, cutoff_reason = self._before_cutoff(
@@ -643,6 +649,7 @@ class AsyncCrawler:
                     access_mode=asset_result.access_mode,
                     value_score=asset_result.value_score,
                     score_reasons=asset_result.score_reasons,
+                    refresh_publications=True,
                 )
                 self.store.mark_done(url)
                 return
@@ -674,7 +681,7 @@ class AsyncCrawler:
         requested_published_at = _date_from_url(url)
         if page.article and requested_published_at:
             page.article.published_at = requested_published_at
-        document_link_count = sum(1 for target in page.links if document_asset_url(target))
+        documents = {target for target in page.links if document_asset_url(target)}
         body_digest = hashlib.sha256(response.body).hexdigest()
         duplicate_of = (
             self.store.duplicate_page_url(
@@ -710,7 +717,7 @@ class AsyncCrawler:
             published_at=page.article.published_at if page.article else "",
             link_count=len(page.links),
             article_links=page.links,
-            document_link_count=document_link_count,
+            document_link_count=len(documents),
             duplicate=bool(duplicate_of),
         )
         page.page_kind = result.page_kind
@@ -759,12 +766,13 @@ class AsyncCrawler:
             # Persist the source HTML/Markdown snapshot and enqueue it. Image
             # bytes are fetched lazily by the publication server or by the
             # explicit archival ``download-images`` command.
-            self.store.save_article(article, write_bundle=False)
-            self.articles += 1
+            documents = article_document_urls(article, documents, page_html=html)
             self.store.save_article_and_enqueue_for_sync(
                 article,
                 run_id=self.sync_run_id if self.sync_run_started else None,
+                document_urls=documents,
             )
+            self.articles += 1
             saved_fresh_article = not refresh_existing_before_cutoff
         should_follow = (
             depth == 0
@@ -787,8 +795,8 @@ class AsyncCrawler:
         elif self.options.incremental and saved_fresh_article and not duplicate_of:
             # Attachments of a freshly published article are still downloaded
             # in incremental mode; only generic page links are suppressed.
-            follow_targets = [target for target in page.links if document_asset_url(target)]
-            fresh_attachment_links = set(follow_targets)
+            follow_targets = [target for target in page.links if target in documents]
+            fresh_attachment_links = documents
         else:
             follow_targets = []
         for target in follow_targets:
@@ -801,6 +809,42 @@ class AsyncCrawler:
                 fresh_attachment=target in fresh_attachment_links,
             )
         self.store.mark_done(url)
+
+    def _refresh_attachments(self) -> int:
+        """Drain each changed owner once, including work left by an interrupted crawl."""
+        outbox = IngestionOutbox(self.store.database)
+        created = 0
+        cursor = ""
+        while pending := self.store.pending_article_assets(cursor):
+            cursor = max(pending)
+            for snapshot in self.store.sync_article_snapshot_page(article_urls=set(pending)):
+                article = snapshot.article
+                if article.source_id not in self.configured_sources:
+                    continue
+                try:
+                    source = self.store.source_descriptor(article.source_id)
+                    if not source.discovery_only:
+                        if snapshot.missing_assets or not pending[article.url].issubset(
+                            snapshot.asset_paths
+                        ):
+                            raise FileNotFoundError("downloaded attachment missing from archive")
+                        _, inserted = outbox.enqueue_article_with_status(
+                            article,
+                            self.store.data_dir,
+                            source=source,
+                            run_id=self.sync_run_id,
+                            asset_paths=snapshot.asset_paths,
+                        )
+                        created += int(inserted)
+                    # Clearing after the immutable insert is safe across crashes.
+                    # Repeating the same snapshot reuses the existing event.
+                    self.store.finish_article_assets(article.url)
+                except (KeyError, OSError, ValueError) as exc:
+                    self.errors += 1
+                    self.failure_diagnostics.record(
+                        article.url, article.source_id, kind="attachment_refresh", exception=exc
+                    )
+        return created
 
     async def _worker(self) -> None:
         while True:
@@ -842,11 +886,13 @@ class AsyncCrawler:
             for _ in workers:
                 await self.queue.put(self._stop_item)
             await asyncio.gather(*workers)
+            attachment_updates = self._refresh_attachments()
             result: dict[str, int | list[str]] = {
                 "processed": self.processed,
                 "articles": self.articles,
                 "media": self.media,
                 "errors": self.errors,
+                "attachment_updates": attachment_updates,
                 **self.store.stats(),
             }
             if self.options.secondary_sources:

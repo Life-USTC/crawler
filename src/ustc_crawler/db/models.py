@@ -140,6 +140,9 @@ class Article(Base):
     content_hash: Mapped[str | None] = mapped_column(String(64))
     first_seen: Mapped[str] = mapped_column(Text, nullable=False)
     last_seen: Mapped[str] = mapped_column(Text, nullable=False)
+    # NULL identifies a legacy record. Zero means the current article has
+    # no documents, even if an earlier version downloaded some.
+    document_link_count: Mapped[int | None] = mapped_column(Integer)
     publication_type: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=""
     )
@@ -185,6 +188,23 @@ class ArticleMedia(Base):
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
 
     __table_args__ = (Index("article_media_image_idx", "image_url"),)
+
+
+class ArticleAsset(Base):
+    """Links can precede the document download and one URL can serve several articles."""
+
+    __tablename__ = "article_assets"
+
+    article_url: Mapped[str] = mapped_column(
+        ForeignKey("articles.url", ondelete="CASCADE"), primary_key=True
+    )
+    asset_url: Mapped[str] = mapped_column(Text, primary_key=True)
+    pending: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+    __table_args__ = (
+        Index("article_assets_url_idx", "asset_url"),
+        Index("article_assets_pending_idx", "article_url", sqlite_where=text("pending = 1")),
+    )
 
 
 class Asset(Base):

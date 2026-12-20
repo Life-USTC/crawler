@@ -15,7 +15,7 @@ from stat import S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, literal, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -23,7 +23,17 @@ from .archive_paths import archive_file, archive_path
 from .canonicalize import host_matches, looks_like_asset, looks_like_binary, normalize_url
 from .db import ALEMBIC_HEAD, Database, upgrade_database
 from .db.core import CoreConnection, RowMapping
-from .db.models import Article, ArticleMedia, Asset, Frontier, Media, Page, Source, SyncRun
+from .db.models import (
+    Article,
+    ArticleAsset,
+    ArticleMedia,
+    Asset,
+    Frontier,
+    Media,
+    Page,
+    Source,
+    SyncRun,
+)
 from .markdown import html_to_markdown, image_source_hash, image_source_urls
 from .models import (
     ArticleDocument,
@@ -169,6 +179,7 @@ class ArticleSyncSnapshot:
 
     article: ArticleDocument
     asset_paths: dict[str, tuple[str, str]]
+    missing_assets: bool = False
 
 
 class Store:
@@ -810,6 +821,7 @@ class Store:
         value_score: int = 0,
         score_reasons: list[str] | None = None,
         error: str = "",
+        refresh_publications: bool = False,
     ) -> Path | None:
         digest = sha256_bytes(body) if body else ""
         local_path: Path | None = None
@@ -851,8 +863,44 @@ class Store:
                 json.dumps(score_reasons or [], ensure_ascii=False),
             ),
         )
+        if refresh_publications:
+            # The document and the work it creates must survive a restart together.
+            self._core.execute(
+                "UPDATE article_assets SET pending=? WHERE asset_url=?",
+                (int(status == "ok" and access_mode == "public"), url),
+            )
         self._core.commit()
         return local_path
+
+    def linked_document(self, url: str) -> bool:
+        return (
+            self._core.execute(
+                "SELECT 1 FROM article_assets WHERE asset_url=? LIMIT 1", (url,)
+            ).fetchone()
+            is not None
+        )
+
+    def pending_article_assets(self, after_url: str = "", limit: int = 100) -> dict[str, set[str]]:
+        """Page by owner so a single refresh includes all its completed downloads."""
+        rows = self._core.execute(
+            """SELECT article_url, asset_url FROM article_assets
+               WHERE pending=1 AND article_url IN (
+                   SELECT DISTINCT article_url FROM article_assets
+                   WHERE pending=1 AND article_url>? ORDER BY article_url LIMIT ?
+               )
+               ORDER BY article_url""",
+            (after_url, limit),
+        ).fetchall()
+        pending: dict[str, set[str]] = {}
+        for row in rows:
+            pending.setdefault(row["article_url"], set()).add(row["asset_url"])
+        return pending
+
+    def finish_article_assets(self, article_url: str) -> None:
+        self._core.execute(
+            "UPDATE article_assets SET pending=0 WHERE article_url=? AND pending=1", (article_url,)
+        )
+        self._core.commit()
 
     def update_page_score(self, url: str, score: Any) -> None:
         self._core.execute(
@@ -953,7 +1001,7 @@ class Store:
         article: ArticleDocument,
         content_hash: str,
         now: str,
-    ) -> None:
+    ) -> Article:
         sanitize_article_document(article)
         raw_json = json.dumps(sanitize_json_value(article.raw_metadata), ensure_ascii=False)
         record = session.get(Article, article.url)
@@ -989,12 +1037,14 @@ class Store:
             source_page_url=article.source_page_url,
         )
         record.classifier_version = article.classifier_version or CLASSIFIER_VERSION
+        return record
 
     def save_article_and_enqueue_for_sync(
         self,
         article: ArticleDocument,
         *,
         run_id: str | None = None,
+        document_urls: set[str] | None = None,
     ) -> str:
         """Snapshot spool objects and write the article/event in one UoW."""
 
@@ -1015,7 +1065,27 @@ class Store:
         )
         article.publication_type = publication_type
         article.classifier_version = CLASSIFIER_VERSION
-        asset_paths = self.asset_paths_for_article(article.url, article.source_page_url)
+        if document_urls is None:
+            asset_paths = self.asset_paths_for_article(article.url, article.source_page_url)
+        else:
+            # A document may already have been fetched for another page.
+            with self.database.session_factory() as session:
+                downloaded = [
+                    asset
+                    for chunk in batched(sorted(document_urls), 500)
+                    for asset in session.scalars(
+                        select(Asset).where(
+                            Asset.url.in_(chunk),
+                            Asset.status == "ok",
+                            Asset.access_mode == "public",
+                        )
+                    )
+                ]
+            asset_paths = self._asset_paths(downloaded)
+            if len(asset_paths) != len(downloaded):
+                # A new visit must not erase a pending refresh or supersede
+                # a complete revision when an archived file is unavailable.
+                raise FileNotFoundError("downloaded attachment missing from archive")
         local_objects = spool_article_objects(
             article,
             self.data_dir,
@@ -1029,7 +1099,19 @@ class Store:
         now = utc_now()
         outbox = IngestionOutbox(self.database)
         with self.database.session_factory.begin() as session:
-            self._save_article_record(session, article, content_hash, now)
+            record = self._save_article_record(session, article, content_hash, now)
+            if document_urls is not None:
+                if record.document_link_count:
+                    session.execute(
+                        delete(ArticleAsset).where(ArticleAsset.article_url == article.url)
+                    )
+                record.document_link_count = len(document_urls)
+                if document_urls:
+                    session.flush()
+                    session.add_all(
+                        ArticleAsset(article_url=article.url, asset_url=url)
+                        for url in sorted(document_urls)
+                    )
             outbox.enqueue_publication_in_session(
                 session,
                 publication,
@@ -1097,22 +1179,46 @@ class Store:
         if not source_urls:
             return {}
         with self.database.session_factory() as session:
-            rows = self._public_assets(session, source_urls)
-        return self._asset_paths(rows)
+            tracked = session.scalar(
+                select(Article.document_link_count).where(Article.url == article_url)
+            )
+            rows = self._public_assets(
+                session,
+                source_urls if tracked is None else set(),
+                {article_url} if tracked else set(),
+            )
+        return self._asset_paths(asset for assets in rows.values() for asset in assets)
 
     @staticmethod
-    def _public_assets(session: Session, source_urls: set[str]) -> list[Asset]:
-        return list(
-            session.scalars(
-                select(Asset)
-                .where(
-                    Asset.source_url.in_(source_urls),
-                    Asset.status == "ok",
-                    Asset.access_mode == "public",
-                )
-                .order_by(Asset.url)
-            )
+    def _public_assets(
+        session: Session, legacy_urls: set[str], tracked_urls: set[str]
+    ) -> dict[tuple[bool, str], list[Asset]]:
+        # Legacy archives only recorded the page that first fetched a file.
+        # Explicit links also cover redirects and documents shared by articles.
+        if not legacy_urls and not tracked_urls:
+            return {}
+        legacy = select(
+            literal(False).label("tracked"), Asset.source_url.label("owner"), Asset.url.label("url")
+        ).where(Asset.source_url.in_(legacy_urls))
+        linked = select(
+            literal(True).label("tracked"),
+            ArticleAsset.article_url.label("owner"),
+            ArticleAsset.asset_url.label("url"),
+        ).where(ArticleAsset.article_url.in_(tracked_urls))
+        if legacy_urls and tracked_urls:
+            owners = legacy.union_all(linked).subquery()
+        else:
+            owners = (legacy if legacy_urls else linked).subquery()
+        rows = session.execute(
+            select(owners.c.tracked, owners.c.owner, Asset)
+            .join(Asset, Asset.url == owners.c.url)
+            .where(Asset.status == "ok", Asset.access_mode == "public")
+            .order_by(Asset.url)
         )
+        result: dict[tuple[bool, str], list[Asset]] = {}
+        for tracked, owner, asset in rows:
+            result.setdefault((tracked, owner), []).append(asset)
+        return result
 
     def _asset_paths(self, rows: Iterable[Asset]) -> dict[str, tuple[str, str]]:
         return {
@@ -1143,6 +1249,8 @@ class Store:
         after_url: str = "",
         limit: int = 100,
         source_ids: set[str] | None = None,
+        *,
+        article_urls: set[str] | None = None,
     ) -> list[ArticleSyncSnapshot]:
         """Read articles and linked local objects with bounded bulk queries.
 
@@ -1157,6 +1265,8 @@ class Store:
             raise ValueError("sync backfill limit must be positive")
         with self.database.session_factory() as session:
             query = select(Article)
+            if article_urls is not None:
+                query = query.where(Article.url.in_(article_urls))
             if source_ids:
                 query = query.where(Article.source_id.in_(sorted(source_ids)))
             if after_url:
@@ -1166,10 +1276,15 @@ class Store:
             if not rows:
                 return []
 
-            source_urls = {
-                url for row in rows for url in (row.url, row.source_page_url or row.url) if url
+            legacy_urls = {
+                url
+                for row in rows
+                if row.document_link_count is None
+                for url in (row.url, row.source_page_url)
+                if url
             }
-            asset_rows = self._public_assets(session, source_urls)
+            tracked_urls = {row.url for row in rows if row.document_link_count}
+            assets_by_source = self._public_assets(session, legacy_urls, tracked_urls)
             article_values = [
                 {
                     "url": row.url,
@@ -1185,6 +1300,7 @@ class Store:
                     "body_markdown": row.body_markdown or "",
                     "extraction_method": row.extraction_method or "",
                     "source_page_url": row.source_page_url or row.url,
+                    "document_link_count": row.document_link_count,
                     "raw_json": row.raw_json,
                     "publication_type": row.publication_type,
                     "classifier_version": row.classifier_version,
@@ -1193,10 +1309,6 @@ class Store:
             ]
 
         # Resolve files only after releasing the database connection.
-        assets_by_source: dict[str, list[Asset]] = {}
-        for asset in asset_rows:
-            assets_by_source.setdefault(asset.source_url, []).append(asset)
-
         result: list[ArticleSyncSnapshot] = []
         for values in article_values:
             article_url = str(values["url"])
@@ -1233,16 +1345,16 @@ class Store:
                 publication_type=values["publication_type"],
                 classifier_version=values["classifier_version"],
             )
-            asset_paths = self._asset_paths(
-                asset
-                for source_url in dict.fromkeys((article_url, source_page_url))
-                for asset in assets_by_source.get(source_url, ())
-            )
+            tracked = values["document_link_count"] is not None
+            owners = (article_url,) if tracked else dict.fromkeys((article_url, source_page_url))
+            assets = [asset for url in owners for asset in assets_by_source.get((tracked, url), ())]
+            asset_paths = self._asset_paths(assets)
 
             result.append(
                 ArticleSyncSnapshot(
                     article=article,
                     asset_paths=asset_paths,
+                    missing_assets=len(asset_paths) != len(assets),
                 )
             )
         return result

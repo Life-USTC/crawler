@@ -76,6 +76,8 @@ class SchemaIndexTests(unittest.TestCase):
 
         self.assertIn("pages_sha256_idx", indexes)
         self.assertIn("articles_source_content_url_idx", indexes)
+        self.assertIn("article_assets_url_idx", indexes)
+        self.assertIn("article_assets_pending_idx", indexes)
         self.assertIn("media_article_url_idx", indexes)
         self.assertIn("article_media_image_idx", indexes)
         self.assertIn("assets_source_url_idx", indexes)
@@ -84,6 +86,35 @@ class SchemaIndexTests(unittest.TestCase):
         self.assertIn("failures_url_idx", indexes)
         self.assertIn("revision_policy", columns)
         self.assertEqual(default, ("'observedAt'",))
+
+    def test_document_tracking_distinguishes_legacy_articles_after_upgrade(self) -> None:
+        with TemporaryDirectory() as temp:
+            db_path = Path(temp) / "crawler.sqlite"
+            upgrade_database(db_path)
+            command.downgrade(_config(db_path), "0009_article_duplicate_index")
+            self.assertNotIn("article_assets_pending_idx", _indexes(db_path))
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.execute(
+                    "INSERT INTO sources(id,name,organization_level,allowed_hosts,seed_urls,created_at)"
+                    " VALUES('news', 'Example', 'university', '[]', '[]', '2026-01-01')"
+                )
+                db.execute(
+                    "INSERT INTO articles(url,source_id,first_seen,last_seen)"
+                    " VALUES('https://example.test/1', 'news', '2026-01-01', '2026-01-01')"
+                )
+            upgrade_database(db_path)
+            with closing(sqlite3.connect(db_path)) as db:
+                self.assertEqual(
+                    db.execute("SELECT document_link_count FROM articles").fetchall(), [(None,)]
+                )
+                self.assertEqual(db.execute("SELECT * FROM article_assets").fetchall(), [])
+                self.assertEqual(
+                    db.execute(
+                        "SELECT partial FROM pragma_index_list('article_assets') "
+                        "WHERE name='article_assets_pending_idx'"
+                    ).fetchone(),
+                    (1,),
+                )
 
     def test_article_duplicate_lookup_uses_a_covering_index_after_upgrade(self) -> None:
         with TemporaryDirectory() as temp:

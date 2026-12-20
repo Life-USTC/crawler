@@ -1298,6 +1298,40 @@ def _visual_sitebuilder_player_urls(
     return urls, images
 
 
+def article_document_urls(
+    article: ArticleDocument, candidates: set[str], *, page_html: str = ""
+) -> set[str]:
+    """Keep links in the extracted article, excluding page-wide menus and sidebars."""
+    if not candidates:
+        return set()
+    base = article.source_page_url or article.url
+    root = _parse_html(article.body_html)
+    urls = set()
+    for node in root.find_all(True):
+        for key in ("href", "pdfsrc", "swsrc", "vurl", "sudy-wp-src", "src"):
+            if value := node.get(key):
+                urls.add(normalize_url(str(value), base))
+        if onclick := node.get("onclick"):
+            match = re.search(r"""window\.open\(\s*(['"])([^'"]+)\1""", str(onclick))
+            if match:
+                urls.add(normalize_url(match.group(2), base))
+    # The VSB PDF viewer stores its document in a script. Some templates
+    # render the download list immediately after the extracted body or
+    # remove the video player script while cleaning the article.
+    player_urls, previews = _visual_sitebuilder_player_urls(root, base)
+    urls.update(set(player_urls).difference(previews))
+    if page_html and not candidates.issubset(urls):
+        page = _parse_html(page_html)
+        for node in page.select(
+            "a.appendix[href], .v_news_content script[vurl], .v_news_content a[href], "
+            ".wp_articlecontent a[href], #wp_articlecontent a[href]"
+        ):
+            if node.find_parent(["nav", "aside", "header", "footer"]):
+                continue
+            urls.add(normalize_url(str(node.get("href") or node.get("vurl")), base))
+    return {url for url in candidates if url in urls or f"]({url})" in article.body_markdown}
+
+
 def extract_page(
     url: str, html: str, content_type: str = "text/html", source_id: str = ""
 ) -> PageDocument:

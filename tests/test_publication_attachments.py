@@ -1,0 +1,287 @@
+import hashlib
+import json
+from contextlib import closing
+from datetime import datetime
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import select
+
+from ustc_crawler.crawl import CrawlOptions, run_crawl
+from ustc_crawler.db.models import Article, SyncOutbox
+from ustc_crawler.extract import article_document_urls, extract_page
+from ustc_crawler.models import FetchResponse
+from ustc_crawler.store import Store
+from ustc_crawler.sync.outbox import IngestionOutbox
+from ustc_crawler.web import DashboardStore
+
+ROOT = "https://news.example.test/"
+URL = ROOT + "info/1001/23501.htm"
+DOCUMENTS = {ROOT + "guide.pdf": b"%PDF-guide", ROOT + "schedule.pdf": b"%PDF-schedule"}
+
+
+def _html(title="关于开放实验室参观报名的通知", urls=DOCUMENTS):
+    links = "".join(f'<a href="{url}">附件</a>' for url in urls)
+    return f"""<html><body><article><h1>{title}</h1>
+        <p>实验中心定于本周举行开放日活动，欢迎同学报名。请大家按时到场并在活动结束后提交反馈。</p>
+        <p>请下载附件中的报名指南与日程表并仔细阅读，确认个人信息和参观时段，遵守实验室相关规定。</p>
+        {links}</article></body></html>"""
+
+
+def _batch(store, name):
+    return IngestionOutbox(store.database).build_batch(
+        run_id="run", batch_id=name, producer_version="test", observed_at="2026-12-20"
+    )
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_crawl_delivers_late_documents_without_recrawling_the_article(tmp_path, split):
+    config = tmp_path / "sources.yaml"
+    config.write_text(
+        json.dumps(
+            {
+                "sources": [
+                    {
+                        "id": "news",
+                        "name": "新闻",
+                        "seed_urls": [ROOT],
+                        "allowed_hosts": ["news.example.test"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    options = CrawlOptions(
+        db_path=str(tmp_path / "crawler.sqlite"),
+        data_dir=str(tmp_path),
+        config_path=str(config),
+        incremental=True,
+        concurrency=1,
+        delay=0,
+        # Two sitemap seeds, the front page and its article precede the downloads.
+        max_pages=4 if split else 12,
+    )
+    fetched = []
+
+    async def fetch(url, **kwargs):
+        fetched.append(url)
+        if url in DOCUMENTS:
+            body, mime = DOCUMENTS[url], "application/pdf"
+        else:
+            body = (_html() if url == URL else f'<a href="{URL}">实验室参观报名通知</a>').encode()
+            mime = "text/html; charset=utf-8"
+        return FetchResponse(
+            requested_url=url,
+            final_url=url,
+            status=200,
+            body=body,
+            headers={"content-type": mime},
+            content_type=mime,
+        )
+
+    with patch("ustc_crawler.crawl.Fetcher.fetch", side_effect=fetch):
+        assert run_crawl(options)["errors"] == 0
+        if split:
+            with closing(Store(options.db_path, options.data_dir)) as store:
+                first = _batch(store, "first")
+                assert first and not any(obj.kind == "asset" for obj in first.items[0].objects)
+                IngestionOutbox(store.database).mark_batch("first", status="acked")
+            options.max_pages = 12
+            assert run_crawl(options)["errors"] == 0
+    assert fetched.count(URL) == 1
+    assert all(fetched.count(url) == 1 for url in DOCUMENTS)
+    with closing(Store(options.db_path, options.data_dir)) as store:
+        with store.database.session_factory() as session:
+            rows = session.scalars(select(SyncOutbox)).all()
+            assert len(rows) == 2  # one body, one refresh for both downloads
+        batch = _batch(store, "with-files")
+        assert batch and len(batch.items) == 1
+        item = batch.items[0]
+        assert item.canonical_url == URL
+        assert {obj.source_url: obj.sha256 for obj in item.objects if obj.kind == "asset"} == {
+            url: hashlib.sha256(body).hexdigest() for url, body in DOCUMENTS.items()
+        }
+        if split:
+            original = first.items[0]
+            assert datetime.fromisoformat(item.observed_at) > datetime.fromisoformat(
+                original.observed_at
+            )
+            excluded = {"revision_hash", "observed_at", "objects"}
+            assert original.model_dump(exclude=excluded) == item.model_dump(exclude=excluded)
+            assert _batch(store, "first") == first
+        assert _batch(store, "nothing-left") is None
+
+
+def test_revisions_within_one_second_keep_the_latest_even_when_hash_sorts_backwards(make_store):
+    store = make_store()
+    article = extract_page(URL, _html(), "text/html", "news").article
+    with patch("ustc_crawler.sync.outbox.datetime") as clock:
+        clock.now.side_effect = [datetime(2026, 12, 20, 10, 0, 0, us) for us in (1000, 1080)]
+        article.title = "补充通知"
+        first = store.enqueue_article_for_sync(article)
+        article.title = "关于开放实验室参观报名的通知"
+        second = store.enqueue_article_for_sync(article)
+    assert first > second
+    assert _batch(store, "tie").items[0].title == article.title
+
+
+def _resume(store, config):
+    # A new writer, no pending frontier rows and no second fetch of the parent.
+    with patch("ustc_crawler.crawl.load_config", return_value=([config], "")):
+        return run_crawl(
+            CrawlOptions(
+                db_path=str(store.db_path), data_dir=str(store.data_dir), include_supplemental=True
+            )
+        )
+
+
+def _save(store, url, *, parent=URL, **kwargs):
+    return store.save_asset(
+        url=url,
+        source_url=parent,
+        body=DOCUMENTS[url],
+        mime_type="application/pdf",
+        refresh_publications=True,
+        **kwargs,
+    )
+
+
+def test_current_document_links_exclude_navigation_and_survive_shared_downloads(
+    make_store, make_source_config
+):
+    store = make_store()
+    canonical = ROOT + "info/1001/23502.htm"
+    other = ROOT + "info/1001/23503.htm"
+    doc, menu = DOCUMENTS
+    html = _html(urls=[doc]).replace("<body>", f'<body><nav><a href="{menu}">办事指南</a></nav>')
+    page = extract_page(URL, html, "text/html", "news")
+    assert set(page.links) == {doc, menu}
+    links = article_document_urls(page.article, set(page.links))
+    assert links == {doc}
+    page.article.url = canonical
+    store.save_article_and_enqueue_for_sync(page.article, document_urls=links)
+    also = extract_page(other, _html("实验室参观材料补充通知", [doc]), "text/html", "news").article
+    store.save_article_and_enqueue_for_sync(also, document_urls=links)
+    _save(store, menu)
+    _save(store, doc)
+    assert store.pending_article_assets(limit=1) == {canonical: {doc}}
+    assert store.pending_article_assets(canonical, limit=1) == {other: {doc}}
+    resumed = _resume(store, make_source_config(seed_urls=[]))
+    assert resumed["errors"] == 0
+    assert resumed["attachment_updates"] == 2
+    assert store.pending_article_assets() == {}
+    batch = _batch(store, "shared")
+    assert {item.canonical_url for item in batch.items} == {canonical, other}
+    for item in batch.items:
+        assert [o.source_url for o in item.objects if o.kind == "asset"] == [doc]
+    with closing(DashboardStore(store.db_path, store.data_dir)) as dashboard:
+        assert set(dashboard.article_attachments(dashboard.article(other))) == {doc}
+    # A later revision removes the document. The legacy source_url must not add it back.
+    revised = extract_page(URL, _html("实验室参观最新通知", []), "text/html", "news").article
+    revised.url = canonical
+    store.save_article_and_enqueue_for_sync(revised, document_urls=set())
+    _save(store, doc)
+    assert store.pending_article_assets() == {other: {doc}}
+    assert store.asset_paths_for_article(canonical, URL) == {}
+    assert {s.article.url: set(s.asset_paths) for s in store.sync_article_snapshot_page()} == {
+        canonical: set(),
+        other: {doc},
+    }
+    with store.database.session_factory.begin() as session:
+        session.delete(session.get(Article, other))
+    assert store.pending_article_assets() == {}
+
+
+def test_pending_download_is_retryable_and_never_recreates_a_committed_event(
+    make_store, make_source_config
+):
+    store = make_store()
+    source = make_source_config(seed_urls=[])
+    article = extract_page(URL, _html(), "text/html", "news").article
+    store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    first, second = DOCUMENTS
+    _save(store, first, access_mode="login_required")
+    _save(store, second, error="download failed")
+    assert store.pending_article_assets() == {}
+    path = _save(store, second)
+    path.unlink()
+    assert _resume(store, source)["errors"] == 1
+    assert store.pending_article_assets() == {URL: {second}}
+    path.write_bytes(b"corrupt")
+    assert _resume(store, source)["errors"] == 1
+    path.write_bytes(DOCUMENTS[second])
+    with patch.object(Store, "finish_article_assets", side_effect=OSError("interrupted")):
+        assert _resume(store, source)["errors"] == 1
+    assert store.pending_article_assets() == {URL: {second}}
+    assert _resume(store, source)["errors"] == 0
+    assert store.pending_article_assets() == {}
+    with store.database.session_factory() as session:
+        assert len(session.scalars(select(SyncOutbox)).all()) == 2
+    item = _batch(store, "recovered").items[0]
+    assert [o.source_url for o in item.objects if o.kind == "asset"] == [second]
+
+
+def test_download_respects_source_policy_at_refresh_time(make_store, make_source_config):
+    store = make_store()
+    article = extract_page(URL, _html(), "text/html", "news").article
+    store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    _batch(store, "original")
+    IngestionOutbox(store.database).mark_batch("original", status="acked")
+    _save(store, next(iter(DOCUMENTS)))
+    assert _resume(store, make_source_config(seed_urls=[], discovery_only=True))["errors"] == 0
+    assert not store.pending_article_assets()
+    assert _batch(store, "excluded") is None
+
+
+def test_failed_event_insert_rolls_back_article_and_links_together(make_store):
+    store = make_store()
+    article = extract_page(URL, _html(), "text/html", "news").article
+    with patch.object(
+        IngestionOutbox, "enqueue_publication_in_session", side_effect=ValueError("invalid")
+    ):
+        with pytest.raises(ValueError, match="invalid"):
+            store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    assert not store.article_exists(URL)
+    _save(store, next(iter(DOCUMENTS)))
+    assert not store.pending_article_assets()
+
+
+def test_scripted_viewer_and_template_appendix_are_article_documents():
+    pdf, appendix = DOCUMENTS
+    video = ROOT + "recording.mp4"
+    unrelated = ROOT + "footer.doc"
+    html = _html(urls=[]).replace(
+        "</article>",
+        f"""<div class="v_news_content">
+        <script>var vsb_pdf_image_data=['/preview.jpg'];showVsbpdfIframe('{pdf}', '100%');</script>
+        <script vurl="{video}"></script></div></article>
+        <a class="appendix" href="{appendix}">申请表</a>
+        <footer><a href="{unrelated}">其他下载</a></footer>""",
+    )
+    page = extract_page(URL, html, "text/html", "news")
+    assert article_document_urls(page.article, set(page.links), page_html=html) == {
+        pdf,
+        video,
+        appendix,
+    }
+
+
+def test_template_documents_outside_extracted_text_exclude_navigation():
+    guide, other = DOCUMENTS
+    article = extract_page(URL, _html(urls=[]), "text/html", "news").article
+    original = f"""<div class="wp_articlecontent">
+        <div class="card-footer"><a href="{guide}">附件</a></div>
+        <aside><a href="{other}">热门下载</a></aside></div>"""
+    assert article_document_urls(article, set(DOCUMENTS), page_html=original) == {guide}
+
+
+def test_recrawl_with_missing_archive_preserves_pending_refresh(make_store):
+    store = make_store()
+    article = extract_page(URL, _html(), "text/html", "news").article
+    store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    guide = next(iter(DOCUMENTS))
+    _save(store, guide).unlink()
+    with pytest.raises(FileNotFoundError, match="attachment missing"):
+        store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    assert store.pending_article_assets() == {URL: {guide}}

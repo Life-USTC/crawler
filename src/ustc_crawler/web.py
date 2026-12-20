@@ -267,14 +267,18 @@ class DashboardStore:
 
     def article_attachments(self, article: dict[str, object]) -> dict[str, ArticleAttachment]:
         """Map source links to downloads only for a visible article in the HTML reader."""
+        if article.get("document_link_count") is None:
+            predicate = "source_url IN (?, ?)"
+            params = (article["url"], article.get("source_page_url") or article["url"])
+        else:
+            predicate = "url IN (SELECT asset_url FROM article_assets WHERE article_url=?)"
+            params = (article["url"],)
         rows = self._fetchall(
-            """
-            SELECT url, local_path, size FROM assets
-            WHERE source_url IN (?, ?) AND status='ok' AND access_mode='public'
-              AND local_path <> ''
-            ORDER BY url
-            """,
-            (article["url"], article.get("source_page_url") or article["url"]),
+            f"""SELECT url, local_path, size FROM assets
+                WHERE {predicate} AND status='ok' AND access_mode='public'
+                  AND local_path <> ''
+                ORDER BY url""",
+            params,
         )
         attachments: dict[str, ArticleAttachment] = {}
         root = (self.data_dir / "assets").resolve()
