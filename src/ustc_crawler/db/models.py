@@ -147,7 +147,10 @@ class Article(Base):
         Text, nullable=False, default="", server_default=""
     )
 
-    __table_args__ = (Index("articles_date_idx", "published_at"),)
+    __table_args__ = (
+        Index("articles_date_idx", "published_at"),
+        Index("articles_source_content_url_idx", "source_id", "content_hash", "url"),
+    )
 
 
 class Media(Base):

@@ -75,6 +75,7 @@ class SchemaIndexTests(unittest.TestCase):
                 connection.close()
 
         self.assertIn("pages_sha256_idx", indexes)
+        self.assertIn("articles_source_content_url_idx", indexes)
         self.assertIn("media_article_url_idx", indexes)
         self.assertIn("article_media_image_idx", indexes)
         self.assertIn("assets_source_url_idx", indexes)
@@ -83,6 +84,50 @@ class SchemaIndexTests(unittest.TestCase):
         self.assertIn("failures_url_idx", indexes)
         self.assertIn("revision_policy", columns)
         self.assertEqual(default, ("'observedAt'",))
+
+    def test_article_duplicate_lookup_uses_a_covering_index_after_upgrade(self) -> None:
+        with TemporaryDirectory() as temp:
+            db_path = Path(temp) / "crawler.sqlite"
+            upgrade_database(db_path)
+            command.downgrade(_config(db_path), "0008_assets_source_url_index")
+            self.assertNotIn("articles_source_content_url_idx", _indexes(db_path))
+            with closing(sqlite3.connect(db_path)) as db, db:
+                db.executemany(
+                    "INSERT INTO sources(id,name,organization_level,allowed_hosts,seed_urls,created_at)"
+                    " VALUES(?, 'Example', 'university', '[]', '[]', '2026-01-01')",
+                    [("news",), ("other",)],
+                )
+                db.executemany(
+                    "INSERT INTO articles(url,source_id,content_hash,first_seen,last_seen)"
+                    " VALUES(?,?,?, '2026-01-01', '2026-01-01')",
+                    [
+                        ("https://example.test/0", "other", "a" * 64),
+                        ("https://example.test/1", "news", "b" * 64),
+                        ("https://example.test/4", "news", "a" * 64),
+                        ("https://example.test/2", "news", "a" * 64),
+                        ("https://example.test/3", "news", "a" * 64),
+                    ],
+                )
+
+            upgrade_database(db_path)
+            params = ("news", "a" * 64, "https://example.test/2")
+            with closing(Store(db_path)) as store:
+                self.assertEqual(store.article_content_duplicate(*params), "https://example.test/3")
+                self.assertEqual(store.article_content_duplicate("news", "c" * 64, ""), "")
+            with closing(sqlite3.connect(db_path)) as db:
+                plan = db.execute(
+                    "EXPLAIN QUERY PLAN SELECT url FROM articles "
+                    "WHERE source_id=? AND content_hash=? AND url!=? ORDER BY url LIMIT 1",
+                    params,
+                ).fetchall()
+            self.assertTrue(
+                any(
+                    "SEARCH articles USING COVERING INDEX articles_source_content_url_idx" in row[3]
+                    for row in plan
+                ),
+                plan,
+            )
+            self.assertFalse(any("TEMP B-TREE" in row[3] for row in plan), plan)
 
     def test_attachment_index_preserves_an_existing_archive_and_supports_sync_pages(self) -> None:
         with TemporaryDirectory() as temp:
