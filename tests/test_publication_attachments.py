@@ -369,6 +369,104 @@ def _save(store, url, *, parent=URL, **kwargs):
     )
 
 
+async def _refresh_old_article(options, sources, html):
+    alias = ROOT + "latest.htm"
+    crawler = AsyncCrawler(options)
+    crawler.sources = {source.id: source for source in sources}
+    crawler.source_since = {"news": datetime.fromisoformat("2026-12-01T00:00:00+08:00")}
+    response = FetchResponse(alias, URL, 200, "text/html", {}, html.encode())
+    try:
+        with patch.object(crawler.fetcher, "fetch", return_value=response):
+            await crawler._process(alias, "news", 2, ROOT)
+    finally:
+        await crawler.close()
+
+
+def test_refresh_of_old_article_queues_only_unseen_documents_and_survives_restart(
+    make_store, make_source_config
+):
+    source = make_source_config(
+        seed_urls=[], allowed_hosts=["news.example.test", "lib.ustc.edu.cn"]
+    )
+    store = make_store(source)
+    previous = extract_page(URL, _html(urls=[]), "text/html", source.id).article
+    previous.published_at = "2026-07-29"
+    store.save_article(previous)
+    legacy = "http://lib.ustc.edu.cn/guide.pdf"
+    current = legacy.replace("http:", "https:")
+    archived, missing = DOCUMENTS
+    _save(store, archived)
+    store.save_asset(url=legacy, source_url=ROOT, body=b"%PDF-old", mime_type="application/pdf")
+    restricted = ROOT + "restricted.pdf"
+    store.save_asset(
+        url=restricted,
+        source_url=ROOT,
+        body=b"%PDF-private",
+        mime_type="application/pdf",
+        access_mode="login_required",
+    )
+    failed = ROOT + "failed.pdf"
+    store.enqueue(failed, source.id, 2, ROOT)
+    store.mark_done(failed, "http 403")
+    links = [archived, missing, current, restricted, failed, ROOT + "related.htm"]
+    html = _html(urls=links).replace("</h1>", "</h1><time>2026-07-29</time>")
+    options = CrawlOptions(
+        db_path=str(store.db_path), data_dir=str(store.data_dir), incremental=True
+    )
+    asyncio.run(_refresh_old_article(options, [source], html))
+    assert [(row["url"], row["linked_document"]) for row in store.pending()] == [(missing, True)]
+    fetched = FetchResponse(missing, missing, 200, "application/pdf", {}, DOCUMENTS[missing])
+    with (
+        patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
+        patch("ustc_crawler.crawl.Fetcher.fetch", return_value=fetched) as fetch,
+    ):
+        result = run_crawl(options)
+        assert result["attachment_updates"] == 1 and result["errors"] == 0
+        assert fetch.await_count == 1 and fetch.await_args.args[0] == missing
+    batch = _batch(store, "refreshed")
+    assert len(batch.items) == 1 and batch.items[0].canonical_url == URL
+    assert {obj.source_url for obj in batch.items[0].objects if obj.kind == "asset"} == {
+        archived,
+        current,
+        missing,
+    }
+
+
+@pytest.mark.parametrize(
+    "limit", ["since", "depth", "discovery", "target", "low_score", "duplicate"]
+)
+def test_refresh_of_old_article_respects_limits(make_store, make_source_config, limit):
+    source = make_source_config(discovery_only=limit == "discovery")
+    target = make_source_config(
+        id="files",
+        seed_urls=[],
+        allowed_hosts=["files.example.test"],
+        discovery_only=limit == "target",
+    )
+    store = make_store([source, target])
+    html = _html(urls=["https://files.example.test/report.pdf"]).replace(
+        "</h1>", "</h1><time>2026-07-29</time>"
+    )
+    article = extract_page(URL, html, "text/html", source.id).article
+    assert article.published_at.startswith("2026-07-29")
+    store.save_article(article)
+
+    if limit == "duplicate":
+        html = html.replace("</article>", "<p>" + "重复正文" * 80 + "</p></article>")
+        keeper = extract_page(ROOT + "keeper.htm", html, "text/html", source.id).article
+        store.save_article(keeper)
+    options = CrawlOptions(
+        db_path=str(store.db_path),
+        data_dir=str(store.data_dir),
+        incremental=True,
+        since="2026-08-01" if limit == "since" else "",
+        max_depth=2 if limit == "depth" else 0,
+        min_value_score=1000 if limit == "low_score" else 16,
+    )
+    asyncio.run(_refresh_old_article(options, [source, target], html))
+    assert not store.pending()
+
+
 def test_current_document_links_exclude_navigation_and_survive_shared_downloads(
     make_store, make_source_config
 ):
