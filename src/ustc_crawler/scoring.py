@@ -28,6 +28,7 @@ NEWS_RE = re.compile(
     re.IGNORECASE,
 )
 MIN_ARTICLE_LINK_SIGNAL = 5
+MAX_URL_PRIORITY = 900
 
 RESOURCE_RE = re.compile(
     r"(?:assignment|homework|exercise|lab(?:work)?|exam|test|answer|solution|"
@@ -236,7 +237,7 @@ def url_priority(
             priority = min(priority, 100)
         else:
             priority = max(priority, 500)
-    return min(priority, 900)
+    return min(priority, MAX_URL_PRIORITY)
 
 
 def score_page(

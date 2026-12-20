@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from contextlib import closing
@@ -8,7 +9,7 @@ import httpx
 import pytest
 from sqlalchemy import event, select
 
-from ustc_crawler.crawl import CrawlOptions, _is_xml, run_crawl
+from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, _is_xml, run_crawl
 from ustc_crawler.db.models import Article, Page, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.http import Fetcher
@@ -222,6 +223,116 @@ def test_crawl_delivers_late_documents_without_recrawling_the_article(tmp_path, 
             assert original.model_dump(exclude=excluded) == item.model_dump(exclude=excluded)
             assert _batch(store, "first") == first
         assert _batch(store, "nothing-left") is None
+
+
+@pytest.mark.parametrize(("max_pages", "per_source"), [(4, 0), (0, 4), (4, 12), (12, 4)])
+def test_incremental_budgets_drain_article_documents_among_recurring_seeds(
+    make_store, make_source_config, max_pages, per_source
+):
+    source = make_source_config(seed_urls=[ROOT + f"news/{i}/" for i in range(12)])
+    store = make_store(source)
+    article = extract_page(URL, _html(), "text/html", source.id).article
+    store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    assert _batch(store, "body")
+    IngestionOutbox(store.database).mark_batch("body", status="acked")
+    unrelated = ROOT + "menu.pdf"
+    for url in [unrelated, *DOCUMENTS]:
+        store.enqueue(url, source.id, 3, URL)
+
+    fetched = []
+
+    async def fetch(url, **kwargs):
+        fetched.append(url)
+        return FetchResponse(
+            requested_url=url,
+            final_url=url,
+            status=200,
+            body=DOCUMENTS.get(url, b"<html>news</html>"),
+            content_type="application/pdf" if url in DOCUMENTS else "text/html",
+            headers={},
+        )
+
+    options = CrawlOptions(
+        db_path=str(store.db_path),
+        data_dir=str(store.data_dir),
+        incremental=True,
+        max_pages=max_pages,
+        max_pages_per_source=per_source,
+        concurrency=2,
+        delay=0,
+    )
+    with (
+        patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
+        patch("ustc_crawler.crawl.Fetcher.fetch", side_effect=fetch),
+    ):
+        for _ in range(2):
+            fetched.clear()
+            result = run_crawl(options)
+            assert result["errors"] == 0
+            assert result["processed"] == len(fetched) == 4
+            assert len(set(fetched) & DOCUMENTS.keys()) == 1
+            assert unrelated not in fetched
+            assert result["attachment_updates"] == 1
+
+    batch = _batch(store, "complete")
+    assert len(batch.items) == 1 and batch.items[0].canonical_url == URL
+    assert {obj.source_url for obj in batch.items[0].objects if obj.kind == "asset"} == set(
+        DOCUMENTS
+    )
+    assert unrelated in {row["url"] for row in store.pending()}
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ({"max_pages_per_source": 4}, 2),
+        ({"max_pages": 4, "max_pages_per_source": 4}, 1),
+        ({"max_pages": 2}, 1),
+        ({"max_pages": 1}, 0),
+        ({"max_pages": 4, "incremental": False}, 0),
+        ({"max_pages": 4, "news_first": False}, 0),
+        ({"max_pages": 4, "max_depth": 1}, 0),
+        ({}, 0),
+    ],
+)
+def test_document_priority_is_bounded_across_sources_and_never_persisted(
+    make_store, make_source_config, options, expected
+):
+    sources = [
+        make_source_config(id=host, seed_urls=[], allowed_hosts=[host])
+        for host in ("news.one.test", "news.two.test")
+    ]
+    store = make_store(sources)
+    for source in sources:
+        root = f"https://{source.id}/"
+        docs = {root + name for name in ("a.pdf", "b.pdf")}
+        page = extract_page(root + "info/1/12345.htm", _html(urls=docs), "text/html", source.id)
+        store.save_article_and_enqueue_for_sync(page.article, document_urls=docs)
+        store.enqueue(root, source.id, 0, "", 900)
+        for url in docs:
+            store.enqueue(url, source.id, 2, page.article.url, 300)
+
+    async def queued():
+        crawler = AsyncCrawler(
+            CrawlOptions(
+                db_path=str(store.db_path),
+                data_dir=str(store.data_dir),
+                **{"incremental": True, **options},
+            )
+        )
+        try:
+            crawler.sources = {s.id: s for s in sources}
+            await crawler._seed_queue()
+            return [crawler.queue.get_nowait()[2] for _ in range(crawler.queue.qsize())]
+        finally:
+            await crawler.close()
+
+    urls = asyncio.run(queued())
+    assert all(url.endswith(".pdf") for url in urls[:expected])
+    assert urls[expected].endswith("/")
+    if expected == 2:
+        assert {url.split("/")[2] for url in urls[:expected]} == {s.id for s in sources}
+    assert all(row["priority"] <= 500 for row in store.pending() if row["url"].endswith(".pdf"))
 
 
 def test_revisions_within_one_second_keep_the_latest_even_when_hash_sorts_backwards(make_store):

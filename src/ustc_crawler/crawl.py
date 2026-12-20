@@ -6,6 +6,7 @@ import json
 import re
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from .http import Fetcher
 from .models import PageDocument, SourceConfig
 from .routing import source_id_for_url
 from .scoring import (
+    MAX_URL_PRIORITY,
     MIN_ARTICLE_LINK_SIGNAL,
     _date_from_url,
     article_link_count,
@@ -51,6 +53,11 @@ MIN_DUPLICATE_BODY_BYTES = 2048
 MIN_DEDUP_BODY_TEXT_CHARS = 200
 SECONDARY_CRAWL_INTERVAL_SECONDS = 24 * 60 * 60
 DISCOVERY_CRAWL_INTERVAL_SECONDS = 7 * SECONDARY_CRAWL_INTERVAL_SECONDS
+
+
+def _attachment_slots(limit: int) -> int:
+    """Reserve a quarter of the budget, leaving at least one request for discovery."""
+    return max(1, limit // 4) if limit >= 2 else 0
 
 
 def _parse_since(value: str) -> datetime | None:
@@ -324,9 +331,6 @@ class AsyncCrawler:
                     for sitemap_path in ("/sitemap.xml", "/wp-sitemap.xml"):
                         sitemap = f"{parts.scheme}://{parts.netloc}{sitemap_path}"
                         self.store.enqueue(sitemap, source.id, 0, seed, seed_priority + 80)
-        for row in self.store.pending():
-            if row["source_id"] in self.sources:
-                self.enqueued.add(row["url"])
 
     def _source_for_url(self, url: str) -> SourceConfig | None:
         """Return the configured source that owns a discovered URL."""
@@ -437,11 +441,16 @@ class AsyncCrawler:
 
     async def _seed_queue(self) -> None:
         rows = self.store.pending()
-        # The persisted frontier is already ordered by the explicit priority:
-        # publication/news URLs, then course resources, then ordinary pages.
-        # This is intentionally global so a
-        # large generic site cannot postpone news on every other official host.
+        total = self.options.max_pages
+        per_source = self.options.max_pages_per_source
+        slots = _attachment_slots(total) if total else len(rows)
+        source_slots = _attachment_slots(per_source) if per_source else len(rows)
+        promoted: Counter[str] = Counter()
+        # Use the same ordered frontier for deduplication and queueing. Workers
+        # start after this pass, so every pending URL is known before discovery.
         for row in rows:
+            if row["source_id"] in self.sources:
+                self.enqueued.add(row["url"])
             if (
                 row["source_id"] not in self.configured_sources
                 and row["source_id"] not in self.sources
@@ -501,11 +510,12 @@ class AsyncCrawler:
                 )
                 continue
             published_at = _date_from_url(row["url"]) or self.store.article_hint(row["url"])
+            linked_document = row["linked_document"] and document_asset_url(row["url"])
             if (
                 self.options.incremental
                 and not published_at
                 and int(row["depth"] or 0) > 4
-                and not (document_asset_url(row["url"]) and self.store.linked_document(row["url"]))
+                and not linked_document
             ):
                 self.store.mark_filtered(row["url"], "incremental skip: undated deep link")
                 continue
@@ -528,6 +538,20 @@ class AsyncCrawler:
                 if row["depth"] == 0 and not row["discovered_from"]:
                     priority = max(500, priority)
                 self.store.set_frontier_priority(row["url"], priority)
+                # Recurring listings can consume the whole budget every run.
+                # Promote only previously queued article documents, in memory,
+                # after the same ownership, depth and cutoff checks as other URLs.
+                if (
+                    self.options.incremental
+                    and (total or per_source)
+                    and slots > 0
+                    and promoted[source_id] < source_slots
+                    and not owner.discovery_only
+                    and linked_document
+                ):
+                    priority = MAX_URL_PRIORITY + 1
+                    slots -= 1
+                    promoted[source_id] += 1
             await self._queue_existing(
                 row["url"],
                 source_id,
