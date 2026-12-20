@@ -13,8 +13,8 @@ from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, _is_xml, run_crawl
 from ustc_crawler.db.models import Article, Page, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.http import Fetcher
-from ustc_crawler.models import FetchResponse
-from ustc_crawler.store import Store
+from ustc_crawler.models import FetchResponse, ImageRef
+from ustc_crawler.store import Store, article_bundle_path
 from ustc_crawler.sync.outbox import IngestionOutbox, spool_article_objects
 from ustc_crawler.web import DashboardStore
 
@@ -107,6 +107,56 @@ def test_office_downloads_and_redirects_reach_the_article_instead_of_feed_parsin
     assert {o.source_url: o.sha256 for o in batch.items[0].objects if o.kind == "asset"} == {
         url: hashlib.sha256(body).hexdigest() for url, (_, body) in downloads.items()
     }
+
+
+def test_late_document_keeps_registered_preview_after_restart(make_store, make_source_config):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    article = extract_page(URL, _html(), "text/html", source.id).article
+    preview = ROOT + "player/page-1.jpg"
+    article.images = [
+        ImageRef(preview, alt="第一页", title="通知", caption="原始说明"),
+        ImageRef(preview, caption="重复引用"),
+    ]
+    store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    first = _batch(store, "body").items[0]
+    assert list(first.image_sources.values()) == [preview]
+    IngestionOutbox(store.database).mark_batch("body", status="acked")
+    bundle = article_bundle_path(store.data_dir, URL)
+    bundle.unlink()
+    _save(store, next(iter(DOCUMENTS)))
+
+    assert _resume(store, source)["attachment_updates"] == 1
+    updated = _batch(store, "updated").items[0]
+    assert updated.objects[:2] == first.objects and len(updated.objects) == 3
+    assert updated.image_sources == first.image_sources
+    assert updated.image_metadata == first.image_metadata
+    assert _resume(store, source)["attachment_updates"] == 0
+    store.rebuild_article_bundles()
+    assert json.loads(bundle.read_text())["images"][0]["caption"] == "原始说明"
+
+    # A new extraction with no images must win even over a stale bundle.
+    previous = bundle.read_bytes()
+    article.images = []
+    store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    bundle.write_bytes(previous)
+    assert store.sync_article_snapshot_page()[0].article.images == []
+
+
+def test_explicit_markdown_rebuild_refreshes_saved_image_sources(make_store):
+    store = make_store()
+    article = extract_page(URL, _html(), "text/html", "news").article
+    article.images = [ImageRef(ROOT + "old.jpg")]
+    article.body_html += '<img src="/body.jpg">'
+    store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    assert [img.url for img in store.sync_article_snapshot_page()[0].article.images] == [
+        ROOT + "old.jpg"
+    ]
+    assert store.rebuild_markdown()["errors"] == 0
+    snapshot = store.sync_article_snapshot_page()[0]
+    assert [img.url for img in snapshot.article.images] == [ROOT + "body.jpg"]
+    assert "/api/publications/images/" in snapshot.article.body_markdown
+    assert store.rebuild_markdown()["enqueued"] == 0
 
 
 def test_document_streams_match_the_platform_limit(make_store, make_source_config):

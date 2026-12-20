@@ -10,7 +10,7 @@ from alembic import command
 
 from .engine import Database
 
-ALEMBIC_HEAD = "0010_article_assets"
+ALEMBIC_HEAD = "0011_publication_images"
 
 
 def _config(database_path: Path) -> Config:

@@ -143,6 +143,8 @@ class Article(Base):
     # NULL identifies a legacy record. Zero means the current article has
     # no documents, even if an earlier version downloaded some.
     document_link_count: Mapped[int | None] = mapped_column(Integer)
+    # NULL needs reconstruction from HTML. An empty list is authoritative.
+    publication_images_json: Mapped[str | None] = mapped_column(Text)
     publication_type: Mapped[str] = mapped_column(
         Text, nullable=False, default="", server_default=""
     )
