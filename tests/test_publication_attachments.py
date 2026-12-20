@@ -143,6 +143,46 @@ def test_late_document_keeps_registered_preview_after_restart(make_store, make_s
     assert store.sync_article_snapshot_page()[0].article.images == []
 
 
+def test_static_news_form_rebuild_restores_the_download_and_inline_image(make_store):
+    store = make_store()
+    html = (
+        _html(urls=[])
+        .replace(
+            "</h1>",
+            '</h1><div class="wp_articlecontent"><table><tr><td><form name="_newscontent_fromname">',
+        )
+        .replace(
+            "</article>",
+            '<p><a href="/guide.pdf">参观指南.pdf</a></p><img src="/map.jpg" alt="路线图">'
+            "</form></td></tr></table></div></article>",
+        )
+    )
+    page = extract_page(URL, html, "text/html", "news")
+    article = page.article
+    assert article
+    guide = ROOT + "guide.pdf"
+    links = article_document_urls(article, set(page.links), page_html=html)
+    assert links == {guide}
+    expected = article.body_markdown
+    assert f"[参观指南.pdf]({guide})" in expected
+    assert "/api/publications/images/" in expected
+    assert "实验中心" in expected and "| --- |" not in expected
+
+    # Reproduce an old extraction, then rebuild using only the stored HTML.
+    _save(store, guide)
+    article.body_markdown = "|  |\n| --- |\n|  |"
+    article.images = []
+    store.save_article_and_enqueue_for_sync(article, document_urls=links)
+    assert store.rebuild_markdown()["changed"] == 1
+    snapshot = store.sync_article_snapshot_page()[0]
+    assert snapshot.article.body_markdown == expected
+    assert snapshot.article.body_html == article.body_html
+    item = _batch(store, "static-news").items[0]
+    assert list(item.image_sources.values()) == [ROOT + "map.jpg"]
+    assert {o.source_url for o in item.objects if o.kind == "asset"} == links
+    assert store.rebuild_markdown()["enqueued"] == 0
+
+
 def test_explicit_markdown_rebuild_refreshes_saved_image_sources(make_store):
     store = make_store()
     article = extract_page(URL, _html(), "text/html", "news").article
