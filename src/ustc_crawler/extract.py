@@ -83,6 +83,7 @@ SITE_DESCRIPTION_LABELS = {
         "是中国科学技术大学联合北京中关村科技园区管理委员会在北京创办的一所高等科研研究机构。",
     ),
     "unit-www-hfnl-ustc-edu-cn": ("合肥微尺度物质科学国家研究中心",),
+    "unit-www-nsrl-ustc-edu-cn": ("国家同步辐射实验室",),
     "welcome": ("USTC", "中国科大迎新管理"),
 }
 REMOVE_TAGS = {"script", "style", "noscript", "template", "svg", "canvas", "iframe"}
