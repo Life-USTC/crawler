@@ -14,11 +14,13 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse, urlsplit
 from bs4 import BeautifulSoup
 from sqlalchemy import URL, create_engine, event
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool
 
 from .archive_paths import archive_file
 from .canonicalize import DOCUMENT_HEADER_BYTES, looks_like_document_error, normalize_url
 from .db import ALEMBIC_HEAD
+from .db.assets import article_assets
 from .publication import publication_type_sql
 
 _publication_type_sql = publication_type_sql
@@ -267,26 +269,21 @@ class DashboardStore:
 
     def article_attachments(self, article: dict[str, object]) -> dict[str, ArticleAttachment]:
         """Map source links to downloads only for a visible article in the HTML reader."""
-        if article.get("document_link_count") is None:
-            predicate = "source_url IN (?, ?)"
-            params = (article["url"], article.get("source_page_url") or article["url"])
-        else:
-            predicate = "url IN (SELECT asset_url FROM article_assets WHERE article_url=?)"
-            params = (article["url"],)
-        rows = self._fetchall(
-            f"""SELECT url, local_path, size FROM assets
-                WHERE {predicate} AND status='ok' AND access_mode='public'
-                  AND local_path <> ''
-                ORDER BY url""",
-            params,
-        )
+        count = article.get("document_link_count")
+        with Session(self.engine) as session:
+            rows = article_assets(
+                session,
+                str(article["url"]),
+                str(article.get("source_page_url") or ""),
+                int(count) if isinstance(count, (int, str)) else None,
+            )
         attachments: dict[str, ArticleAttachment] = {}
         root = (self.data_dir / "assets").resolve()
         for row in rows:
-            path = self.local_path(str(row["local_path"]), "assets")
+            path = self.local_path(row.local_path or "", "assets")
             if path is None:
                 continue
-            url = normalize_url(str(row["url"]))
+            url = normalize_url(row.url)
             if not url:
                 continue
             filename = Path(unquote(urlsplit(url).path).replace("\\", "/")).name
@@ -300,7 +297,7 @@ class DashboardStore:
             attachments[url] = ArticleAttachment(
                 name=filename,
                 href="/asset?path=" + quote(relative, safe="") + "&download=1",
-                size=int(row["size"]),
+                size=row.size,
             )
         return attachments
 
