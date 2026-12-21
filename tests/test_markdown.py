@@ -814,6 +814,68 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertIn("example 示例", md)
         self.assertNotIn("/api/publications/images/", md)
 
+    def test_table_superscript_footnotes_keep_the_source_symbols(self) -> None:
+        md = html_to_markdown(
+            "<table><tr><th>备注</th><th>引用</th></tr><tr>"
+            "<td>指引<sup><span>*</span></sup><sup>**</sup>凭证"
+            "<sup>¥</sup><sup>■</sup><sup>□</sup></td>"
+            '<td><a href="https://example.invalid/notes">说明</a><sup>†</sup><sup>‡</sup></td>'
+            "</tr></table><p><sup>*</sup> 说明事项</p>"
+        )
+        self.assertIn(
+            r"| 指引^\*^^\*\*^凭证^¥^^■^^□^ | [说明](https://example.invalid/notes)^†^^‡^ |", md
+        )
+        self.assertTrue(md.endswith(r"\* 说明事项"))
+
+    def test_table_superscript_footnotes_keep_isolated_citations_and_safe_bold(self) -> None:
+        md = html_to_markdown(
+            "<table><tr><th>备注</th><th>记录</th></tr><tr>"
+            "<td>见[1]。<strong>小结<sup>†</sup></strong>，校对<sup>‡</sup>。</td>"
+            "<td><strong>条目</strong><strong><sup>*</sup></strong>，</td>"
+            "</tr></table>"
+        )
+        self.assertIn(r"| 见[1]。**小结^†^**，校对^‡^。 | **条目****^\*^**， |", md)
+
+    def test_table_superscript_footnotes_leave_ambiguous_contexts_alone(self) -> None:
+        for cell, expected in (
+            ("普通星号 * 与 ** 和 <sup>2</sup>", r"普通星号 \* 与 \*\* 和 2"),
+            ("<strong>加粗<sup>*</sup></strong>接续", r"**加粗\***接续"),
+            (
+                '<a href="https://example.invalid/notes">说明<sup>*</sup></a>',
+                r"[说明\*](https://example.invalid/notes)",
+            ),
+            ("$x^2$ 与 <sup>*</sup>", r"$x^2$ 与 \*"),
+            ("x^2 和 <sup>†</sup>", "x^2 和 †"),
+            ("++编辑说明<sup>†</sup>++", "++编辑说明†++"),
+            (
+                "另见 https://example.invalid/path<sup>*</sup>",
+                r"另见 https://example.invalid/path\*",
+            ),
+            ("代码 <code>A*B</code> 与 <sup>*</sup>", r"代码 `A*B` 与 \*"),
+            ("<math><mi>x</mi></math> 与 <sup>*</sup>", r"x 与 \*"),
+            ("<sup> *</sup>与<sup><strong>*</strong></sup>", r"\*与**\***"),
+            (r"原文\<sup>*</sup>下文", r"原文\\*下文"),
+            ("原文|<sup>*</sup>下文", r"原文|\*下文"),
+            ("原文 `x`<sup>*</sup>下文", r"原文 `x`\*下文"),
+            ("原文 [<sup>*</sup>](entry)", r"原文 [\*](entry)"),
+            ("见![1]与<sup>*</sup>", r"见\![1]与\*"),
+            ("见[1][2]与<sup>*</sup>", r"见[1][2]与\*"),
+            ("见[1] [2]与<sup>*</sup>", r"见[1] [2]与\*"),
+            ("见[1](/附件)与<sup>*</sup>", r"见[1](/附件)与\*"),
+            ("见([1])与<sup>*</sup>", r"见([1])与\*"),
+            ("[1]: 附件<sup>*</sup>", r"[1]: 附件\*"),
+            ("<strong>加粗<sup>*</sup>后续</strong>。", r"**加粗\*后续**。"),
+            ("<strong><b>加粗<sup>*</sup></b></strong>。", r"****加粗\*****。"),
+            ("<strong>尾空格<sup>* </sup></strong>。", r"**尾空格\*** 。"),
+            ("<strong><em>加粗</em><sup>*</sup></strong>。", r"***加粗*\***。"),
+            ("<strong>加粗<sup>*</sup></strong><strong>后续</strong>。", r"**加粗\*****后续**。"),
+        ):
+            with self.subTest(cell=cell):
+                md = html_to_markdown(
+                    f"<table><tr><th>甲</th><th>乙</th></tr><tr><td>{cell}</td><td>值</td></tr></table>"
+                )
+                self.assertEqual(md.splitlines()[-1], f"| {expected} | 值 |")
+
     def test_table_images_use_the_registered_source_in_place(self) -> None:
         base = "https://example.ustc.edu.cn/news/1"
         url = "https://example.ustc.edu.cn/hall.jpg"

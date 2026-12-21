@@ -89,6 +89,21 @@ _HAN_CHARACTER = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]"
 _BOLD_LAYOUT_STYLE = re.compile(
     r"\b(?:content|direction|display|line-break|visibility|white-space)\s*:", re.I
 )
+_TABLE_FOOTNOTE_MARKS = {"*", "**", "†", "‡", "¥", "■", "□"}
+_TABLE_FOOTNOTE_DELIMITERS = re.compile(r"[!\\`\[\]<>|$^~]|\+\+|==")
+_ISOLATED_NUMERIC_CITATION = re.compile(r"(?<![!\[\](])\[[0-9]+\](?![\]():]|\s*\[)")
+_TABLE_FOOTNOTE_PROTECTED = _VERBATIM_TAGS | {
+    "a",
+    "del",
+    "em",
+    "i",
+    "math",
+    "mjx-container",
+    "s",
+    "strike",
+    "sub",
+    "sup",
+}
 
 # Residue line left after a visit counter/share widget is stripped, e.g.
 # ``2026-07-06 | 查看:`` — only dates, separators, and counter vocabulary.
@@ -123,6 +138,10 @@ def local_image_url(url: str) -> str:
 
 
 class _ArticleConverter(MarkdownConverter):
+    def __init__(self, **options):
+        super().__init__(**options)
+        self._footnote_cells: dict[int, bool] = {}
+
     def convert_a(self, el, text, parent_tags):
         if (
             ("[" in text or "]" in text)
@@ -146,6 +165,38 @@ class _ArticleConverter(MarkdownConverter):
         if "_noformat" not in parent_tags:
             text = text.replace("!", r"\!")
         return text
+
+    def convert_sup(self, el, text, parent_tags):
+        if (
+            "table" in parent_tags
+            and parent_tags & {"td", "th"}
+            and not parent_tags & _TABLE_FOOTNOTE_PROTECTED
+            and all(child.name in {"span", "font"} for child in el.find_all(True))
+        ):
+            mark = el.get_text()
+            cell = el.find_parent(["td", "th"])
+            if (
+                cell is not None
+                and mark in _TABLE_FOOTNOTE_MARKS
+                and text == mark.replace("*", r"\*")
+                and (not parent_tags & _BOLD_TAGS or _safe_bold_footnote(el))
+            ):
+                cell_key = id(cell)
+                if cell_key not in self._footnote_cells:
+                    # The reader matches caret pairs within each Markdown text node.
+                    # Keep authored delimiters, bare URLs and verbatim or math cells intact.
+                    content = cell.get_text()
+                    self._footnote_cells[cell_key] = not (
+                        _TABLE_FOOTNOTE_DELIMITERS.search(
+                            _ISOLATED_NUMERIC_CITATION.sub(" ", content)
+                        )
+                        or _BARE_LINK.search(content)
+                        or cell.find(["math", "mjx-container", *_VERBATIM_TAGS])
+                        or cell.select_one("[data-latex], .katex, .MathJax")
+                    )
+                if self._footnote_cells[cell_key]:
+                    return f"^{text}^"
+        return super().convert_sup(el, text, parent_tags)
 
     def convert_img(self, el, text, parent_tags):
         # Base64-inlined images are unusable in Markdown and can be megabytes.
@@ -1143,6 +1194,25 @@ def _closed_bold_edge(edge: str, adjacent: str) -> bool:
         and not adjacent.isspace()
         and adjacent not in punctuation
         and not category(adjacent).startswith("P")
+    )
+
+
+def _safe_bold_footnote(node: Tag) -> bool:
+    bold = node.find_parent(_BOLD_TAGS)
+    if (
+        bold is None
+        or _inline_neighbor(node, before=False) is not None
+        or bold.find_parent(_BOLD_TAGS)
+        or any(
+            child.name != "sup" and child.name not in _TRANSPARENT_INLINE
+            for child in bold.find_all(True)
+        )
+    ):
+        return False
+    # The closing caret is punctuation. Keep the emphasis boundary stable.
+    following = _inline_neighbor(bold, before=False)
+    return not isinstance(following, Tag) and _closed_bold_edge(
+        "^", _adjacent_text_char(following, before=False)
     )
 
 
