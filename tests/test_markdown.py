@@ -12,6 +12,51 @@ from ustc_crawler.markdown import (
 
 
 class HtmlToMarkdownTests(unittest.TestCase):
+    def test_pasted_editor_switches_do_not_become_link_destinations(self) -> None:
+        md = html_to_markdown(
+            '<p><a href="https://example.org/paper.pdf&quot; /h">下载论文</a></p>'
+            '<p><a href="https://example.org/news normalLink /tdkey a1 /tdfe -10 '
+            '/tdfn https%3A/example.org/news /tdfu https:/example.org/news /tdlt inline">'
+            "https://example.org/news</a></p>"
+            '<p><a href="https://example.org/film/ &lt;br/&gt;">https://example.org/film/</a></p>',
+            base_url="https://example.org/",
+        )
+        self.assertEqual(
+            md.splitlines()[::2],
+            [
+                "[下载论文](https://example.org/paper.pdf)",
+                "<https://example.org/news>",
+                "<https://example.org/film/>",
+            ],
+        )
+
+    def test_shared_video_and_doi_need_recognizable_boundaries(self) -> None:
+        md = html_to_markdown(
+            '<p><a href="https://example.org/press/: https:/doi.org/10.1234/abc.12">'
+            "<span>doi.org/10.1234/abc.12</span></a></p>"
+            '<p><a href="https://v.douyin.com/ab-CD1/ x@y.zz 02/28 abc:/">观看</a></p>'
+            '<p><a href="/reports/Draft copy.pdf?q=open day">查看</a></p>',
+            base_url="https://example.org/",
+        )
+        self.assertIn("[doi.org/10.1234/abc.12](https://doi.org/10.1234/abc.12)", md)
+        self.assertIn("[观看](https://v.douyin.com/ab-CD1/)", md)
+        self.assertIn("[查看](https://example.org/reports/Draft%20copy.pdf?q=open+day)", md)
+
+    def test_ambiguous_pasted_addresses_keep_only_the_readable_label(self) -> None:
+        for link in (
+            "https://example.org/press/: https:/doi.org/10.1234/abc.12",
+            "https://example.org/article normalLink /tdkey a1 /tdfu https:/other.org",
+            "https://example.org/film/ &lt;br/&gt;",
+            "https://twitter.com/example user?lang=en",
+            "https://example.org/ https://other.org/",
+        ):
+            with self.subTest(link=link):
+                md = html_to_markdown(
+                    f'<p><a href="{link}">另见<strong>原文</strong></a></p>',
+                    base_url="https://example.org/",
+                )
+                self.assertEqual(md.strip(), "另见**原文**")
+
     def test_spaces_in_link_paths_do_not_end_the_markdown_destination(self) -> None:
         md = html_to_markdown(
             '<p><a href="../docs/报告 2025%20(2).pdf" title="校内 公告">报告 2025</a></p>'
