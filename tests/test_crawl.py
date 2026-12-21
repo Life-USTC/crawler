@@ -1544,7 +1544,11 @@ class ZHCRollingRefreshTests(unittest.IsolatedAsyncioTestCase):
         resumed = self._crawler()
         await resumed._seed_queue()
         item = resumed.queue.get_nowait()
-        self._serve_article(resumed, self.listing_day)
+        self._serve_article(
+            resumed,
+            self.listing_day,
+            body=f'<p>新一期通知：调剂记录已更新。</p><p>2015-04-13 <a href="{self.target}">旧记录</a></p>',
+        )
         await resumed._process(*item[2:])
         row = (
             store_core(resumed.store)
@@ -1553,6 +1557,7 @@ class ZHCRollingRefreshTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(row["published_at"], self.listing_day.isoformat())
         self.assertIn("新一期通知", row["body_text"])
+        self.assertEqual(resumed.store.article_hint(self.target), self.listing_day.isoformat())
 
     async def test_rolling_refresh_still_obeys_since_and_listing_provenance(self) -> None:
         for since, day, access, depth in (

@@ -1136,6 +1136,10 @@ class AsyncCrawler:
             )
         links = [(target, "asset" if looks_like_asset(target) else "page") for target in page.links]
         self.store.save_links(url, source_id, links)
+        if refresh_day:
+            # An old record inside a rolling notice can link back to the notice
+            # itself. Its date must not replace the corroborated publication date.
+            page.link_dates[url] = refresh_day.isoformat()
         for target, published_at in page.link_dates.items():
             self.store.save_article_hint(target, published_at, url)
         fresh_attachment_links: set[str] = set()
