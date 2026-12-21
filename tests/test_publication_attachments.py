@@ -1,16 +1,19 @@
 import asyncio
 import hashlib
 import json
+import struct
 from contextlib import closing
 from datetime import datetime
 from io import BytesIO
 from unittest.mock import patch
 from zipfile import ZipFile
+from zlib import crc32
 
 import httpx
 import pytest
 from sqlalchemy import event, select
 
+from ustc_crawler.canonicalize import document_download_error
 from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, _is_xml, run_crawl
 from ustc_crawler.db.models import Article, Page, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
@@ -118,16 +121,49 @@ def _zip_file():
     return data.getvalue()
 
 
+def _rar4(files=1, flags=0, main_flags=0):
+    def block(kind, flags, data):
+        head = struct.pack("<BHH", kind, flags, 7 + len(data)) + data
+        return struct.pack("<H", crc32(head) & 0xFFFF) + head
+
+    main = block(0x73, main_flags, bytes(6))
+    file = struct.pack("<IIBIIBBHI", 1, 1, 2, crc32(b"x"), 0, 20, 0x30, 1, 0)
+    entry = block(0x74, 0x8000 | flags, file + b"f") + b"x"
+    return b"Rar!\x1a\x07\x00" + main + entry * files + block(0x7B, 0x4000, b"")
+
+
+def _rar5(files=1, flags=2, main_flags=0):
+    # All integers in these short stored-file headers fit in a one-byte vint.
+    def block(data):
+        head = bytes([len(data)]) + data
+        return struct.pack("<I", crc32(head)) + head
+
+    main = block(bytes([1, 0, main_flags]))
+    entry = block(bytes([2, flags, 1, 4, 1, 0]) + struct.pack("<I", crc32(b"x")) + b"\0\0\1f")
+    end = block(bytes([5, 0, 0]))
+    return b"Rar!\x1a\x07\x01\x00" + main + (entry + b"x") * files + end
+
+
+@pytest.mark.parametrize(
+    ("ext", "archive_bytes", "mime"),
+    [
+        ("zip", _zip_file(), "application/zip"),
+        ("rar", _rar4(), "application/vnd.rar"),
+        ("rar", _rar5(), "application/vnd.rar"),
+    ],
+)
 @pytest.mark.parametrize("incremental", [False, True])
-def test_only_article_zip_downloads_survive_a_restart(make_store, make_source_config, incremental):
+def test_only_article_archives_survive_a_restart(
+    make_store, make_source_config, incremental, ext, archive_bytes, mime
+):
     source = make_source_config(seed_urls=[])
     store = make_store(source)
     store.enqueue(URL, source.id, 1, ROOT)
-    download = ROOT + "files/42.ZIP%20?version=1"
+    download = ROOT + f"files/42.{ext.upper()}%20?version=1"
     html = _html(urls=[download]).replace(
-        ">附件</a>", """ sudyfile-attr="{'title':'报名表汇总.zip'}">附件</a>"""
+        ">附件</a>", f""" sudyfile-attr="{{'title':'报名表汇总.{ext}'}}">附件</a>"""
     )
-    html = html.replace("</body>", '<nav><a href="/site.zip">网站下载</a></nav></body>')
+    html = html.replace("</body>", f'<nav><a href="/site.{ext}">网站下载</a></nav></body>')
     options = CrawlOptions(
         db_path=str(store.db_path),
         data_dir=str(store.data_dir),
@@ -145,9 +181,10 @@ def test_only_article_zip_downloads_survive_a_restart(make_store, make_source_co
     assert [(r["url"], r["linked_document"]) for r in store.pending()] == [(download, True)]
     original = _batch(store, "original").items[0]
     IngestionOutbox(store.database).mark_batch("original", status="acked")
-    store.enqueue(ROOT + "unrelated.zip", source.id, 1, ROOT)
-    body = _zip_file()
-    received = FetchResponse(download, ROOT + "opaque", 200, "application/octet-stream", {}, body)
+    store.enqueue(ROOT + "unrelated." + ext, source.id, 1, ROOT)
+    received = FetchResponse(
+        download, ROOT + "opaque", 200, "application/octet-stream", {}, archive_bytes
+    )
     options.max_pages = 10
     with (
         patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
@@ -157,19 +194,79 @@ def test_only_article_zip_downloads_survive_a_restart(make_store, make_source_co
         assert run_crawl(options)["attachment_updates"] == 1
         assert run_crawl(options)["attachment_updates"] == 0
         fetch.assert_awaited_once_with(download, max_bytes=32 * 1024 * 1024)
-    updated = _batch(store, "with-zip").items[0]
+    updated = _batch(store, "with-archive").items[0]
     assert updated.objects[:2] == original.objects and len(updated.objects) == 3
     archive = updated.objects[-1]
-    assert archive.source_url == download and archive.content_type == "application/zip"
-    assert archive.sha256 == hashlib.sha256(body).hexdigest()
-    assert archive.filename == "报名表汇总.zip"
+    assert archive.source_url == download and archive.content_type == mime
+    assert archive.sha256 == hashlib.sha256(archive_bytes).hexdigest()
+    assert archive.filename == f"报名表汇总.{ext}"
 
 
-@pytest.mark.parametrize("body", [b"<html>login</html>", b"PK\x03\x04invalid", _zip_file()[:-8]])
-def test_invalid_zip_is_not_a_public_download(make_store, make_source_config, body):
+@pytest.mark.parametrize("archive", [_rar4, _rar5])
+def test_rar_must_have_complete_bounded_headers_and_a_file(archive):
+    url = ROOT + "uploads/cases.rar"
+    body = archive()
+    assert not document_download_error(url, body)
+    for limit in range(len(body)):
+        assert document_download_error(url, body[:limit])
+    for index in (10, 22, -2):
+        damaged = bytearray(body)
+        damaged[index] ^= 0x20
+        assert document_download_error(url, bytes(damaged))
+    assert not document_download_error(url, archive(8192))
+    for invalid in (
+        archive(0),
+        archive(8193),
+        archive(main_flags=1),
+        _rar4(main_flags=0x80),
+        body + b"more",
+        _zip_file(),
+    ):
+        assert document_download_error(url, invalid)
+
+
+@pytest.mark.parametrize(
+    ("requested", "accepted"),
+    [("download?fileid=5", True), ("files/guide.zip", False)],
+)
+def test_same_site_archive_redirect_keeps_the_original_article_link(
+    make_store, make_source_config, requested, accepted
+):
     source = make_source_config(seed_urls=[])
     store = make_store(source)
-    url = ROOT + "files/data.zip"
+    url = ROOT + requested
+    article = extract_page(URL, _html(urls=[url]), "text/html", source.id).article
+    store.save_article_and_enqueue_for_sync(article, document_urls={url})
+    store.enqueue(url, source.id, 2, URL)
+    response = FetchResponse(
+        url, ROOT + "files/name.rar", 200, "application/octet-stream", {}, _rar5()
+    )
+    with patch("ustc_crawler.crawl.Fetcher.fetch", return_value=response):
+        result = _resume(store, source)
+    if accepted:
+        assert result["attachment_updates"] == 1
+        [obj] = [f for f in _batch(store, "named").items[0].objects if f.kind == "asset"]
+        assert obj.source_url == url and obj.content_type == "application/vnd.rar"
+        assert obj.sha256 == hashlib.sha256(response.body).hexdigest()
+    else:
+        assert result["errors"] == 1 and not store.asset_paths_for_article(URL)
+
+
+@pytest.mark.parametrize(
+    ("ext", "body"),
+    [
+        ("zip", b"<html>login</html>"),
+        ("zip", b"PK\x03\x04invalid"),
+        ("zip", _zip_file()[:-8]),
+        ("rar", b"Rar!\x1a\x07\x01\x00" + bytes(4) + b"\x80" * 12),
+        ("rar", _rar4(flags=1)),
+        ("rar", _rar5(flags=2 | 0x10)),
+    ],
+)
+def test_invalid_archive_is_not_a_public_download(make_store, make_source_config, ext, body):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    url = ROOT + "files/data." + ext
     article = extract_page(URL, _html(urls=[url]), "text/html", source.id).article
     store.save_article_and_enqueue_for_sync(article, document_urls={url})
     store.enqueue(url, source.id, 2, URL)
@@ -191,15 +288,18 @@ def test_invalid_zip_is_not_a_public_download(make_store, make_source_config, bo
     assert not store.asset_paths_for_article(URL)
 
 
-def test_zip_redirect_must_stay_with_its_public_source(make_store, make_source_config):
+@pytest.mark.parametrize(("ext", "body"), [("zip", _zip_file()), ("rar", _rar5())])
+def test_archive_redirect_must_stay_with_its_public_source(
+    make_store, make_source_config, ext, body
+):
     source = make_source_config(seed_urls=[])
     store = make_store(source)
-    url = ROOT + "files/guide.zip"
+    url = ROOT + "files/guide." + ext
     article = extract_page(URL, _html(urls=[url]), "text/html", source.id).article
     store.save_article_and_enqueue_for_sync(article, document_urls={url})
     store.enqueue(url, source.id, 2, URL)
-    redirect = "https://another.example.test/files/guide.zip"
-    response = FetchResponse(url, redirect, 200, "application/zip", {}, _zip_file())
+    redirect = "https://another.example.test/files/guide." + ext
+    response = FetchResponse(url, redirect, 200, "application/octet-stream", {}, body)
     with patch("ustc_crawler.crawl.Fetcher.fetch", return_value=response):
         result = _resume(store, source)
     assert result["errors"] == 1 and result["attachment_updates"] == 0
@@ -829,6 +929,31 @@ def test_webplus_metadata_cannot_choose_the_extension_or_overwrite_a_local_name(
     assert files[urls[1]].filename == paths[urls[1]][0].name
     assert files[urls[2]].filename == "自定义标题.docx"
     assert all(f.local_path == str(paths[url][0]) for url, f in files.items())
+
+
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        ("/userfiles/files/案例参考.rar", "案例参考.rar"),
+        ("/userfiles/files/案例参考.zip", None),
+        ("/userfiles/files/../案例参考.rar", None),
+        ("/userfiles/files/案例参考.exe.rar", None),
+        ("/userfiles/files/隐藏\u202e.rar", None),
+        ("/userfiles/files/CON.rar", None),
+    ],
+)
+def test_rar_upload_caption_can_name_only_the_verified_archive(tmp_path, label, expected):
+    url = ROOT + "files/42.rar"
+    data = _rar4()
+    path = tmp_path / (hashlib.sha256(data).hexdigest() + ".rar")
+    path.write_bytes(data)
+    html = _html(urls=[url]).replace(">附件</a>", f">{label}</a>")
+    article = extract_page(URL, html, "text/html", "news").article
+    files = spool_article_objects(
+        article, tmp_path, asset_paths={url: (path, "application/vnd.rar")}
+    )
+    [archive] = [x for x in files if x.kind == "asset"]
+    assert archive.filename == (expected or path.name)
 
 
 def test_webplus_fallback_ignores_ambiguous_unsafe_or_unrelated_names(tmp_path):

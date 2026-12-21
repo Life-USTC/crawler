@@ -6,6 +6,8 @@ from io import BytesIO
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
+from .rar import valid_rar
+
 TRACKING_QUERY_KEYS = {
     "fbclid",
     "gclid",
@@ -170,8 +172,12 @@ _OFFICE_DOCUMENTS = {
 }
 
 
-def zip_attachment_url(url: str) -> bool:
-    return asset_path_for_suffix(urlsplit(url).path).lower().endswith(".zip")
+_ARCHIVES = {".zip": "application/zip", ".rar": "application/vnd.rar"}
+
+
+def archive_suffix(url: str) -> str:
+    path = asset_path_for_suffix(urlsplit(url).path).lower()
+    return next((ext for ext in _ARCHIVES if path.endswith(ext)), "")
 
 
 def _package_members(body: bytes) -> set[str]:
@@ -203,15 +209,18 @@ def _package_members(body: bytes) -> set[str]:
 def document_download_error(url: str, body: bytes) -> str:
     if looks_like_document_error(body):
         return "document download returned an HTML error page"
-    if zip_attachment_url(url) and not _package_members(body):
+    archive = archive_suffix(url)
+    if archive == ".zip" and not _package_members(body):
         return "document download returned an invalid or empty ZIP package"
+    if archive == ".rar" and not valid_rar(body):
+        return "document download returned an invalid or empty RAR archive"
     return ""
 
 
 def download_media_type(url: str, declared: str, body: bytes) -> str:
     """Normalize archive and Office labels after download validation."""
-    if zip_attachment_url(url):
-        return "application/zip"
+    if archive := archive_suffix(url):
+        return _ARCHIVES[archive]
     if not body.startswith(b"PK\x03\x04") or declared.partition(";")[0].strip().lower() not in {
         "application/msword",
         "application/vnd.ms-excel",
@@ -234,7 +243,7 @@ def download_media_type(url: str, declared: str, body: bytes) -> str:
 
 DOCUMENT_RE = re.compile(
     r"\.(?:pdf|docx?|pptx?|ppsx?|xlsx?|csv|odt|ods|odp|rtf|wps|et|dps|caj|epub|tex|txt|md|pages|numbers|key|"
-    r"zip|mp4|webm|mov|mkv|avi|mp3|m4a|wav|ogg)(?:$|[?#])",
+    r"zip|rar|mp4|webm|mov|mkv|avi|mp3|m4a|wav|ogg)(?:$|[?#])",
     re.IGNORECASE,
 )
 

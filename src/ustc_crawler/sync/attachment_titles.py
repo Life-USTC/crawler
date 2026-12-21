@@ -13,16 +13,28 @@ from .models import LocalObjectManifest
 # Read the simple title record only. Never interpret a script, accept a path or
 # take an extension from an editor field.
 _STEM = re.compile(r"[\w +\-()（）【】《》，、]{1,60}")
-_TITLE = re.compile(r"\{\s*'title'\s*:\s*'([^']{1,100})\.(pdf|docx?|xlsx?|pptx?|zip)'\s*\}", re.I)
+_TITLE = re.compile(
+    r"\{\s*'title'\s*:\s*'([^']{1,100})\.(pdf|docx?|xlsx?|pptx?|zip|rar)'\s*\}", re.I
+)
 _GENERIC = re.compile(
     r"(?:附件|下载|点击下载|文件|download) *[0-9]*|con|prn|aux|nul|com\d|lpt\d", re.I
 )
 _GROUP = re.compile(r"[0-9]{3,4}(?: *[（(][0-9]{1,2}[）)])?")
-_FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"}, {".zip"})
+_RAR_CAPTION = re.compile(r"/userfiles/files/([^/\\]{1,60})\.(rar)", re.I)
+_FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"}, {".zip"}, {".rar"})
 
 
 def _filename(link: Tag, title: str, suffix: str) -> str | None:
-    match = _TITLE.fullmatch(str(link.get("sudyfile-attr", "")).strip())
+    label = link.get_text(strip=True)
+    # The MBA site displays the original upload path beside a UUID URL.
+    # Take only a single safe name when the stored file is also a RAR.
+    if not link.has_attr("sudyfile-attr"):
+        match = _RAR_CAPTION.fullmatch(label)
+        if not match or suffix.lower() != ".rar":
+            return None
+        label = ""
+    else:
+        match = _TITLE.fullmatch(str(link.get("sudyfile-attr", "")).strip())
     if not match:
         return None
     # Legacy Office objects can have a .doc storage name and a .docx title.
@@ -33,7 +45,6 @@ def _filename(link: Tag, title: str, suffix: str) -> str | None:
     stem = match[1].strip()
     if not _STEM.fullmatch(stem) or _GENERIC.fullmatch(stem) or re.search(r"[a-fA-F0-9]{12}", stem):
         return None
-    label = link.get_text(strip=True)
     if _GROUP.fullmatch(stem) and _STEM.fullmatch(title) and len(title) + len(stem) + 3 <= 60:
         if label and label != f"{match[1]}.{match[2]}":
             return None
@@ -47,7 +58,7 @@ def attachment_titles(
     article: ArticleDocument, objects: list[LocalObjectManifest], aliases: dict[str, str]
 ) -> dict[str, str]:
     """Return unambiguous editor labels for generated filenames in this snapshot."""
-    if "sudyfile-attr" not in article.body_html:
+    if "sudyfile-attr" not in article.body_html and "/userfiles/files/" not in article.body_html:
         return {}
     by_url: dict[str, set[str]] = defaultdict(set)
     suffixes = {}
@@ -80,7 +91,9 @@ def attachment_titles(
             continue
         if link.get("title"):
             choices[digest].add(None)
-        elif link.has_attr("sudyfile-attr"):
+        elif link.has_attr("sudyfile-attr") or link.get_text(strip=True).startswith(
+            "/userfiles/files/"
+        ):
             choices[digest].add(_filename(link, article.title, suffixes[digest]))
         elif (label := link.get_text(strip=True)) and not _GENERIC.fullmatch(label):
             choices[digest].add(None)
