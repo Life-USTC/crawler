@@ -5,7 +5,6 @@ import base64
 import fcntl
 import hashlib
 import ipaddress
-import itertools
 import json
 import os
 import re
@@ -14,6 +13,8 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import closing
+from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -29,6 +30,11 @@ from .image_archive import HASH, MAX_BYTES, RASTER_TYPES, LocalImage, _origin_re
 
 PREFIX = "publications/images/url-sha256/"
 BUCKET = "life-ustc-publications"
+HOST = re.compile(r"[a-z0-9.-]{1,253}\Z")
+NUMERIC_HOST = re.compile(
+    r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}\Z",
+    re.IGNORECASE,
+)
 
 
 class ImageBucket:
@@ -116,6 +122,7 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS result (
             server TEXT NOT NULL, hash TEXT NOT NULL, status TEXT NOT NULL,
             retry_at REAL NOT NULL, host TEXT NOT NULL, PRIMARY KEY(server,hash));
+        CREATE INDEX IF NOT EXISTS r2_result_due ON result(server,retry_at,status,hash);
         CREATE TABLE IF NOT EXISTS origin_cooldown (
             server TEXT NOT NULL, host TEXT NOT NULL, retry_at REAL NOT NULL,
             PRIMARY KEY(server,host));
@@ -157,15 +164,22 @@ def enqueue(crawler, db):
             for created, entries, source in rows:
                 if not entries or entries == "{}":
                     continue
-                blocked = json.loads(source).get("blockedHosts") or []
+                # Block rules can be single DNS labels, unlike fetchable hosts.
+                blocked = tuple(
+                    rule.strip().lower().removesuffix(".")
+                    for rule in json.loads(source).get("blockedHosts") or []
+                )
                 for digest, url in json.loads(entries).items():
+                    if not isinstance(url, str):
+                        continue
                     if hashlib.sha256(url.encode()).hexdigest() != digest:
                         continue
-                    host = urlsplit(url).hostname
-                    if (
-                        not host
-                        or not re.fullmatch(r"[a-z0-9.-]{1,253}", host)
-                        or any(host == h.lower() or host.endswith("." + h.lower()) for h in blocked)
+                    try:
+                        host = _normalized_archive_host(urlsplit(url).hostname)
+                    except ValueError:
+                        continue
+                    if host is None or any(
+                        host == rule or host.endswith("." + rule) for rule in blocked
                     ):
                         continue
                     db.execute(
@@ -180,6 +194,106 @@ def enqueue(crawler, db):
                 (watermark if watermark is not None else end,),
             )
         last = end
+
+
+@lru_cache(maxsize=8192)
+def _normalized_archive_host(value: str | None) -> str | None:
+    """Match server host normalization and reject local or numeric address hosts."""
+    if not value:
+        return None
+    host = value.strip().lower().removesuffix(".")
+    if (
+        not HOST.fullmatch(host)
+        or "." not in host
+        or host.startswith(".")
+        or host.endswith(".")
+        or ".." in host
+        or NUMERIC_HOST.fullmatch(host)
+    ):
+        return None
+    for suffix in ("localhost", "local", "internal", "intranet", "home.arpa", "lan"):
+        if host == suffix or host.endswith("." + suffix):
+            return None
+    return host
+
+
+def _valid_archive_source(url: str | None, host: str | None) -> bool:
+    expected_host = _normalized_archive_host(host)
+    if not url or expected_host is None:
+        return False
+    try:
+        target = urlsplit(url)
+        return (
+            target.scheme in ("http", "https")
+            and target.username is None
+            and target.password is None
+            and target.port in (None, 443 if target.scheme == "https" else 80)
+            and _normalized_archive_host(target.hostname) == expected_host
+        )
+    except ValueError:
+        return False
+
+
+def _candidates(db, queue, cutoff, deadline, page_size):
+    """Page by immutable sort keys. A retry scheduled in this run cannot re-enter."""
+    if queue == "new":
+        query = """
+            SELECT s.hash,s.url,s.host,s.attempts,s.created FROM r2_sources s
+            LEFT JOIN result r ON r.server=? AND r.hash=s.hash WHERE r.hash IS NULL
+        """
+        params = (SERVER,)
+        order = "s.created DESC,s.hash"
+        cursor = "s.created<? OR (s.created=? AND s.hash>?)"
+    else:
+        query = """
+            SELECT s.hash,s.url,s.host,s.attempts,r.retry_at,s.created FROM result r
+            JOIN r2_sources s ON s.hash=r.hash WHERE r.server=? AND r.retry_at<=?
+            AND r.status NOT IN ('archived','already_archived')
+        """
+        query += " AND r.status='retry'" if queue == "transient" else " AND r.status!='retry'"
+        params = (SERVER, cutoff)
+        order = "r.retry_at,s.created,s.hash"
+        cursor = "(r.retry_at,s.created,s.hash)>(?,?,?)"
+    query += """
+        AND NOT EXISTS (SELECT 1 FROM origin_cooldown c
+                        WHERE c.server=? AND c.host=s.host AND c.retry_at>unixepoch())
+    """
+    after = ()
+    while time.monotonic() < deadline:
+        where = f" AND ({cursor})" if after else ""
+        rows = db.execute(
+            f"{query}{where} ORDER BY {order} LIMIT ?", (*params, SERVER, *after, page_size)
+        ).fetchall()
+        for row in rows:
+            if time.monotonic() >= deadline:
+                return
+            if _valid_archive_source(row[1], row[2]):
+                yield row[:4]
+        if len(rows) < page_size:
+            return
+        last = rows[-1]
+        # New items compare the same timestamp twice in a mixed direction key.
+        after = (last[4], last[4] if queue == "new" else last[5], last[0])
+
+
+def _job_order(new_jobs, transient_jobs, historical_jobs, limit, is_ready):
+    """Take turns without prefetching the next job before a possible HTTP 429."""
+    fresh, transient, historical = (
+        filter(is_ready, queue) for queue in (new_jobs, transient_jobs, historical_jobs)
+    )
+
+    def turns():
+        while True:
+            advanced = False
+            for queue in (fresh, transient, historical, fresh):
+                job = next(queue, None)
+                if job is not None:
+                    advanced = True
+                    yield job
+            if not advanced:
+                return
+
+    yield from islice(turns(), limit)
 
 
 class OriginError(Exception):
@@ -231,16 +345,20 @@ def download(url, host):
     ) as client:
         for _ in range(6):
             target = httpx.URL(url)
+            request_host = _normalized_archive_host(host)
+            target_host = _normalized_archive_host(target.host)
             if (
                 target.scheme not in ("http", "https")
                 or target.userinfo
                 or target.port
-                or target.host != host
-                or "." not in host
+                or request_host is None
+                or target_host != request_host
             ):
                 raise OriginError("origin_redirect_disallowed")
             addresses = socket.getaddrinfo(
-                host, 443 if target.scheme == "https" else 80, type=socket.SOCK_STREAM
+                request_host,
+                443 if target.scheme == "https" else 80,
+                type=socket.SOCK_STREAM,
             )
             ips = [ipaddress.ip_address(a[4][0]) for a in addresses]
             if not ips or not all(ip.is_global and not ip.is_multicast for ip in ips):
@@ -249,8 +367,8 @@ def download(url, host):
             with client.stream(
                 "GET",
                 target.copy_with(host=str(address)),
-                headers={"Host": host},
-                extensions={"sni_hostname": host},
+                headers={"Host": request_host},
+                extensions={"sni_hostname": request_host},
             ) as response:
                 if response.is_redirect and response.has_redirect_location:
                     url = str(target.join(response.headers["location"]))
@@ -297,6 +415,8 @@ def record(db, digest, host, stage, outcome, status, retry_at=0):
 
 def archive_one(bucket, db, crawler, root, job):
     digest, url, host, attempts = job
+    if not _valid_archive_source(url, host):
+        return "origin_redirect_disallowed"
     spool = root / "r2-spool" / digest
     retry = time.time() + min(86400, 900 * 2 ** min(attempts, 7))
     stage = "head"
@@ -359,43 +479,44 @@ def process(root, credentials, limit, budget):
     ):
         initialize(db)
         enqueue(crawler, db)
-        # Alternate new and retried work so historical failures cannot starve new publications.
-        jobs = db.execute(
-            """
-            SELECT s.hash,s.url,s.host,s.attempts FROM r2_sources s
-            LEFT JOIN result r ON r.server=? AND r.hash=s.hash
-            WHERE NOT EXISTS (SELECT 1 FROM origin_cooldown c WHERE c.server=? AND c.host=s.host AND c.retry_at>unixepoch())
-            AND (r.hash IS NULL OR (r.status NOT IN ('archived','already_archived')
-                   AND r.retry_at<=unixepoch()))
-            ORDER BY s.created DESC LIMIT ?
-        """,
-            (SERVER, SERVER, limit),
-        ).fetchall()
-        retries = db.execute(
-            """
-            SELECT s.hash,s.url,s.host,s.attempts FROM result r
-            JOIN r2_sources s ON s.hash=r.hash WHERE r.server=? AND r.status='retry'
-            AND NOT EXISTS (SELECT 1 FROM origin_cooldown c WHERE c.server=r.server AND c.host=s.host AND c.retry_at>unixepoch())
-            AND r.retry_at<=unixepoch() ORDER BY r.retry_at LIMIT ?
-        """,
-            (SERVER, limit),
-        ).fetchall()
-        seen = set()
+        deadline = start + budget
+        cutoff = int(time.time())
+        queues = (
+            _candidates(db, name, cutoff, deadline, max(64, limit))
+            for name in ("new", "transient", "historical")
+        )
+        # SQL excludes cooled hosts from later pages. Check the current page
+        # again after a 429, even when the next URL is in a different queue.
+        cooled = {}
+
+        def is_ready(job):
+            host = job[2]
+            if host not in cooled:
+                row = db.execute(
+                    "SELECT retry_at FROM origin_cooldown WHERE server=? AND host=?",
+                    (SERVER, host),
+                ).fetchone()
+                cooled[host] = row[0] if row else 0
+            return cooled[host] <= time.time()
+
         next_start = 0
-        for job in itertools.chain.from_iterable(itertools.zip_longest(jobs, retries)):
-            if not job or job[0] in seen:
-                continue
-            if len(seen) >= limit or time.monotonic() - start >= budget:
+        for job in _job_order(*queues, limit, is_ready):
+            elapsed = time.monotonic() - start
+            remaining = budget - elapsed
+            if remaining <= 0:
                 break
-            if db.execute(
-                "SELECT 1 FROM origin_cooldown WHERE server=? AND host=? AND retry_at>unixepoch()",
-                (SERVER, job[2]),
-            ).fetchone():
-                continue
-            time.sleep(max(0, next_start - time.monotonic()))
+            delay = max(0, next_start - time.monotonic())
+            if delay >= remaining:
+                break
+            if delay:
+                time.sleep(delay)
+            if time.monotonic() - start >= budget:
+                break
             next_start = time.monotonic() + 2
-            seen.add(job[0])
-            counts[archive_one(bucket, db, crawler, root, job)] += 1
+            outcome = archive_one(bucket, db, crawler, root, job)
+            counts[outcome] += 1
+            if outcome == "origin_http_429":
+                cooled.pop(job[2], None)
         with db:
             db.execute("DELETE FROM r2_events WHERE ts<unixepoch()-30*86400")
             db.execute("REPLACE INTO r2_cursor VALUES (2,unixepoch())")

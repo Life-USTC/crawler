@@ -3,6 +3,7 @@ import json
 import sqlite3
 from contextlib import closing
 from unittest.mock import Mock
+from urllib.parse import urlsplit
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
@@ -26,6 +27,20 @@ def test_revisit_pending_and_skip_unregistered_images():
         images.enqueue(db, db)
         images.enqueue(db, db)
         assert db.execute("SELECT hash,url FROM r2_sources").fetchall() == [(DIGEST, URL)]
+
+
+@pytest.mark.parametrize("blocked", ["org", "EXAMPLE.ORG.", "NEWS.example.org"])
+def test_source_block_rules_include_single_label_suffixes(blocked):
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        db.execute("CREATE TABLE sync_outbox(created_at, payload_json, source_json, status)")
+        notice = {"publicationType": "notice", "imageSources": {DIGEST: URL}}
+        db.execute(
+            "INSERT INTO sync_outbox VALUES ('2026-12-19',?,?,'acked')",
+            (json.dumps(notice), json.dumps({"blockedHosts": [blocked]})),
+        )
+        images.enqueue(db, db)
+        assert not db.execute("SELECT 1 FROM r2_sources").fetchone()
 
 
 def test_create_only_preserves_a_racing_writer():
@@ -132,3 +147,298 @@ def test_cooldown_survives_restart_and_blocks_other_work_for_that_host(tmp_path,
             "news.example.org",
             deadline,
         )
+
+
+def _seed_source(db, name, created, status=None, retry_at=0):
+    url = f"https://{name}.example.org/image.png"
+    digest = hashlib.sha256(url.encode()).hexdigest()
+    db.execute(
+        "INSERT INTO r2_sources(hash,url,host,created) VALUES (?,?,?,?)",
+        (digest, url, f"{name}.example.org", created),
+    )
+    if status:
+        db.execute(
+            "INSERT INTO result VALUES (?,?,?,?,?)",
+            (images.SERVER, digest, status, retry_at, f"{name}.example.org"),
+        )
+    return digest, url
+
+
+def _create_process_fixtures(root):
+    with closing(sqlite3.connect(root / "crawler.sqlite")) as crawler, crawler:
+        crawler.execute("CREATE TABLE sync_outbox(created_at,payload_json,source_json,status)")
+        crawler.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+    with closing(sqlite3.connect(root / "image-archive.sqlite")) as db, db:
+        images.initialize(db)
+        db.execute("INSERT INTO r2_cursor VALUES (1,0)")
+
+
+def test_process_fairly_interleaves_new_transient_and_due_historical_jobs(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+    _create_process_fixtures(root)
+    with closing(sqlite3.connect(root / "image-archive.sqlite")) as db, db:
+        new = [_seed_source(db, f"new{i}", f"2026-12-0{5 - i}") for i in range(1, 5)]
+        transient = [
+            _seed_source(db, f"retry{i}", "2026-12-01", "retry", i)[0] for i in range(1, 3)
+        ]
+        historical = [
+            _seed_source(db, "old-first", "2026-09-01", "invalid_image", 1)[0],
+            _seed_source(db, "old-second", "2026-09-02", "not_published", 1)[0],
+        ]
+
+    seen = []
+    sleep = Mock()
+    monkeypatch.setattr(images, "ImageBucket", lambda _: object())
+    monkeypatch.setattr(
+        images, "archive_one", lambda _b, _d, _c, _r, job: seen.append(job[0]) or "archived"
+    )
+    monkeypatch.setattr(images.time, "monotonic", lambda: 0)
+    monkeypatch.setattr(images.time, "sleep", sleep)
+
+    assert images.process(root, None, 8, 30) == {"archived": 8}
+    assert seen == [
+        new[0][0],
+        transient[0],
+        historical[0],
+        new[1][0],
+        new[2][0],
+        transient[1],
+        historical[1],
+        new[3][0],
+    ]
+    assert sleep.call_count == 7
+    assert all(call.args == (2,) for call in sleep.call_args_list)
+
+
+@pytest.mark.parametrize(
+    ("queue", "status"), [("new", None), ("transient", "retry"), ("historical", "invalid_image")]
+)
+def test_candidate_pages_preserve_ties_and_exclude_cooled_hosts(queue, status):
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        groups = [
+            sorted(_seed_source(db, f"item{day}-{i}", day, status, 1)[0] for i in range(74))
+            for day in ("2026-11-01", "2026-11-02")
+        ]
+        _seed_source(db, "cooled", "2026-11-02", status, 1)
+        db.execute(
+            "INSERT INTO origin_cooldown VALUES (?,?,unixepoch()+3600)",
+            (images.SERVER, "cooled.example.org"),
+        )
+        if status:
+            _seed_source(db, "future", "2026-11-02", status, 11)
+        jobs = images._candidates(db, queue, 10, images.time.monotonic() + 30, 64)
+        order = groups[::-1] if queue == "new" else groups
+        assert [job[0] for job in jobs] == order[0] + order[1]
+
+
+def test_candidate_scan_stops_at_deadline_within_page(monkeypatch):
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        _seed_source(db, "older", "2026-11-01")
+        newest, _ = _seed_source(db, "newer", "2026-11-02")
+        monkeypatch.setattr(images.time, "monotonic", Mock(side_effect=[0, 1, 2]))
+        assert [job[0] for job in images._candidates(db, "new", 10, 2, 64)] == [newest]
+
+
+def test_fair_queue_borrows_empty_slots_without_losing_historical_work():
+    new = [("new-1",), ("new-2",)]
+    transient = [("retry-1",)]
+    historical = [("old-1",), ("old-2",)]
+
+    assert list(images._job_order(new, transient, historical, 5, lambda _: True)) == [
+        ("new-1",),
+        ("retry-1",),
+        ("old-1",),
+        ("new-2",),
+        ("old-2",),
+    ]
+    assert list(images._job_order([], [], historical, 3, lambda _: True)) == historical
+
+
+def test_small_limits_use_the_first_slots_of_the_weighted_cycle():
+    new = [("new-1",), ("new-2",)]
+    transient = [("retry-1",)]
+    historical = [("old-1",)]
+    ready = Mock(return_value=True)
+
+    assert list(images._job_order(new, transient, historical, 1, ready)) == [("new-1",)]
+    assert list(images._job_order(new, transient, historical, 2, ready)) == [
+        ("new-1",),
+        ("retry-1",),
+    ]
+    assert list(images._job_order(new, transient, historical, 3, ready)) == [
+        ("new-1",),
+        ("retry-1",),
+        ("old-1",),
+    ]
+
+
+def test_archive_source_host_normalization_matches_public_service_rules():
+    assert images._normalized_archive_host("NEWS.EXAMPLE.ORG.") == "news.example.org"
+    assert images._valid_archive_source("https://news.example.org:443/icon.png", "news.example.org")
+    assert not images._valid_archive_source(
+        "https://news.example.org:8443/icon.png", "news.example.org"
+    )
+    for host in (
+        "210.45.120.81",
+        "210.45.120.81.",
+        "210.45.120.81..",
+        "images.local..",
+        ".news.example.org",
+        "news..example.org",
+        "127.1",
+        "localhost",
+        "images.localhost",
+        "media.internal",
+        "home.arpa",
+        "single-label",
+    ):
+        assert images._normalized_archive_host(host) is None
+    assert not images._valid_archive_source(
+        "https://other.example.org/image.png", "news.example.org"
+    )
+
+
+def test_process_skips_new_and_legacy_ip_hosts_without_blocking_dns_jobs(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+    _create_process_fixtures(root)
+    ip_url = "https://210.45.120.81/legacy.gif"
+    ipv6_url = "https://[2001:4860:4860::8888]/legacy.gif"
+    new_ip_url = "https://210.45.120.82/new.gif"
+    mismatch_url = "https://other.example.org/mismatch.gif"
+    valid_url = "https://news.example.org/image.png"
+    ip_hash = hashlib.sha256(ip_url.encode()).hexdigest()
+    ipv6_hash = hashlib.sha256(ipv6_url.encode()).hexdigest()
+    new_ip_hash = hashlib.sha256(new_ip_url.encode()).hexdigest()
+    mismatch_hash = hashlib.sha256(mismatch_url.encode()).hexdigest()
+    valid_hash = hashlib.sha256(valid_url.encode()).hexdigest()
+    with closing(sqlite3.connect(root / "crawler.sqlite")) as crawler, crawler:
+        payload = {
+            "publicationType": "notice",
+            "imageSources": {new_ip_hash: new_ip_url, valid_hash: valid_url},
+        }
+        crawler.execute(
+            "INSERT INTO sync_outbox VALUES ('2026-12-21', ?, '{}', 'acked')",
+            (json.dumps(payload),),
+        )
+    with closing(sqlite3.connect(root / "image-archive.sqlite")) as db, db:
+        for digest, url, host in [
+            (ip_hash, ip_url, "210.45.120.81"),
+            (ipv6_hash, ipv6_url, "2001:4860:4860::8888"),
+            (mismatch_hash, mismatch_url, "configured.example.org"),
+        ]:
+            db.execute(
+                "INSERT INTO r2_sources(hash,url,host,created) VALUES (?,?,?,'2026-09-01')",
+                (digest, url, host),
+            )
+            db.execute(
+                "INSERT INTO result VALUES (?,?,?,?,?)",
+                (images.SERVER, digest, "not_published", 0, host),
+            )
+
+    bucket = Mock()
+    bucket.exists.return_value = False
+    bucket.put.return_value = "archived"
+    download = Mock(return_value=PNG)
+    monkeypatch.setattr(images, "ImageBucket", lambda _: bucket)
+    monkeypatch.setattr(images, "download", download)
+
+    assert images.process(root, None, 1, 30) == {"archived": 1}
+    bucket.exists.assert_called_once_with(valid_hash)
+    bucket.put.assert_called_once_with(valid_hash, PNG, "image/png")
+    download.assert_called_once_with(valid_url, "news.example.org")
+    with closing(sqlite3.connect(root / "image-archive.sqlite")) as db:
+        assert db.execute("SELECT count(*) FROM r2_sources").fetchone() == (4,)
+        assert (
+            db.execute("SELECT 1 FROM r2_sources WHERE hash=?", (new_ip_hash,)).fetchone() is None
+        )
+        assert db.execute("SELECT status FROM result WHERE hash=?", (ip_hash,)).fetchone() == (
+            "not_published",
+        )
+        assert db.execute("SELECT status FROM result WHERE hash=?", (ipv6_hash,)).fetchone() == (
+            "not_published",
+        )
+        assert db.execute(
+            "SELECT attempts FROM r2_sources WHERE hash=?", (ip_hash,)
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT attempts FROM r2_sources WHERE hash=?", (ipv6_hash,)
+        ).fetchone() == (0,)
+        assert db.execute(
+            "SELECT attempts FROM r2_sources WHERE hash=?", (mismatch_hash,)
+        ).fetchone() == (0,)
+
+
+def test_process_refills_after_429_cools_a_host(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+    _create_process_fixtures(root)
+    urls = [
+        ("https://first.example.org/first.png", "2026-12-03"),
+        ("https://first.example.org/second.png", "2026-12-02"),
+        ("https://other.example.org/other.png", "2026-12-01"),
+    ]
+    with closing(sqlite3.connect(root / "image-archive.sqlite")) as db, db:
+        # More than two pages of the newly cooled host precede the other host.
+        overflow = [(f"https://first.example.org/item-{i}.png", "2026-12-02") for i in range(140)]
+        for url, created in urls + overflow:
+            digest = hashlib.sha256(url.encode()).hexdigest()
+            db.execute(
+                "INSERT INTO r2_sources(hash,url,host,created) VALUES (?,?,?,?)",
+                (digest, url, urlsplit(url).hostname, created),
+            )
+
+    bucket = Mock()
+    bucket.exists.return_value = False
+    bucket.put.return_value = "archived"
+    deadline = images.time.time() + 3600
+    download = Mock(side_effect=[images.OriginError("origin_http_429", deadline), PNG])
+    monkeypatch.setattr(images, "ImageBucket", lambda _: bucket)
+    monkeypatch.setattr(images, "download", download)
+    monkeypatch.setattr(images.time, "sleep", lambda _: None)
+
+    assert images.process(root, None, 2, 30) == {"origin_http_429": 1, "archived": 1}
+    assert [call.args for call in download.call_args_list] == [
+        (urls[0][0], "first.example.org"),
+        (urls[2][0], "other.example.org"),
+    ]
+    assert [call.args[0] for call in bucket.exists.call_args_list] == [
+        hashlib.sha256(urls[0][0].encode()).hexdigest(),
+        hashlib.sha256(urls[2][0].encode()).hexdigest(),
+    ]
+    with closing(sqlite3.connect(root / "image-archive.sqlite")) as db:
+        cooled_hash = hashlib.sha256(urls[1][0].encode()).hexdigest()
+        assert db.execute("SELECT 1 FROM result WHERE hash=?", (cooled_hash,)).fetchone() is None
+
+
+def test_process_does_not_sleep_then_start_after_budget_expired(tmp_path, monkeypatch):
+    root = tmp_path / "data"
+    root.mkdir()
+    _create_process_fixtures(root)
+    urls = [f"https://budget{i}.example.org/image.png" for i in range(2)]
+    with closing(sqlite3.connect(root / "crawler.sqlite")) as crawler, crawler:
+        payload = {
+            "publicationType": "news",
+            "imageSources": {hashlib.sha256(url.encode()).hexdigest(): url for url in urls},
+        }
+        crawler.execute(
+            "INSERT INTO sync_outbox VALUES ('2026-12-21', ?, '{}', 'acked')",
+            (json.dumps(payload),),
+        )
+    bucket = Mock()
+    bucket.exists.return_value = False
+    bucket.put.return_value = "archived"
+    download = Mock(return_value=PNG)
+    sleep = Mock()
+    monkeypatch.setattr(images, "ImageBucket", lambda _: bucket)
+    monkeypatch.setattr(images, "download", download)
+    monkeypatch.setattr(images.time, "monotonic", lambda: 0)
+    monkeypatch.setattr(images.time, "sleep", sleep)
+
+    assert images.process(root, None, 2, 1) == {"archived": 1}
+    assert bucket.put.call_count == 1
+    assert download.call_count == 1
+    sleep.assert_not_called()
