@@ -5,8 +5,8 @@ import logging
 import re
 import unicodedata
 import warnings
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlsplit
 
 from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
@@ -18,6 +18,118 @@ from .markdown import embedded_media, html_to_markdown, image_source_hash, image
 from .models import ArticleDocument, ImageRef, PageDocument
 
 logger = logging.getLogger(__name__)
+
+ZHC_SOURCE_ID = "supplemental-zhc"
+_ZHC_LISTING_PATH = re.compile(r"/[a-z0-9_]+/list\.htm")
+_ZHC_ARTICLE_PATH = re.compile(r"/20\d{2}/\d{4}/c\d+a\d+/page\.htm")
+_ZHC_NON_CONTENT_TAGS = {"nav", "aside", "header", "footer", "template", "noscript"}
+
+
+class ZHCRollingListingItem(NamedTuple):
+    day: date
+    title: str
+
+
+def zhc_rolling_listing_items(html: str, url: str) -> dict[str, ZHCRollingListingItem]:
+    """Read the date and title inside a same-site ZHC channel's article link."""
+    listing = urlsplit(normalize_url(url))
+    if (
+        listing.netloc != "zhc.ustc.edu.cn"
+        or listing.query
+        or not _ZHC_LISTING_PATH.fullmatch(listing.path)
+    ):
+        return {}
+    items: dict[str, set[ZHCRollingListingItem]] = {}
+    for row in _parse_html(html).select("div.list li.cle"):
+        links = row.find_all("a", href=True)
+        if len(links) != 1 or links[0].parent is not row:
+            continue
+        link = links[0]
+        raw_href = str(link["href"])
+        if re.search(r"[?\s#@\\]", raw_href):
+            continue
+        target = normalize_url(raw_href, url)
+        article = urlsplit(target)
+        stamp = link.select(":scope > div.fr.time")
+        if (
+            len(stamp) != 1
+            or article.netloc != listing.netloc
+            or article.query
+            or not _ZHC_ARTICLE_PATH.fullmatch(article.path)
+            or any(
+                is_hidden(item) or item.name in _ZHC_NON_CONTENT_TAGS
+                for item in (stamp[0], link, row, *row.parents)
+            )
+        ):
+            continue
+        value = stamp[0].get_text(strip=True)
+        title = _text(
+            " ".join(text.strip() for text in link.strings if stamp[0] not in text.parents)
+        )
+        if not title or not re.fullmatch(r"20\d{2}-\d{2}-\d{2}", value):
+            continue
+        try:
+            day = date.fromisoformat(value)
+        except ValueError:
+            continue
+        items.setdefault(target, set()).add(ZHCRollingListingItem(day, title))
+    return {target: next(iter(entries)) for target, entries in items.items() if len(entries) == 1}
+
+
+def zhc_rolling_detail_matches(
+    html: str, article: ArticleDocument, item: ZHCRollingListingItem
+) -> bool:
+    """Corroborate a listing row in the ZHC detail's own title, date and body block."""
+    soup = _parse_html(html)
+    headings = soup.select("div.cont > div.title")
+    if len(headings) != 1:
+        return False
+    heading = headings[0]
+    container = heading.parent
+    if not isinstance(container, Tag):
+        return False
+    titles = heading.select(":scope > span")
+    dates = heading.select(":scope > p.time")
+    bodies = container.select(":scope > div.text")
+    if len(titles) != 1 or len(dates) != 1 or len(bodies) != 1:
+        return False
+    title, stamp, body = titles[0], dates[0], bodies[0]
+    root = _content_root(soup, article.url)
+    if (
+        any(
+            is_hidden(node) or node.name in _ZHC_NON_CONTENT_TAGS
+            for node in (title, stamp, body, heading, *heading.parents)
+        )
+        or _text(title.get_text(" ", strip=True)) != item.title
+        or not re.fullmatch(
+            rf"发布时间\s*[:：]\s*{item.day.isoformat()}", stamp.get_text(" ", strip=True)
+        )
+        or (root is not body and not any(parent is body for parent in root.parents))
+    ):
+        return False
+    if article.body_text.strip():
+        return True
+    # Some notices have no prose because the publisher puts the entire article
+    # in the WebPlus PDF player. Require its public file in the extracted body.
+    for player in root.select('span.wp_pdf_player[sudyplayer="wp_pdf_player"][pdfsrc]'):
+        if any(
+            is_hidden(node) or node.name in _ZHC_NON_CONTENT_TAGS
+            for node in (player, *player.parents)
+        ):
+            continue
+        raw = str(player["pdfsrc"]).strip()
+        if re.search(r"[?#@\\\s<>]", raw):
+            continue
+        target = normalize_url(raw, article.url)
+        path = urlsplit(target).path
+        if (
+            same_origin(target, article.url)
+            and path.startswith("/_upload/article/files/")
+            and path.lower().endswith(".pdf")
+            and f"]({target})" in article.body_markdown
+        ):
+            return True
+    return False
 
 
 def _parse_html(html: str) -> BeautifulSoup:

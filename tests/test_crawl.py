@@ -16,6 +16,7 @@ from ustc_crawler.crawl import (
 )
 from ustc_crawler.models import ArticleDocument, FetchResponse, ImageRef, PageDocument, SourceConfig
 from ustc_crawler.store import Store
+from ustc_crawler.sync.models import SHANGHAI
 
 
 class SecondaryCrawlTests(unittest.IsolatedAsyncioTestCase):
@@ -1405,6 +1406,385 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(rows.get(attachment), "pending")
         self.assertIsNone(rows.get(archive_link))
+
+
+class ZHCRollingRefreshTests(unittest.IsolatedAsyncioTestCase):
+    target = "https://zhc.ustc.edu.cn/2023/0505/c23177a601400/page.htm"
+    listing = "https://zhc.ustc.edu.cn/xxgg_23177/list.htm"
+
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.today = datetime.now(SHANGHAI).date()
+        self.listing_day = self.today - timedelta(days=2)
+        self.old_day = self.today - timedelta(days=60)
+        self.source = SourceConfig(
+            id="supplemental-zhc",
+            name="资产与后勤保障处",
+            organization_level="office",
+            seed_urls=[self.listing],
+            allowed_hosts=["zhc.ustc.edu.cn"],
+        )
+
+    def _crawler(self, *, since="") -> AsyncCrawler:
+        crawler = AsyncCrawler(
+            CrawlOptions(
+                db_path=str(self.directory / "crawler.sqlite"),
+                data_dir=str(self.directory / "data"),
+                incremental=True,
+                since=since,
+            )
+        )
+        crawler.sources = {self.source.id: self.source}
+        crawler.source_since = {self.source.id: _parse_since(self.today.isoformat())}
+        self.addAsyncCleanup(crawler.close)
+        return crawler
+
+    def _capture_listing(
+        self, crawler, day, *, access="public", depth=2, target=None, captured=None
+    ):
+        target = target or self.target
+        html = f'''<div class="fr list"><ul><li class="cle"><a href="{target}">当前通知
+            <div class="fr time">{day}</div></a></li></ul></div>'''
+        crawler.store.save_page(
+            PageDocument(
+                requested_url=self.listing,
+                final_url=self.listing,
+                status=200,
+                content_type="text/html; charset=utf-8",
+                fetched_at=(captured or self.today).isoformat() + "T00:01:00+08:00",
+                title="通知公告",
+                canonical_url=self.listing,
+                html=html,
+                links=[target],
+                images=[],
+                page_kind="news_listing",
+                access_mode=access,
+            ),
+            self.source.id,
+            depth,
+        )
+
+    def _capture_old_article(self, crawler, target=None, *, fetched=None):
+        target = target or self.target
+        article = ArticleDocument(
+            url=target,
+            source_id=self.source.id,
+            title="原有通知",
+            author="",
+            published_at=self.old_day.isoformat(),
+            updated_at="",
+            category="",
+            summary="",
+            body_html="<p>原有通知正文</p>",
+            body_text="原有通知正文",
+            body_markdown="原有通知正文",
+            extraction_method="test",
+            source_page_url=target,
+        )
+        store = crawler.store
+        store.add_source(self.source)
+        store.save_article(article)
+        store.save_page(
+            PageDocument(
+                requested_url=target,
+                final_url=target,
+                status=200,
+                content_type="text/html",
+                fetched_at=(fetched or self.old_day).isoformat() + "T00:01:00+08:00",
+                title=article.title,
+                canonical_url=target,
+                html=article.body_html,
+                links=[],
+                images=[],
+                article=article,
+                page_kind="news_article",
+                access_mode="public",
+                value_score=90,
+                published_at=article.published_at,
+            ),
+            self.source.id,
+            3,
+        )
+        store.enqueue(target, self.source.id, 3, self.listing)
+        store.mark_filtered(target, "published 2023-05-05 is before incremental cutoff")
+
+    def _serve_article(self, crawler, day, title="当前通知", *, unrelated_date="", body=None):
+        if body is None:
+            body = (
+                "<p>这里是经过验证的新一期通知，正文与旧版明显不同，供师生查阅。</p>"
+                "<p>新一期的具体业务时段和办理说明也已经更新。</p>"
+            )
+
+        async def fetch(url: str, *, max_bytes=None):
+            self.assertEqual(url, self.target)
+            html = f"""<html><head><title>{title}</title></head><body>{unrelated_date}
+                <div class="cont"><div class="title"><span>{title}</span>
+                <p class="time">发布时间：{day}</p></div><div class="text"><div class="wp_articlecontent">
+                {body}</div></div></div></body></html>"""
+            return FetchResponse(
+                requested_url=url,
+                final_url=url,
+                status=200,
+                content_type="text/html",
+                headers={"content-type": "text/html"},
+                body=html.encode(),
+            )
+
+        crawler.fetcher.fetch = fetch
+
+    async def test_rolling_refresh_resumes_and_keeps_verified_article_date(self) -> None:
+        first = self._crawler()
+        self._capture_old_article(first)
+        self._capture_listing(first, self.listing_day)
+        await first._enqueue(self.target, self.source, 3, self.listing)
+        self.assertEqual([row["url"] for row in first.store.pending()], [self.target])
+
+        resumed = self._crawler()
+        await resumed._seed_queue()
+        item = resumed.queue.get_nowait()
+        self._serve_article(
+            resumed,
+            self.listing_day,
+            body=f'<p>新一期通知：调剂记录已更新。</p><p>2015-04-13 <a href="{self.target}">旧记录</a></p>',
+        )
+        await resumed._process(*item[2:])
+        row = (
+            store_core(resumed.store)
+            .execute("SELECT published_at,body_text FROM articles WHERE url=?", (self.target,))
+            .fetchone()
+        )
+        self.assertEqual(row["published_at"], self.listing_day.isoformat())
+        self.assertIn("新一期通知", row["body_text"])
+        self.assertEqual(resumed.store.article_hint(self.target), self.listing_day.isoformat())
+
+    async def test_rolling_refresh_still_obeys_since_and_listing_provenance(self) -> None:
+        for since, day, access, depth in (
+            (self.today.isoformat(), self.listing_day, "public", 2),
+            ("", self.listing_day, "unknown", 2),
+            ("", self.listing_day, "public", 4),
+            ("", self.old_day, "public", 2),
+            ("", self.today + timedelta(days=1), "public", 2),
+            ("", "", "public", 2),
+        ):
+            with self.subTest(since=since, day=day, access=access, depth=depth):
+                crawler = self._crawler(since=since)
+                self._capture_old_article(crawler)
+                self._capture_listing(crawler, day, access=access, depth=depth)
+                crawler.store.save_article_hint(self.target, self.today.isoformat(), self.listing)
+                await crawler._enqueue(self.target, self.source, 3, self.listing)
+                self.assertTrue(crawler.queue.empty())
+                self.assertEqual(crawler.store.pending(), [])
+
+    async def test_rolling_refresh_accepts_older_pdf_only_notice_from_a_recent_capture(
+        self,
+    ) -> None:
+        crawler = self._crawler()
+        day = self.today - timedelta(days=45)
+        self._capture_old_article(crawler)
+        self._capture_listing(crawler, day, captured=self.today - timedelta(days=1))
+        await crawler._enqueue(self.target, self.source, 3, self.listing)
+        self.assertEqual(crawler.store.zhc_refresh_day(self.target), day)
+        pdf_path = "/_upload/article/files/01/23/abcd/notice.pdf"
+        pdf_url = "https://zhc.ustc.edu.cn" + pdf_path
+        player = (
+            '<p><span class="wp_pdf_player" sudyplayer="wp_pdf_player" '
+            f'pdfsrc="{pdf_path}" sudyfile-attr="通知.pdf" style="display:block;"></span></p>'
+        )
+        self._serve_article(crawler, day, body=player)
+        await crawler._process(*crawler.queue.get_nowait()[2:])
+
+        store = store_core(crawler.store)
+        saved = store.execute(
+            "SELECT published_at,body_text,body_markdown FROM articles WHERE url=?", (self.target,)
+        ).fetchone()
+        self.assertEqual(saved["published_at"], day.isoformat())
+        self.assertEqual(saved["body_text"], "")
+        self.assertIn(f"]({pdf_url})", saved["body_markdown"])
+        self.assertEqual(crawler.queue.get_nowait()[2], pdf_url)
+        self.assertEqual(store.execute("SELECT count(*) FROM sync_outbox").fetchone()[0], 1)
+
+    async def test_rolling_refresh_checks_listing_capture_age_and_prior_fetch(self) -> None:
+        day = self.today - timedelta(days=45)
+        for captured, fetched in (
+            (self.today - timedelta(days=31), self.old_day),
+            (self.today + timedelta(days=1), self.old_day),
+            (day - timedelta(days=1), self.old_day),
+            (self.today, day),
+        ):
+            with self.subTest(captured=captured, fetched=fetched):
+                crawler = self._crawler()
+                self._capture_old_article(crawler, fetched=fetched)
+                self._capture_listing(crawler, day, captured=captured)
+                await crawler._enqueue(self.target, self.source, 3, self.listing)
+                self.assertTrue(crawler.queue.empty())
+
+    async def test_resumed_rolling_refresh_keeps_its_guard_when_the_evidence_disappears(
+        self,
+    ) -> None:
+        path_date = self.today - timedelta(days=5)
+        target = f"https://zhc.ustc.edu.cn/{path_date:%Y/%m%d}/c23177a601400/page.htm"
+        crawler = self._crawler()
+        crawler.source_since[self.source.id] = _parse_since(path_date.isoformat())
+        self._capture_old_article(crawler, target)
+        self._capture_listing(crawler, self.listing_day, target=target)
+        await crawler._enqueue(target, self.source, 3, self.listing)
+        self.assertEqual(crawler.store.zhc_refresh_day(target), self.listing_day)
+        self.assertEqual(crawler.queue.get_nowait()[2], target)
+        self._capture_listing(crawler, "", target=target)
+
+        resumed = self._crawler()
+        resumed.source_since[self.source.id] = crawler.source_since[self.source.id]
+        await resumed._seed_queue()
+        self.assertTrue(resumed.queue.empty())
+        self.assertEqual(resumed.store.zhc_refresh_day(target), self.listing_day)
+        self.assertEqual(resumed.store.pending(), [])
+        await resumed._enqueue(target, self.source, 3, self.listing, self.today.isoformat())
+        self.assertTrue(resumed.queue.empty())
+
+    async def test_seed_pins_a_legacy_pending_rolling_refresh_before_budget_check(self) -> None:
+        path_date = self.today - timedelta(days=5)
+        target = f"https://zhc.ustc.edu.cn/{path_date:%Y/%m%d}/c23177a601400/page.htm"
+        crawler = self._crawler()
+        crawler.source_since[self.source.id] = _parse_since(path_date.isoformat())
+        self._capture_old_article(crawler, target)
+        crawler.store.enqueue(target, self.source.id, 3, self.listing, revive_current=True)
+        self.assertIsNone(crawler.store.zhc_refresh_day(target))
+        self._capture_listing(crawler, self.listing_day, target=target)
+        await crawler._seed_queue()
+        self.assertEqual(crawler.store.zhc_refresh_day(target), self.listing_day)
+
+        crawler.options.max_pages = crawler.processed = 1
+        with patch.object(crawler.fetcher, "fetch") as fetch:
+            await crawler._process(*crawler.queue.get_nowait()[2:])
+            fetch.assert_not_called()
+        self.assertEqual(len(crawler.store.pending()), 1)
+
+        self._capture_listing(crawler, "", target=target)
+        resumed = self._crawler()
+        resumed.source_since[self.source.id] = crawler.source_since[self.source.id]
+        await resumed._seed_queue()
+        self.assertTrue(resumed.queue.empty())
+        self.assertEqual(resumed.store.zhc_refresh_day(target), self.listing_day)
+
+    async def test_failed_rolling_article_transaction_does_not_consume_the_listing_date(
+        self,
+    ) -> None:
+        crawler = self._crawler()
+        self._capture_old_article(crawler)
+        self._capture_listing(crawler, self.listing_day)
+        await crawler._enqueue(self.target, self.source, 3, self.listing)
+        self._serve_article(crawler, self.listing_day)
+        with patch.object(
+            crawler.store,
+            "save_article_and_enqueue_for_sync",
+            side_effect=RuntimeError("isolated article transaction failure"),
+        ):
+            worker = asyncio.create_task(crawler._worker())
+            await crawler.queue.join()
+            await crawler.queue.put(crawler._stop_item)
+            await worker
+
+        store = store_core(crawler.store)
+        prior = store.execute(
+            "SELECT published_at FROM pages WHERE url=?", (self.target,)
+        ).fetchone()
+        self.assertEqual(prior["published_at"], self.old_day.isoformat())
+        self.assertEqual(crawler.store.zhc_refresh_day(self.target), self.listing_day)
+        self.assertEqual(store.execute("SELECT count(*) FROM sync_outbox").fetchone()[0], 0)
+
+        retry = self._crawler()
+        await retry._enqueue(self.target, self.source, 3, self.listing)
+        item = retry.queue.get_nowait()
+        self._serve_article(retry, self.listing_day)
+        await retry._process(*item[2:])
+        store = store_core(retry.store)
+        saved = store.execute(
+            "SELECT a.published_at AS article_day, p.published_at AS page_day "
+            "FROM articles a JOIN pages p USING(url) WHERE a.url=?",
+            (self.target,),
+        ).fetchone()
+        self.assertEqual(
+            (saved["article_day"], saved["page_day"]),
+            (self.listing_day.isoformat(), self.listing_day.isoformat()),
+        )
+        self.assertEqual(store.execute("SELECT count(*) FROM sync_outbox").fetchone()[0], 1)
+        self.assertIsNone(retry.store.zhc_refresh_day(self.target))
+
+    async def test_failed_rolling_page_capture_retries_without_repeating_the_event(self) -> None:
+        crawler = self._crawler()
+        self._capture_old_article(crawler)
+        self._capture_listing(crawler, self.listing_day)
+        await crawler._enqueue(self.target, self.source, 3, self.listing)
+        self._serve_article(crawler, self.listing_day)
+        with patch.object(
+            crawler.store, "save_page", side_effect=OSError("isolated capture error")
+        ):
+            worker = asyncio.create_task(crawler._worker())
+            await crawler.queue.join()
+            await crawler.queue.put(crawler._stop_item)
+            await worker
+
+        store = store_core(crawler.store)
+        self.assertEqual(store.execute("SELECT count(*) FROM sync_outbox").fetchone()[0], 1)
+        self.assertEqual(crawler.store.zhc_refresh_day(self.target), self.listing_day)
+
+        retry = self._crawler()
+        await retry._enqueue(self.target, self.source, 3, self.listing)
+        self._serve_article(retry, self.listing_day)
+        await retry._process(*retry.queue.get_nowait()[2:])
+        store = store_core(retry.store)
+        saved = store.execute(
+            "SELECT published_at FROM pages WHERE url=?", (self.target,)
+        ).fetchone()
+        self.assertEqual(saved["published_at"], self.listing_day.isoformat())
+        self.assertEqual(store.execute("SELECT count(*) FROM sync_outbox").fetchone()[0], 1)
+        self.assertIsNone(retry.store.zhc_refresh_day(self.target))
+
+    async def test_rolling_refresh_requires_the_title_from_the_same_listing_row(self) -> None:
+        crawler = self._crawler()
+        self._capture_old_article(crawler)
+        self._capture_listing(crawler, self.listing_day)
+        await crawler._enqueue(self.target, self.source, 3, self.listing)
+        item = crawler.queue.get_nowait()
+        self._serve_article(crawler, self.listing_day, title="另一期通知")
+        await crawler._process(*item[2:])
+        row = (
+            store_core(crawler.store)
+            .execute("SELECT title,published_at FROM articles WHERE url=?", (self.target,))
+            .fetchone()
+        )
+        self.assertEqual(
+            (row["title"], row["published_at"]), ("原有通知", self.old_day.isoformat())
+        )
+
+    async def test_rolling_refresh_leaves_uncorroborated_detail_unchanged_and_does_not_repeat(
+        self,
+    ) -> None:
+        crawler = self._crawler()
+        self._capture_old_article(crawler)
+        self._capture_listing(crawler, self.listing_day)
+        await crawler._enqueue(self.target, self.source, 3, self.listing)
+        item = crawler.queue.get_nowait()
+        self._serve_article(
+            crawler,
+            self.old_day,
+            unrelated_date=f'<aside><p class="time">发布时间：{self.listing_day}</p></aside>',
+        )
+        await crawler._process(*item[2:])
+        row = (
+            store_core(crawler.store)
+            .execute("SELECT published_at,body_text FROM articles WHERE url=?", (self.target,))
+            .fetchone()
+        )
+        self.assertEqual(
+            (row["published_at"], row["body_text"]), (self.old_day.isoformat(), "原有通知正文")
+        )
+
+        again = self._crawler()
+        await again._enqueue(self.target, self.source, 3, self.listing)
+        self.assertTrue(again.queue.empty())
 
 
 class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
