@@ -170,8 +170,48 @@ _OFFICE_DOCUMENTS = {
 }
 
 
+def zip_attachment_url(url: str) -> bool:
+    return asset_path_for_suffix(urlsplit(url).path).lower().endswith(".zip")
+
+
+def _package_members(body: bytes) -> set[str]:
+    # ZipFile allocates one object per directory entry. Limit metadata parsing
+    # even for packages with many tiny members. Never decompress any member.
+    if not body.startswith(b"PK\x03\x04") or body.count(b"PK\x01\x02") > 8192:
+        return set()
+    try:
+        with ZipFile(BytesIO(body)) as package:
+            members: set[str] = set()
+            for entry in package.infolist():
+                offset = entry.header_offset
+                if offset < 0 or not body.startswith(b"PK\x03\x04", offset):
+                    return set()
+                # ZipFile reads only the central directory. Check that the
+                # local header, name, extra field and payload fit in the file.
+                name_size = int.from_bytes(body[offset + 26 : offset + 28], "little")
+                extra_size = int.from_bytes(body[offset + 28 : offset + 30], "little")
+                end = offset + 30 + name_size + extra_size + entry.compress_size
+                if not name_size or end > len(body):
+                    return set()
+                if entry.file_size and not entry.is_dir():
+                    members.add(entry.filename)
+            return members
+    except (BadZipFile, ValueError, NotImplementedError, OSError):
+        return set()
+
+
+def document_download_error(url: str, body: bytes) -> str:
+    if looks_like_document_error(body):
+        return "document download returned an HTML error page"
+    if zip_attachment_url(url) and not _package_members(body):
+        return "document download returned an invalid or empty ZIP package"
+    return ""
+
+
 def download_media_type(url: str, declared: str, body: bytes) -> str:
-    """Refine generic or legacy labels only for a matching Office package."""
+    """Normalize archive and Office labels after download validation."""
+    if zip_attachment_url(url):
+        return "application/zip"
     if not body.startswith(b"PK\x03\x04") or declared.partition(";")[0].strip().lower() not in {
         "application/msword",
         "application/vnd.ms-excel",
@@ -184,15 +224,7 @@ def download_media_type(url: str, declared: str, body: bytes) -> str:
     suffix = posixpath.splitext(asset_path_for_suffix(urlsplit(url).path))[1].lower()
     if suffix not in _OFFICE_DOCUMENTS:
         return declared
-    # ZipFile builds a Python object per entry. Bound this optional inspection
-    # even for archives with many tiny members. Never decompress a member.
-    if body.count(b"PK\x01\x02") > 8192:
-        return declared
-    try:
-        with ZipFile(BytesIO(body)) as package:
-            members = {entry.filename for entry in package.infolist() if entry.file_size}
-    except (BadZipFile, ValueError, NotImplementedError):
-        return declared
+    members = _package_members(body)
     main, subtype = _OFFICE_DOCUMENTS[suffix]
     parts = {part for part, _ in _OFFICE_DOCUMENTS.values() if part in members}
     if "[Content_Types].xml" not in members or parts != {main}:
@@ -202,7 +234,7 @@ def download_media_type(url: str, declared: str, body: bytes) -> str:
 
 DOCUMENT_RE = re.compile(
     r"\.(?:pdf|docx?|pptx?|ppsx?|xlsx?|csv|odt|ods|odp|rtf|wps|et|dps|caj|epub|tex|txt|md|pages|numbers|key|"
-    r"mp4|webm|mov|mkv|avi|mp3|m4a|wav|ogg)(?:$|[?#])",
+    r"zip|mp4|webm|mov|mkv|avi|mp3|m4a|wav|ogg)(?:$|[?#])",
     re.IGNORECASE,
 )
 

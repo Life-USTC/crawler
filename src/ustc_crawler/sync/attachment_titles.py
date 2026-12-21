@@ -13,12 +13,12 @@ from .models import LocalObjectManifest
 # Read the simple title record only. Never interpret a script, accept a path or
 # take an extension from an editor field.
 _STEM = re.compile(r"[\w +\-()（）【】《》，、]{1,60}")
-_TITLE = re.compile(r"\{\s*'title'\s*:\s*'([^']{1,100})\.(pdf|docx?|xlsx?|pptx?)'\s*\}", re.I)
+_TITLE = re.compile(r"\{\s*'title'\s*:\s*'([^']{1,100})\.(pdf|docx?|xlsx?|pptx?|zip)'\s*\}", re.I)
 _GENERIC = re.compile(
     r"(?:附件|下载|点击下载|文件|download) *[0-9]*|con|prn|aux|nul|com\d|lpt\d", re.I
 )
 _GROUP = re.compile(r"[0-9]{3,4}(?: *[（(][0-9]{1,2}[）)])?")
-_FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"})
+_FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"}, {".zip"})
 
 
 def _filename(link: Tag, title: str, suffix: str) -> str | None:

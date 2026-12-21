@@ -22,11 +22,11 @@ from sqlalchemy.orm import Session
 from .archive_paths import archive_file, archive_path
 from .canonicalize import (
     asset_path_for_suffix,
+    document_download_error,
     download_media_type,
     host_matches,
     looks_like_asset,
     looks_like_binary,
-    looks_like_document_error,
     normalize_url,
 )
 from .db import ALEMBIC_HEAD, Database, upgrade_database
@@ -847,8 +847,7 @@ class Store:
         digest = sha256_bytes(body) if body else ""
         local_path: Path | None = None
         error = error or ("empty response body" if not body else "")
-        if not error and looks_like_document_error(body):
-            error = "document download returned an HTML error page"
+        error = error or document_download_error(url, body)
         status = "error" if error else "ok"
         if body and not error:
             mime_type = download_media_type(url, mime_type, body)
