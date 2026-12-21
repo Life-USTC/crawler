@@ -508,6 +508,52 @@ class Store:
             attempts[source_id] = min(attempts.get(source_id, attempted), attempted)
         return attempts
 
+    def pending_public_documents(self, source_ids: set[str]) -> list[RowMapping]:
+        """Find unfinished downloads that can justify another secondary visit."""
+        if not source_ids:
+            return []
+        marks = ",".join("?" for _ in source_ids)
+        return self._core.execute(
+            f"""SELECT f.url,f.source_id,f.depth,unixepoch(f.discovered_at) AS queued_at,
+                       previous.page_kind,previous.value_score,legacy.url AS legacy_url
+                FROM frontier f
+                LEFT JOIN pages previous ON previous.url=f.url
+                LEFT JOIN assets current ON current.url=f.url
+                LEFT JOIN assets legacy ON f.url LIKE 'https://%'
+                    AND legacy.url='http:' || substr(f.url, 7)
+                WHERE f.source_id IN ({marks}) AND f.status IN ('pending','processing')
+                  AND current.url IS NULL
+                  AND (previous.url IS NULL OR
+                       (previous.access_mode IN ('public','unknown') AND NOT previous.blocked_by_robots
+                        AND COALESCE(previous.error,'') NOT LIKE 'body exceeds %'))
+                  AND EXISTS (
+                    SELECT 1 FROM article_assets link JOIN articles a ON a.url=link.article_url
+                    JOIN sources owner ON owner.id=a.source_id
+                    LEFT JOIN pages article_page ON article_page.url=a.url
+                    WHERE link.asset_url=f.url AND a.publication_type IN ('news','notice')
+                      AND (a.document_link_count IS NULL OR a.document_link_count > 0)
+                      AND owner.discovery_only=0
+                      AND (article_page.url IS NULL OR article_page.access_mode='public')
+                  )
+                ORDER BY queued_at,f.url""",
+            tuple(sorted(source_ids)),
+        ).fetchall()
+
+    def last_document_attempts(self, source_ids: set[str]) -> dict[str, int]:
+        """Use completed frontier work to rotate sources with waiting downloads."""
+        if not source_ids:
+            return {}
+        marks = ",".join("?" for _ in source_ids)
+        rows = self._core.execute(
+            f"""SELECT f.source_id,MAX(unixepoch(f.fetched_at)) AS attempted
+                    FROM article_assets link JOIN frontier f ON f.url=link.asset_url
+                    WHERE f.source_id IN ({marks}) AND f.status IN ('done','error')
+                      AND unixepoch(f.fetched_at) IS NOT NULL
+                    GROUP BY f.source_id""",
+            tuple(sorted(source_ids)),
+        ).fetchall()
+        return {row["source_id"]: row["attempted"] for row in rows}
+
     def _restore_publication_listings(self, source_ids: set[str]) -> None:
         """Recover shallow public listings classified before link-based discovery."""
         placeholders = ",".join("?" for _ in source_ids)
