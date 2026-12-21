@@ -14,7 +14,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
 from .adapters import adapter_for
 from .adapters.base import is_hidden
 from .canonicalize import document_asset_url, normalize_url, same_origin
-from .markdown import html_to_markdown, image_source_hash, image_source_urls
+from .markdown import embedded_media, html_to_markdown, image_source_hash, image_source_urls
 from .models import ArticleDocument, ImageRef, PageDocument
 
 logger = logging.getLogger(__name__)
@@ -1061,7 +1061,7 @@ def _is_shell_container(node: Tag) -> bool:
     )
 
 
-def _content_root(soup: BeautifulSoup) -> Tag:
+def _content_root(soup: BeautifulSoup, base_url: str) -> Tag:
     candidates: list[tuple[int, Tag]] = []
     for selector in CONTENT_SELECTORS:
         for node in soup.select(selector):
@@ -1107,6 +1107,7 @@ def _content_root(soup: BeautifulSoup) -> Tag:
                 len(clone_text) >= 2
                 or has_image
                 or has_embedded_document
+                or any(embedded_media(node, base_url))
                 or selector == ".cont .text"
                 or selector == ".InfoBox"
                 or selector == ".infobox"
@@ -1683,7 +1684,7 @@ def extract_page(
         or _updated_at_from_time(soup)
         or parse_date(_label_value(date_text, r"更新时间|修改时间"))
     )
-    root = _content_root(soup)
+    root = _content_root(soup, url)
     root_is_fallback = root is soup.body or root is soup
     # VSB puts player metadata on ordinary images too. Their real sources
     # are handled by image extraction, never as embedded documents.
@@ -1706,6 +1707,9 @@ def extract_page(
         or _first_non_generic_section_heading(soup, title)
     )
     _clean_root(root, url)
+    for _, target in embedded_media(root, url):
+        if target not in embedded_documents:
+            embedded_documents.append(target)
     _remove_repeated_title(root, title)
     if not title:
         # Some legacy USTC templates leave the title element and detail h1 as

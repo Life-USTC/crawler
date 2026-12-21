@@ -1120,6 +1120,46 @@ class HtmlToMarkdownTests(unittest.TestCase):
             md,
         )
 
+    def test_standalone_embedded_audio_and_video_become_links(self) -> None:
+        html = (
+            "<p>片段：<embed type='application/x-shockwave-flash' "
+            "src='//media.example.edu/video/clip.mp4#t=12'></p>"
+            "<p><embed src='../audio/recording.mp3'></p>"
+        )
+        md = html_to_markdown(html, base_url="https://news.ustc.edu.cn/2026/0601/page.htm")
+
+        self.assertIn("片段：[视频](https://media.example.edu/video/clip.mp4#t=12)", md)
+        self.assertIn("[音频](https://news.ustc.edu.cn/2026/audio/recording.mp3)", md)
+
+    def test_embedded_media_does_not_replace_links_or_protected_content(self) -> None:
+        html = (
+            "<p><a href='/article'>原有链接<embed src='/media/linked.mp4'></a></p>"
+            "<pre><embed src='/media/code.mp4'></pre>"
+            "<p><embed hidden src='/media/hidden.mp4'></p>"
+            "<p><embed style='display:block' src='/media/styled.mp4'></p>"
+        )
+        md = html_to_markdown(html, base_url="https://news.ustc.edu.cn/info/page.htm")
+
+        self.assertIn("[原有链接](https://news.ustc.edu.cn/article)", md)
+        self.assertNotIn("[视频]", md)
+        self.assertNotIn("[音频]", md)
+
+    def test_embedded_media_rejects_unsafe_private_and_unsupported_targets(self) -> None:
+        html = (
+            "<embed src='javascript:play.mp4'>"
+            "<embed src='http://127.0.0.1/private.mp4'>"
+            "<embed src='http://localhost/private.mp3'>"
+            "<embed src='https://user:pass@media.example.edu/private.mp4'>"
+            "<embed src='https://[::1]/private.mp4'>"
+            "<embed src='https://[invalid/media.mp4'>"
+            "<embed src='/media/stream.m3u8'>"
+            "<embed src='#player'>"
+        )
+        md = html_to_markdown(html, base_url="https://news.ustc.edu.cn/info/page.htm")
+
+        self.assertNotIn("[视频]", md)
+        self.assertNotIn("[音频]", md)
+
     def test_vurl_image_stays_an_image_and_video_poster_is_dropped(self) -> None:
         source_url = "https://news.ustc.edu.cn/images/vsb.jpg"
         html = (
