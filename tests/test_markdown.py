@@ -377,6 +377,49 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertIn("![](https://ef.ustc.edu.cn/__local/4/98/0F/b.jpg)", md)
         self.assertNotIn("vsb_pdf_image_data", md)
 
+    def test_vsb_pdf_without_previews_preserves_its_position(self) -> None:
+        html = """<div id="vsb_content"><p>说明</p><p><script>
+            var vsb_pdf_image_data = [ ];
+            showVsbpdfIframe('../report.PDF?year=2026', '100%', '600', vsb_pdf_image_data);
+            </script></p><p><a href="/guide">指南</a></p></div>"""
+        md = html_to_markdown(html, base_url="https://xcb.ustc.edu.cn/info/1041/20807.htm")
+        self.assertEqual(
+            md.split(),
+            [
+                "说明",
+                "[附件](https://xcb.ustc.edu.cn/info/report.PDF?year=2026)",
+                "[指南](https://xcb.ustc.edu.cn/guide)",
+            ],
+        )
+        self.assertNotIn(
+            "report.PDF",
+            html_to_markdown(
+                html.replace("[ ]", "['/page.jpg']"), base_url="https://xcb.ustc.edu.cn/"
+            ),
+        )
+
+    def test_vsb_empty_viewer_rejects_unrelated_or_dynamic_targets(self) -> None:
+        base = "https://xcb.ustc.edu.cn/info/1041/20807.htm"
+        script = """<script>var vsb_pdf_image_data = [];
+            showVsbpdfIframe("/a.pdf","100%","600",vsb_pdf_image_data);</script>"""
+        for other in (
+            script.replace("/a.pdf", "//other.example/a.pdf"),
+            script.replace("/a.pdf", "https://user@xcb.ustc.edu.cn/a.pdf"),
+            script.replace("/a.pdf", "javascript:open.pdf"),
+            script.replace("/a.pdf", "/a.exe?name=a.pdf"),
+            script.replace('"/a.pdf"', 'prefix + "/a.pdf"'),
+            script.replace('"/a.pdf"', '"/a.pdf" + suffix'),
+            script.replace("[]", "['missing']"),
+            script.replace("showVsbpdfIframe", "example"),
+            f'<a href="/old">{script}</a>',
+        ):
+            with self.subTest(other=other):
+                self.assertNotIn(
+                    "附件",
+                    html_to_markdown(f'<div class="v_news_content">{other}</div>', base_url=base),
+                )
+        self.assertEqual(html_to_markdown(script, base_url=base), "")
+
     def test_escaped_fckeditor_tags_are_restored_when_frequent(self) -> None:
         html = (
             "<div class='wp_articlecontent'><p>交流会活动。</p>"

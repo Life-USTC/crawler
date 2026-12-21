@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
 
 from .adapters import adapter_for
+from .adapters.base import is_hidden
 from .canonicalize import document_asset_url, normalize_url
 from .markdown import html_to_markdown, image_source_hash, image_source_urls
 from .models import ArticleDocument, ImageRef, PageDocument
@@ -976,21 +977,6 @@ def _date_from_url(url: str) -> str:
     return parse_date(f"{match.group(1)}-{match.group(2)}-{match.group(3)}")
 
 
-def _is_hidden(node: Tag) -> bool:
-    """Identify hidden widgets that should not become article content."""
-    if node.has_attr("hidden") or str(node.get("aria-hidden", "")).lower() == "true":
-        return True
-    style = re.sub(r"\s+", "", _text(node.get("style"))).casefold()
-    if re.search(r"(?:^|;)display:none(?:;|$)", style) or re.search(
-        r"(?:^|;)visibility:hidden(?:;|$)", style
-    ):
-        return True
-    marker = " ".join(
-        [str(node.get("id", "")), " ".join(str(value) for value in node.get("class", []))]
-    ).casefold()
-    return "tz-selector" in marker or "timezone-selector" in marker
-
-
 def _is_main_column_aside(node: Tag) -> bool:
     """Identify asides that render the main column rather than chrome.
 
@@ -1082,8 +1068,8 @@ def _content_root(soup: BeautifulSoup) -> Tag:
             # ``#divContent`` node and reveal it with JavaScript after load.
             # It is still the authoritative server-rendered article body.
             hidden_content = selector == "#divContent"
-            if (not hidden_content and _is_hidden(node)) or any(
-                _is_hidden(parent) for parent in node.parents
+            if (not hidden_content and is_hidden(node)) or any(
+                is_hidden(parent) for parent in node.parents
             ):
                 continue
             if _is_shell_container(node) or any(
@@ -1203,7 +1189,7 @@ def _vsb_video_url(script: Tag, base_url: str) -> str:
 
 def _clean_root(root: Tag, base_url: str) -> None:
     for node in reversed(root.find_all(True)):
-        if _is_hidden(node):
+        if is_hidden(node):
             node.decompose()
     for node in root.find_all(REMOVE_TAGS):
         if node.name == "script" and (url := _vsb_video_url(node, base_url)):

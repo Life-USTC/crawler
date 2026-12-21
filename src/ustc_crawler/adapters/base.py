@@ -10,7 +10,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-__all__ = ["ArticleFields", "ISO_DATE", "LABELED_DATE", "SiteAdapter", "iso_date_text"]
+from bs4 import Tag
+
+__all__ = ["ArticleFields", "ISO_DATE", "LABELED_DATE", "SiteAdapter", "is_hidden", "iso_date_text"]
 
 # Shared date patterns.  Both accept single-digit month/day; ``iso_date_text``
 # zero-pads the captured groups so every adapter emits the same ISO shape.
@@ -21,6 +23,21 @@ LABELED_DATE = re.compile(r"发布时间[：:]\s*(20\d{2})[-年/](\d{1,2})[-月/
 def iso_date_text(match: re.Match[str]) -> str:
     """Format a match of ``ISO_DATE``/``LABELED_DATE`` as zero-padded ISO."""
     return f"{match.group(1)}-{int(match.group(2)):02d}-{int(match.group(3)):02d}"
+
+
+def is_hidden(node: Tag) -> bool:
+    """Identify hidden widgets that should not become article content."""
+    if node.has_attr("hidden") or str(node.get("aria-hidden", "")).lower() == "true":
+        return True
+    style = re.sub(r"\s+", "", str(node.get("style") or "")).casefold()
+    if re.search(r"(?:^|;)display:none(?:;|$)", style) or re.search(
+        r"(?:^|;)visibility:hidden(?:;|$)", style
+    ):
+        return True
+    marker = " ".join(
+        [str(node.get("id", "")), " ".join(str(value) for value in node.get("class", []))]
+    ).casefold()
+    return "tz-selector" in marker or "timezone-selector" in marker
 
 
 @dataclass(slots=True, frozen=True)
