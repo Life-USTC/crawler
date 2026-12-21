@@ -1,6 +1,7 @@
 import unittest
 
 from bs4 import BeautifulSoup
+from markdown_it import MarkdownIt
 
 from ustc_crawler.markdown import (
     _strip_paragraph_layout_whitespace,
@@ -70,6 +71,145 @@ class HtmlToMarkdownTests(unittest.TestCase):
             "|  |  |\n| --- | --- |\n| **批次：****03** | **状态** |\n| **2026** | 完成 |\n\n"
             "| 姓名 | 状态 |\n| --- | --- |\n| **成员（研究生）** | 完成 |",
         )
+
+    def test_isolated_td_wrapped_data_tables_keep_rows_cells_and_boundaries(self) -> None:
+        md = html_to_markdown(
+            '<div><td align="center"><div><p>前言</p>'
+            "<table><tr><td>A1</td><td>A2</td></tr>"
+            "<tr><td>A3</td><td>A4</td></tr></table>"
+            "<p>中间</p>"
+            "<table><tr><td>B1</td><td>B2</td></tr>"
+            "<tr><td>B3</td><td>B4</td></tr></table><p>后言</p>"
+            "</div></td></div>"
+        )
+        self.assertEqual(
+            md,
+            "前言\n\n|  |  |\n| --- | --- |\n| A1 | A2 |\n| A3 | A4 |\n\n"
+            "中间\n\n|  |  |\n| --- | --- |\n| B1 | B2 |\n| B3 | B4 |\n\n后言",
+        )
+
+    def test_strong_wrapped_single_row_table_keeps_emphasis_and_neighbor_boundary(self) -> None:
+        md = html_to_markdown(
+            '<b style="mso-bidi-font-weight: normal"><span><p><table><tr>'
+            "<td>首格</td><td><strong>已有强调</strong>正文</td><td>第三格</td>"
+            "</tr></table></p></span></b>"
+            "<table><tr><th>姓名</th><th>状态</th></tr>"
+            "<tr><td>甲</td><td>完成</td></tr></table>"
+        )
+        self.assertEqual(
+            md,
+            "| 首格 | 已有强调正文 | 第三格 |\n| --- | --- | --- |\n\n"
+            "| 姓名 | 状态 |\n| --- | --- |\n| 甲 | 完成 |",
+        )
+        self.assertNotIn("****", md)
+        self.assertEqual(
+            sum(
+                token.type == "th_open"
+                for token in MarkdownIt("commonmark").enable("table").parse(md)
+            ),
+            5,
+        )
+
+    def test_strong_wrapped_multirow_table_keeps_bold_cells_and_neighbor_boundary(self) -> None:
+        md = html_to_markdown(
+            "<strong><table><tr><td>A</td><td>B</td><td>C</td><td>D</td></tr>"
+            "<tr><td><strong>已有强调</strong>普通文字</td><td><p>第一段</p><p>第二段</p></td>"
+            "<td>E</td><td>F</td></tr>"
+            "<tr><td>G</td><td>H</td><td>I</td><td>J</td></tr></table></strong>"
+            "<table><tr><th>N1</th><th>N2</th><th>N3</th><th>N4</th></tr>"
+            "<tr><td>1</td><td>2</td><td>3</td><td>4</td></tr></table>"
+        )
+        self.assertEqual(
+            md,
+            "| A | B | C | D |\n| --- | --- | --- | --- |\n"
+            "| **已有强调普通文字** | **第一段  第二段** | **E** | **F** |\n"
+            "| **G** | **H** | **I** | **J** |\n\n"
+            "| N1 | N2 | N3 | N4 |\n| --- | --- | --- | --- |\n"
+            "| 1 | 2 | 3 | 4 |",
+        )
+        self.assertNotIn("****", md)
+
+    def test_orphan_table_header_emphasis_does_not_leave_markdown_delimiters(self) -> None:
+        md = html_to_markdown(
+            "<div><td><div><table><tr>"
+            "<td><strong>甲</strong><strong>：</strong></td><td><strong>乙</strong></td>"
+            "</tr><tr><td>1</td><td>2</td></tr></table></div></td></div>"
+        )
+        self.assertEqual(
+            md,
+            "| 甲： | 乙 |\n| --- | --- |\n| 1 | 2 |",
+        )
+        self.assertNotIn("****", md)
+
+    def test_leave_linked_image_tables_and_text_outside_strong_table_unchanged(self) -> None:
+        base = "https://example.org/"
+        photo = base + "photo.jpg"
+        md = html_to_markdown(
+            '<strong><table><tr><td><a href="/file.pdf">附件</a></td>'
+            '<td><img src="/photo.jpg" alt="图片"></td></tr></table></strong>',
+            base_url=base,
+            image_sources={image_source_hash(photo): photo},
+            strict_image_sources=True,
+        )
+        self.assertEqual(
+            md,
+            "**|  |  |\n| --- | --- |\n| [附件](https://example.org/file.pdf) | "
+            f"![图片]({local_image_url(photo)}) |**",
+        )
+
+        md = html_to_markdown(
+            "<strong>前文<table><tr><td>甲</td><td>乙</td></tr></table>后文</strong>"
+        )
+        self.assertEqual(
+            md,
+            "**前文\n\n|  |  |\n| --- | --- |\n| 甲 | 乙 |\n\n后文**",
+        )
+
+    def test_table_wrappers_preserve_irregular_rows_and_protected_contexts(self) -> None:
+        table = "<table><tr><td>甲</td><td>乙</td></tr><tr><td>丙</td><td>丁</td>{}</tr></table>"
+        wider = table.format("<td>戊</td>")
+        regular = table.format("")
+        merged = regular.replace("<td>丁", '<td colspan="2">丁')
+        for grid in (wider, merged):
+            for wrapper in ("<strong>{}</strong>", "<td>{}</td>"):
+                with self.subTest(grid=grid, wrapper=wrapper):
+                    md = html_to_markdown(wrapper.format(grid))
+                    self.assertNotIn("| 甲 | 乙 |\n| --- |", md)
+                    self.assertIn("丙 | 丁", md)
+                    if grid == wider:
+                        self.assertIn("戊", MarkdownIt("commonmark").enable("table").render(md))
+
+        wrapped = f"<strong>{regular}</strong>"
+        for context in (
+            '<a href="https://example.org/">{}</a>',
+            "<pre>{}</pre>",
+            "<code>{}</code>",
+        ):
+            with self.subTest(context=context):
+                md = html_to_markdown(context.format(wrapped), base_url="https://example.org/")
+                self.assertIn("|  |  |\n| --- | --- |\n| 甲 | 乙 |\n| 丙 | 丁 |", md)
+
+    def test_leave_empty_shells_nested_tables_and_existing_headers_untouched(self) -> None:
+        parser = MarkdownIt("commonmark").enable("table")
+        for html, expected_tables in (
+            ("<div><td><div><table><tr></tr></table></div></td></div>", 0),
+            (
+                "<table><tr><td><strong><table><tr><td>A</td><td>B</td></tr>"
+                "</table></strong></td></tr></table>",
+                1,
+            ),
+            (
+                "<strong><table><tr><th>姓名</th><th>状态</th></tr>"
+                "<tr><td>甲</td><td>完成</td></tr></table></strong>",
+                0,
+            ),
+        ):
+            with self.subTest(html=html):
+                markdown = html_to_markdown(html)
+                self.assertEqual(
+                    sum(token.type == "table_open" for token in parser.parse(markdown)),
+                    expected_tables,
+                )
 
     def test_preserve_reading_spaces_and_ambiguous_punctuation_boundaries(self) -> None:
         md = html_to_markdown(
