@@ -16,6 +16,7 @@ from ustc_crawler.crawl import (
 )
 from ustc_crawler.models import ArticleDocument, FetchResponse, ImageRef, PageDocument, SourceConfig
 from ustc_crawler.store import Store
+from ustc_crawler.sync.models import SHANGHAI
 
 
 class SecondaryCrawlTests(unittest.IsolatedAsyncioTestCase):
@@ -1415,7 +1416,7 @@ class ZHCRollingRefreshTests(unittest.IsolatedAsyncioTestCase):
         temporary = TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
-        self.today = date.today()
+        self.today = datetime.now(SHANGHAI).date()
         self.listing_day = self.today - timedelta(days=2)
         self.old_day = self.today - timedelta(days=60)
         self.source = SourceConfig(
