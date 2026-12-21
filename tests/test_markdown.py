@@ -390,6 +390,150 @@ class HtmlToMarkdownTests(unittest.TestCase):
             "(https://example.org/_upload/article/files/image.pdf)",
         )
 
+    def test_broken_pdf_field_recovers_its_target_and_keeps_a_second_url(self) -> None:
+        md = html_to_markdown(
+            '<p>&lt;A href="https://campus.example/manual.pdf" '
+            'oldsrc="manual.pdf" https://references.example/citation</p>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("[附件（PDF）](https://campus.example/manual.pdf)", md)
+        self.assertIn("https://references.example/citation", md)
+        self.assertNotIn("oldsrc", md)
+
+        incomplete = html_to_markdown(
+            '<p>&lt;A href="https://campus.example/manual.pdf" oldsrc="manual.pdf"</p>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("oldsrc", incomplete)
+
+        titled = html_to_markdown(
+            '<p>Download brief &lt;A href="https://campus.example/manual.pdf" '
+            'oldsrc="manual.pdf" https://references.example/citation</p>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("[Download brief](https://campus.example/manual.pdf)", titled)
+        self.assertIn("https://references.example/citation", titled)
+
+        with_reference = html_to_markdown(
+            "<p>参见《管理办法》编号（科发人教字〔2004〕317号）（"
+            '&lt;A href="https://campus.example/manual.pdf" '
+            'oldsrc="manual.pdf" https://references.example/citation</p>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn(
+            "参见[《管理办法》](https://campus.example/manual.pdf)"
+            "编号（科发人教字〔2004〕317号）（",
+            with_reference,
+        )
+
+    def test_broken_doc_field_links_the_following_bold_title(self) -> None:
+        md = html_to_markdown(
+            '<p>&lt;A href="https://campus.example/form.doc" target="_blank" '
+            'oldsrc="form.doc" <strong>Application form</strong></p>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("[**Application form**](https://campus.example/form.doc)", md)
+        self.assertNotIn("oldsrc", md)
+
+    def test_broken_document_fields_need_a_matching_filename_and_leave_code_alone(self) -> None:
+        mismatch = html_to_markdown(
+            '<p>&lt;A href="https://campus.example/other.doc" target="_blank" '
+            'oldsrc="form.doc" <strong>Application form</strong></p>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("oldsrc", mismatch)
+        self.assertNotIn("[**Application form**](https://campus.example/other.doc)", mismatch)
+
+        code = html_to_markdown(
+            '<pre>&lt;A href="https://campus.example/form.doc" target="_blank" '
+            'oldsrc="form.doc" <strong>example</strong></pre>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("oldsrc", code)
+        self.assertNotIn("[**example**](https://campus.example/form.doc)", code)
+
+        for href in (
+            "https://other.example/form.pdf",
+            "mailto:form.pdf",
+            "https://[::1/form.pdf",
+        ):
+            with self.subTest(href=href):
+                unsafe = html_to_markdown(
+                    f'<p>&lt;A href="{href}" oldsrc="form.pdf" '
+                    "https://references.example/citation</p>",
+                    base_url="https://campus.example/",
+                )
+                self.assertIn("oldsrc", unsafe)
+
+    def test_ambiguous_or_nested_wcm_fields_do_not_create_links(self) -> None:
+        field = '&lt;A href="/manual.pdf" oldsrc="manual.pdf"'
+        reference = "https://references.example/citation"
+        for fragment in (
+            f'<a href="/existing">{field} {reference}</a>',
+            f"{field} &gt; {reference}",
+            f"{field} https://campus.example/manual.pdf",
+            f"{field} ordinary text {reference}",
+            f'{field} class="other" {reference}',
+            '&lt;A href="/manual.pdf" oldsrc="https://other.example/manual.pdf" ' + reference,
+        ):
+            with self.subTest(fragment=fragment):
+                md = html_to_markdown(f"<p>{fragment}</p>", base_url="https://campus.example/")
+                self.assertNotIn("](https://campus.example/manual.pdf)", md)
+                self.assertIn("oldsrc", md)
+
+    def test_nested_citation_in_image_title_becomes_plain_text_with_url(self) -> None:
+        source = "https://journal.example/articles/example"
+        title = (
+            "&lt;a href=&quot;"
+            + source
+            + "&quot;&gt;Nature reference &lt;span _fcksavedurl=&quot;"
+            + source
+            + "&quot; _fcksavedurl=&quot;"
+            + source
+            + "&quot; _fcksavedurl=&quot;"
+            + source
+            + "&quot;&gt;Nature article&lt;/span&gt;&lt;/a&gt;"
+        )
+        md = html_to_markdown(
+            '<a href="https://gallery.example/photo.jpg" title="'
+            + title
+            + '"><img src="https://images.example/photo.jpg" alt="photo"></a>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("[![photo](https://images.example/photo.jpg)]", md)
+        self.assertIn("](https://gallery.example/photo.jpg", md)
+        self.assertIn("Nature reference Nature article (" + source + ")", md)
+        self.assertNotIn("_fcksavedurl", md)
+
+        ordinary_link = html_to_markdown(
+            '<a href="https://gallery.example/article" title="' + title + '">Article link</a>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("_fcksavedurl", ordinary_link)
+
+    def test_citation_title_cleanup_requires_all_saved_urls_to_match_its_link(self) -> None:
+        source = "https://journal.example/articles/example"
+        other = "https://journal.example/articles/other"
+        title = (
+            "&lt;a href=&quot;"
+            + source
+            + "&quot;&gt;Nature reference &lt;span _fcksavedurl=&quot;"
+            + source
+            + "&quot; _fcksavedurl=&quot;"
+            + source
+            + "&quot; _fcksavedurl=&quot;"
+            + other
+            + "&quot;&gt;Nature article&lt;/span&gt;&lt;/a&gt;"
+        )
+        md = html_to_markdown(
+            '<a href="https://gallery.example/photo.jpg" title="'
+            + title
+            + '"><img src="https://images.example/photo.jpg" alt="photo"></a>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("_fcksavedurl", md)
+        self.assertIn("](https://gallery.example/photo.jpg", md)
+
     def test_table_image_needs_a_registered_source_and_keeps_literal_alt(self) -> None:
         url = "https://example.ustc.edu.cn/photo.jpg"
         local = local_image_url(url)

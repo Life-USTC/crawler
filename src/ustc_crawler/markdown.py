@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping
 from string import punctuation
 from unicodedata import category
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from markdownify import MarkdownConverter
@@ -50,6 +50,13 @@ _WCM_IMAGE_RESIDUE_ATTRS = frozenset(
 )
 _WCM_IMAGE_RESIDUE_MARKERS = frozenset({"_fcksavedurl", "oldsrc"})
 _WCM_IMAGE_RESIDUE_RE = re.compile(r"(?:_fcksavedurl|oldsrc)\s*=", re.I)
+_WCM_BROKEN_ANCHOR_START = re.compile(r"<\s*a(?=\s)", re.I)
+_WCM_BROKEN_ANCHOR_ATTR = re.compile(
+    r"""\s*(?P<name>href|target|oldsrc)\s*=\s*(?P<quote>["'])(?P<value>[^<>]*?)(?P=quote)""",
+    re.I | re.S,
+)
+_WCM_NESTED_CITATION_ATTR = re.compile(r"""_fcksavedurl\s*=\s*(["'])(.*?)\1""", re.I | re.S)
+_WCM_PDF_TITLE = re.compile(r"《[^《》]+》")
 _WCM_UPLOAD_IMAGE_PATH = re.compile(r"/_upload/article/.+\.(?:jpe?g|png|gif|webp)$", re.I)
 _WCM_WEBPIC_IMAGE_PATH = re.compile(r"/webpic/.+\.(?:jpe?g|png|gif|webp)$", re.I)
 
@@ -306,6 +313,172 @@ def _strip_wcm_image_attribute_residue(soup: BeautifulSoup) -> None:
                 node.replace_with(caption)
             else:
                 node.extract()
+
+
+def _broken_wcm_document_open(
+    text: str,
+) -> tuple[str, dict[str, str], str] | None:
+    """Parse a narrow, unclosed WCM attachment anchor found as visible text."""
+    start = _WCM_BROKEN_ANCHOR_START.search(text)
+    if start is None:
+        return None
+
+    attributes: dict[str, str] = {}
+    position = start.end()
+    while match := _WCM_BROKEN_ANCHOR_ATTR.match(text, position):
+        name = match.group("name").lower()
+        if name in attributes:
+            return None
+        attributes[name] = match.group("value")
+        position = match.end()
+
+    if (
+        not {"href", "oldsrc"} <= attributes.keys()
+        or text[position:].lstrip().startswith(">")
+        or re.match(r"\s+[a-z_:][\w:.-]*\s*=", text[position:], re.I)
+    ):
+        return None
+    return text[: start.start()], attributes, text[position:]
+
+
+def _matching_wcm_document_href(attributes: Mapping[str, str], base_url: str) -> str:
+    href = normalize_url(attributes["href"], base_url)
+    if not href:
+        return ""
+    try:
+        original = urlsplit(attributes["href"])
+        saved = urlsplit(attributes["oldsrc"])
+        if original.username is not None or saved.username is not None:
+            return ""
+        if not same_origin(href, base_url) or (
+            (saved.netloc or saved.scheme)
+            and not same_origin(normalize_url(attributes["oldsrc"], base_url), base_url)
+        ):
+            return ""
+    except ValueError:
+        return ""
+    name = unquote(urlsplit(href).path).rsplit("/", 1)[-1].casefold()
+    if not name.endswith((".doc", ".docx", ".pdf")):
+        return ""
+    return href if name == unquote(saved.path).rsplit("/", 1)[-1].casefold() else ""
+
+
+def _next_nonblank_sibling(node: NavigableString) -> Tag | None:
+    sibling = node.next_sibling
+    while isinstance(sibling, NavigableString) and not str(sibling).strip():
+        sibling = sibling.next_sibling
+    return sibling if isinstance(sibling, Tag) else None
+
+
+def _wcm_pdf_caption(prefix: str) -> tuple[str, str, str]:
+    """Return the prose before the caption, the caption and the remaining prose."""
+    titles = list(_WCM_PDF_TITLE.finditer(prefix))
+    if len(titles) == 1:
+        title = titles[0]
+        return prefix[: title.start()], title.group(), prefix[title.end() :]
+
+    short_title = prefix.strip()
+    if (
+        short_title
+        and len(short_title) <= 18
+        and re.search(r"[^\W_]", short_title)
+        and not re.search(r"https?://|[<>，,。.!！?？；;：:（）()]", short_title, re.I)
+    ):
+        before = prefix[: len(prefix) - len(prefix.lstrip())]
+        after = prefix[len(prefix.rstrip()) :]
+        return before, short_title, after
+    return prefix, "附件（PDF）", ""
+
+
+def _strip_broken_wcm_document_fields(soup: BeautifulSoup, base_url: str) -> None:
+    """Recover only filename-matched, unclosed WCM document anchors."""
+    for node in list(soup.find_all(string=_WCM_IMAGE_RESIDUE_RE)):
+        if isinstance(node, Comment) or node.find_parent(
+            [*_VERBATIM_TAGS, "a", "script", "style", "template", "noscript"]
+        ):
+            continue
+        if len(_WCM_IMAGE_RESIDUE_RE.findall(str(node))) != 1:
+            continue
+        parsed = _broken_wcm_document_open(str(node))
+        if parsed is None:
+            continue
+        prefix, attributes, suffix = parsed
+        if attributes.get("target", "") not in {"", "_blank"}:
+            continue
+        href = _matching_wcm_document_href(attributes, base_url)
+        if not href:
+            continue
+
+        link = soup.new_tag("a", href=href)
+        if urlsplit(href).path.lower().endswith(".pdf"):
+            # The other URL was visible in the original notice. Do not fold
+            # it into the reconstructed link, even when it names a PDF too.
+            second = re.match(r"""\s*(https?://[^\s<>"']+)""", suffix, re.I)
+            if attributes.get("target") or not second:
+                continue
+            other = normalize_url(second[1].rstrip(".,;:!?，。"), base_url)
+            if not other or other == href:
+                continue
+            prefix, caption, rest = _wcm_pdf_caption(prefix)
+            link.string = caption
+            suffix = rest + suffix
+        else:
+            title = _next_nonblank_sibling(node)
+            if (
+                not attributes.get("target")
+                or prefix.strip()
+                or suffix.strip()
+                or title is None
+                or title.name != "strong"
+                or not title.get_text(strip=True)
+                or title.find(["a", *_VERBATIM_TAGS])
+            ):
+                continue
+            link.append(title.extract())
+
+        replacement: list[NavigableString | Tag] = []
+        if prefix:
+            replacement.append(NavigableString(prefix))
+        replacement.append(link)
+        if suffix:
+            replacement.append(NavigableString(suffix))
+        node.replace_with(*replacement)
+
+
+def _clean_nested_wcm_citation_titles(soup: BeautifulSoup) -> None:
+    """Flatten a verified escaped citation inside a link title."""
+    for outer in soup.find_all("a", title=True):
+        if outer.find_parent([*_VERBATIM_TAGS, "script", "style", "template", "noscript"]):
+            continue
+        title = str(outer.get("title", ""))
+        saved_urls = [value for _, value in _WCM_NESTED_CITATION_ATTR.findall(title)]
+        if len(saved_urls) != 3:
+            continue
+        citation = BeautifulSoup(title, "html.parser")
+        links = citation.find_all("a", href=True)
+        if len(links) != 1 or citation.find([*_VERBATIM_TAGS, "script", "style"]):
+            continue
+        source = links[0]
+        href = str(source["href"])
+        try:
+            outer_path = urlsplit(str(outer.get("href") or "")).path.lower()
+            parsed_href = urlsplit(href)
+        except ValueError:
+            continue
+        if not outer_path.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp")):
+            continue
+        if (
+            parsed_href.scheme.lower() not in {"http", "https"}
+            or not parsed_href.hostname
+            or parsed_href.username is not None
+            or any(saved_url != href for saved_url in saved_urls)
+            or citation.find("img")
+        ):
+            continue
+        plain_text = citation.get_text(" ", strip=True)
+        if not plain_text:
+            continue
+        outer["title"] = f"{plain_text} ({href})"
 
 
 # A single escaped tag is normally a literal example. Legacy WCM exports
@@ -1037,6 +1210,8 @@ def _prepare_soup(
 ) -> BeautifulSoup:
     soup = BeautifulSoup(_restore_escaped_tags(html), "html.parser")
     if re.search(r"(?i)(?:_fcksavedurl|oldsrc)\s*=", html):
+        _strip_broken_wcm_document_fields(soup, base_url)
+        _clean_nested_wcm_citation_titles(soup)
         _strip_wcm_image_attribute_residue(soup)
     if "&lt;" in html and "oldsrc" in html.lower():
         _restore_wcm_images(soup)
