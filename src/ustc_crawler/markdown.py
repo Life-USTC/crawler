@@ -505,9 +505,20 @@ def _restore_wcm_download_icons(soup: BeautifulSoup, base_url: str) -> None:
 
         link = soup.new_tag("a", href=href)
         if re.fullmatch(r"(?:w0)?[0-9][0-9_-]*", title[1], re.I):
-            link.string = f"附件（{suffix.upper()}）"
+            # A generic file label lets the reader use the article title.
+            link.string = f"附件.{suffix}"
         elif any(char.isalpha() for char in title[1]):
-            link.string = title_field[:-1]
+            stem = title[1]
+            # The editor replaced punctuation with underscores in upload names.
+            # Only recover punctuation attested by the entire opening title.
+            if "_" in stem and (first := soup.find("p")) is not None:
+                if (
+                    first.find(True) is None
+                    and not any(is_hidden(node) for node in (first, *first.parents))
+                    and re.sub("[·“”]", "_", heading := first.get_text(strip=True)) == stem
+                ):
+                    stem = heading
+            link.string = f"{stem}.{suffix}"
         else:
             continue
         image.insert_after(" ", link)

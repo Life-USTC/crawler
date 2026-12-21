@@ -519,8 +519,31 @@ class HtmlToMarkdownTests(unittest.TestCase):
         )
         self.assertEqual(
             html_to_markdown(html, base_url=base, image_sources={}, strict_image_sources=True),
-            f"[附件（PPT）]({file})",
+            f"[附件.ppt]({file})",
         )
+
+    def test_download_icon_only_restores_punctuation_from_a_matching_title(self) -> None:
+        base = "https://campus.example/notice"
+        directory = "aa/bb/0123456789abcdef0123456789ab"
+        icon = f"/_upload/article/images/{directory}/W020000000000000000001.gif"
+        file = f"/_upload/article/files/{directory}/W020000000000000000002.pdf"
+        fragment = (
+            f'<img <a="" a="" border="0" href="{file}" needdownload="true" '
+            f'oldsrc="{file}" src="{icon}" target="_blank" 方法_理论_导读_.pdf<=""/>'
+        )
+        heading = "方法·理论“导读”"
+        for first, name in [
+            (f"<p>{heading}</p>", heading),
+            ("<p>方法·理论“研究”</p>", "方法_理论_导读_"),
+            (f"<p hidden>{heading}</p>", "方法_理论_导读_"),
+            (f"<p><a href='/other'>{heading}</a></p>", "方法_理论_导读_"),
+        ]:
+            with self.subTest(first=first):
+                md = html_to_markdown(
+                    first + fragment, base_url=base, image_sources={}, strict_image_sources=True
+                )
+                escaped = name.replace("_", r"\_")
+                self.assertIn(f"[{escaped}.pdf](https://campus.example{file})", md)
 
     def test_unverified_wcm_download_icons_do_not_create_links(self) -> None:
         base = "https://campus.example/notice"
