@@ -6,7 +6,7 @@ import re
 import warnings
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
 
@@ -1163,6 +1163,68 @@ def _article_attachment_footer(node: Tag, base_url: str) -> bool:
     )
 
 
+def _vsb_downloads(soup: BeautifulSoup, root: Tag, base_url: str) -> Tag | None:
+    """Keep the article form's separate attachment list, without its scripts or counters."""
+    if "v_news_content" not in root.get("class", []):
+        return None
+    form = root.find_parent("form", attrs={"name": "_newscontent_fromname"})
+    if not form or len(form.select(".v_news_content")) != 1:
+        return None
+
+    seen = {normalize_url(str(a["href"]), base_url) for a in root.select("a[href]")}
+    listing = soup.new_tag("ul")
+    for node in form.select("p > ul > li > a[href]"):
+        # The list and article share a container. Ignore later sidebar widgets.
+        wrapper = node.find_parent("p")
+        if (
+            wrapper is None
+            or not any(wrapper.parent is ancestor for ancestor in root.parents)
+            or node.find_previous(class_="v_news_content") is not root
+        ):
+            continue
+        if (
+            node.has_attr("onclick")
+            or node.find(True)
+            or any(is_hidden(item) or _is_shell_container(item) for item in (node, *node.parents))
+        ):
+            continue
+        # VSB emits a root-relative download route with three fixed fields.
+        # Keep it as a reader link even when a verification page gates the file.
+        raw = str(node["href"]).strip()
+        if len(raw) > 256 or not raw.startswith("/system/_content/download.jsp?") or "#" in raw:
+            continue
+        fields = parse_qsl(urlsplit(raw).query, keep_blank_values=True)
+        params = dict(fields)
+        if (
+            len(fields) != 3
+            or params.get("urltype") != "news.DownloadAttachUrl"
+            or not re.fullmatch(r"[0-9]+", params.get("owner", ""))
+            or not re.fullmatch(r"[0-9]+", params.get("wbfileid", ""))
+        ):
+            continue
+        url = normalize_url(raw, base_url)
+        name = _text(node.get_text())
+        if (
+            not url
+            or url in seen
+            or not re.fullmatch(r".{1,180}\.(?:docx?|xlsx?|pptx?|pdf|wps|zip|rar)", name, re.I)
+        ):
+            continue
+        link = soup.new_tag("a", href=url)
+        link.string = name
+        item = soup.new_tag("li")
+        item.append(link)
+        listing.append(item)
+        seen.add(url)
+    if not listing.contents:
+        return None
+    label = soup.new_tag("p")
+    label.string = "原站附件"
+    section = soup.new_tag("div")
+    section.extend([label, listing])
+    return section
+
+
 def _vsb_video_url(script: Tag, base_url: str) -> str:
     """Recognize a same-site VSB player without interpreting its JavaScript."""
     raw = str(script.get("vurl") or "").strip()
@@ -1735,6 +1797,11 @@ def extract_page(
         is_article = False
     article = None
     if is_article:
+        # The selected body has already been converted to text in place.
+        # Serialize the sibling list independently to preserve the original markup.
+        if appendix := _vsb_downloads(soup, root, url):
+            body_html += str(appendix)
+            body_text = (body_text + "\n" + _block_text(appendix)).strip()
         article = ArticleDocument(
             url=canonical or url,
             source_id=source_id,

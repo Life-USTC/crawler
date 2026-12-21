@@ -306,6 +306,47 @@ def test_archive_redirect_must_stay_with_its_public_source(
     assert not store.asset_paths_for_article(URL)
 
 
+def test_vsb_named_download_can_be_a_file_or_a_verification_page(make_store, make_source_config):
+    store = make_store()
+    source = make_source_config()
+    route = ROOT + "system/_content/download.jsp?owner=7&urltype=news.DownloadAttachUrl&wbfileid="
+    html = """<title>关于实验室开放日安排的通知</title>
+        <form name="_newscontent_fromname">
+        <div class="v_news_content"><p>同学们请先查阅开放日的详细日程，再提交报名材料。</p></div>
+        <p><ul>
+        <li><a href="/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=7&wbfileid=1">日程表.pdf</a></li>
+        <li><a href="/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=7&wbfileid=2">报名表.docx</a></li>
+        </ul></p></form>"""
+    page = extract_page(URL, html, source_id=source.id)
+    assert article_document_urls(page.article, set(page.links)) == {route + "1", route + "2"}
+    assert "报名表.docx" in page.article.body_markdown
+
+    async def fetch(url, **kwargs):
+        mime = "text/html"
+        if url.endswith("sitemap.xml"):
+            mime, body = "application/xml", b"<urlset/>"
+        elif url == URL:
+            body = html.encode()
+        elif url == route + "1":
+            mime, body = "application/pdf", b"%PDF-calendar"
+        elif url == route + "2":
+            body = "<title>附件下载</title><p>请输入验证码</p>".encode()
+        else:
+            body = f'<a href="{URL}">实验室开放日安排</a>'.encode()
+        return FetchResponse(url, url, 200, mime, {"content-type": mime}, body)
+
+    with patch("ustc_crawler.crawl.Fetcher.fetch", side_effect=fetch):
+        result = _resume(store, source)
+    assert result["errors"] == 0
+    assert store.page_snapshot(route + "2") is not None
+    assert set(store.asset_paths_for_article(URL)) == {route + "1"}
+    (published,) = _batch(store, "vsb-downloads").items
+    assert published.canonical_url == URL
+    (asset,) = [o for o in published.objects if o.kind == "asset"]
+    assert asset.source_url == route + "1"
+    assert asset.sha256 == hashlib.sha256(b"%PDF-calendar").hexdigest()
+
+
 def test_vsb_video_link_survives_an_attachment_refresh(make_store, make_source_config):
     source = make_source_config(seed_urls=[])
     store = make_store(source)
