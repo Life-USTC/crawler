@@ -1099,6 +1099,49 @@ def test_webplus_metadata_cannot_choose_the_extension_or_overwrite_a_local_name(
 
 
 @pytest.mark.parametrize(
+    "unsafe_title",
+    ["../其他.pdf", "目录／材料.pdf", "材料:说明.pdf", "C：材料.pdf", "ｈｔｔｐｓ：材料.pdf"],
+)
+def test_webplus_wrapper_title_belongs_to_its_own_verified_file(tmp_path, unsafe_title):
+    base = ROOT + "_upload/article/files/"
+    wrapper, child, captioned, conflicting, unsafe = [
+        f"{base}{name}.pdf" for name in ("wrapper", "child", "captioned", "conflicting", "unsafe")
+    ]
+    body = f"""
+        <a href="{wrapper}" sudyfile-attr="{{'title':'附件：学生“报名”说明.pdf'}}"><span>
+          <a href="{child}">报名表.pdf</a>
+        </span></a>
+        <a href="{captioned}" sudyfile-attr="{{'title':'旧材料.pdf'}}">
+          <span>正式材料.pdf</span><a href="{child}">报名表.pdf</a>
+        </a>
+        <a href="{conflicting}" sudyfile-attr="{{'title':'备选材料.pdf'}}">
+          <a href="{conflicting}">审定材料.pdf</a>
+        </a>
+        <a href="{unsafe}" sudyfile-attr="{{'title':'{unsafe_title}'}}">
+          <a href="{child}">报名表.pdf</a>
+        </a>
+    """
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", body + "</article>"), "text/html", "news"
+    ).article
+    paths = {}
+    for url in (wrapper, child, captioned, conflicting, unsafe):
+        data = f"%PDF-{url}".encode()
+        path = tmp_path / (hashlib.sha256(data).hexdigest() + ".pdf")
+        path.write_bytes(data)
+        paths[url] = (path, "application/pdf")
+    files = {
+        obj.source_url: obj
+        for obj in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if obj.kind == "asset"
+    }
+    assert files[wrapper].filename == "附件：学生“报名”说明.pdf"
+    for url in (child, captioned, conflicting, unsafe):
+        assert files[url].filename == paths[url][0].name
+    assert all(obj.local_path == str(paths[url][0]) for url, obj in files.items())
+
+
+@pytest.mark.parametrize(
     ("label", "expected"),
     [
         ("/userfiles/files/案例参考.rar", "案例参考.rar"),

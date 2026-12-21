@@ -1,6 +1,7 @@
 """Recover WebPlus editor labels for otherwise anonymous article downloads."""
 
 import re
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
@@ -13,6 +14,8 @@ from .models import LocalObjectManifest
 # Read the simple title record only. Never interpret a script, accept a path or
 # take an extension from an editor field.
 _STEM = re.compile(r"[\w +\-()（）【】《》，、]{1,60}")
+_EDITOR_STEM = re.compile(r"[\w +\-()（）【】《》，、：“”]{1,60}")
+_SCHEME_PREFIX = re.compile(r"^[a-z][a-z0-9+.-]*\s*:", re.I)
 _TITLE = re.compile(
     r"\{\s*'title'\s*:\s*'([^']{1,100})\.(pdf|docx?|xlsx?|pptx?|zip|rar)'\s*\}", re.I
 )
@@ -25,16 +28,21 @@ _FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"}, 
 
 
 def _filename(link: Tag, title: str, suffix: str) -> str | None:
-    label = link.get_text(strip=True)
+    editor_title = link.has_attr("sudyfile-attr")
     # The MBA site displays the original upload path beside a UUID URL.
     # Take only a single safe name when the stored file is also a RAR.
-    if not link.has_attr("sudyfile-attr"):
-        match = _RAR_CAPTION.fullmatch(label)
+    if not editor_title:
+        match = _RAR_CAPTION.fullmatch(link.get_text(strip=True))
         if not match or suffix.lower() != ".rar":
             return None
         label = ""
     else:
         match = _TITLE.fullmatch(str(link.get("sudyfile-attr", "")).strip())
+        # A nested editor link labels its own file. The wrapper's own
+        # text can still take precedence over the wrapper's editor title.
+        label = "".join(
+            text.strip() for text in link.strings if text.find_parent("a", href=True) is link
+        )
     if not match:
         return None
     # Legacy Office objects can have a .doc storage name and a .docx title.
@@ -43,7 +51,12 @@ def _filename(link: Tag, title: str, suffix: str) -> str | None:
     if not any(ext in family and suffix.lower() in family for family in _FAMILIES):
         return None
     stem = match[1].strip()
-    if not _STEM.fullmatch(stem) or _GENERIC.fullmatch(stem) or re.search(r"[a-fA-F0-9]{12}", stem):
+    if (
+        not (_EDITOR_STEM if editor_title else _STEM).fullmatch(stem)
+        or _SCHEME_PREFIX.match(unicodedata.normalize("NFKC", stem))
+        or _GENERIC.fullmatch(stem)
+        or re.search(r"[a-fA-F0-9]{12}", stem)
+    ):
         return None
     if _GROUP.fullmatch(stem) and _STEM.fullmatch(title) and len(title) + len(stem) + 3 <= 60:
         if label and label != f"{match[1]}.{match[2]}":
