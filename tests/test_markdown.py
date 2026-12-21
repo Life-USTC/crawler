@@ -739,6 +739,77 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertIn("参观结束。", md)
         self.assertNotIn("&lt;IMG", md)
 
+    def test_wcm_attribute_tail_after_image_is_removed(self) -> None:
+        md = html_to_markdown(
+            '<p><img src="/photo.jpg"> width=700 height=500 '
+            '_fcksavedurl="/photo.jpg" OLDSRC="/source-photo.jpg"></p>'
+            "<p>原有说明文字</p>",
+            base_url="https://dept.example/news/",
+        )
+        self.assertEqual(
+            md,
+            "![](https://dept.example/photo.jpg)\n\n原有说明文字",
+        )
+
+    def test_wcm_marker_text_and_code_after_image_are_preserved(self) -> None:
+        md = html_to_markdown(
+            '<p><img src="/photo.jpg">图片说明：_fcksavedurl=此处为正文</p>'
+            '<pre>width=700 _fcksavedurl="example" OLDSRC="example"</pre>',
+            base_url="https://dept.example/news/",
+        )
+        self.assertIn(r"图片说明：\_fcksavedurl=此处为正文", md)
+        self.assertIn("_fcksavedurl", md)
+        self.assertIn("OLDSRC", md)
+        self.assertIn("![](https://dept.example/photo.jpg)", md)
+
+    def test_unmatched_wcm_marker_after_image_is_not_removed(self) -> None:
+        md = html_to_markdown(
+            '<p><img src="/photo.jpg"> OLDSRC="/different.jpg">照片说明</p>',
+            base_url="https://dept.example/news/",
+        )
+        self.assertIn('OLDSRC="/different.jpg">照片说明', md)
+
+    def test_wcm_attribute_tail_keeps_following_caption_and_image_link(self) -> None:
+        md = html_to_markdown(
+            '<a href="/detail"><img src="/photo.jpg"> width=700 '
+            'height=500 _fcksavedurl="/photo.jpg" OLDSRC="/old.jpg">图注</a>',
+            base_url="https://dept.example/news/",
+        )
+        self.assertEqual(
+            md,
+            "[![](https://dept.example/photo.jpg)图注](https://dept.example/detail)",
+        )
+
+    def test_wcm_webpic_alias_matches_linked_image_basename(self) -> None:
+        md = html_to_markdown(
+            '<a href="/detail"><img src="/assets/photo.jpg"> '
+            '_fcksavedurl="/webpic/W010/photo.jpg">图注</a>',
+            base_url="https://dept.example/news/",
+        )
+        self.assertEqual(
+            md,
+            "[![](https://dept.example/assets/photo.jpg)图注](https://dept.example/detail)",
+        )
+
+    def test_wcm_upload_alias_after_line_break_is_removed_but_code_is_kept(self) -> None:
+        md = html_to_markdown(
+            '<a href="/detail"><img src="/assets/photo.jpg"><br>'
+            '\xa0width=9 height=9 _fcksavedurl="/wcm/WCMV6/system/read_image.jsp?FileName=photo.jpg" '
+            'OLDSRC="/_upload/article/9/9c/9/photo.jpg"></a>'
+            '<pre>\xa0width=9 height=9 _fcksavedurl="/wcm/WCMV6/system/read_image.jsp?FileName=photo.jpg" '
+            'OLDSRC="/_upload/article/9/9c/9/photo.jpg"></pre>',
+            base_url="https://dept.example/news/",
+        )
+        self.assertEqual(md.count("read_image.jsp"), 1)
+        self.assertIn("![](https://dept.example/assets/photo.jpg)", md)
+
+    def test_wcm_attribute_tail_preserves_nested_entity_caption(self) -> None:
+        md = html_to_markdown(
+            '<img src="/photo.jpg">width=700 _fcksavedurl="/photo.jpg">A &amp;#39; B',
+            base_url="https://dept.example/news/",
+        )
+        self.assertIn("A &#39; B", md)
+
     def test_isolated_escaped_tag_is_left_alone(self) -> None:
         html = (
             "<div><p>写法示例:&lt;img src=&quot;x.png&quot;&gt; 是图片标签。</p>"

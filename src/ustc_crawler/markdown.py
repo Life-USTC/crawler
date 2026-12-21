@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping
 from urllib.parse import urlsplit
 
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from markdownify import MarkdownConverter
 
 from .adapters.base import is_hidden
@@ -39,6 +39,17 @@ _ESCAPED_TAG = re.compile(
 )
 _ESCAPED_TAG_TRIGGER = re.compile(r"&lt;(?:img|table|p|br)\b", re.IGNORECASE)
 _ESCAPED_TAG_THRESHOLD = 3
+
+# WCM/FCKeditor exports sometimes close an image element before writing the
+# rest of its legacy attributes.  The browser treats this tail as text, so it
+# appears after an otherwise valid image in the extracted article.
+_WCM_IMAGE_RESIDUE_ATTRS = frozenset(
+    {"_fcksavedurl", "oldsrc", "filename", "width", "height", "border", "align"}
+)
+_WCM_IMAGE_RESIDUE_MARKERS = frozenset({"_fcksavedurl", "oldsrc"})
+_WCM_IMAGE_RESIDUE_RE = re.compile(r"(?:_fcksavedurl|oldsrc)\s*=", re.I)
+_WCM_UPLOAD_IMAGE_PATH = re.compile(r"/_upload/article/.+\.(?:jpe?g|png|gif|webp)$", re.I)
+_WCM_WEBPIC_IMAGE_PATH = re.compile(r"/webpic/.+\.(?:jpe?g|png|gif|webp)$", re.I)
 
 # ``sudyfile-attr="{'title':'...'}"`` carries the media's display name.
 _SUDYFILE_TITLE = re.compile(r"'title'\s*:\s*'([^']*)'")
@@ -136,6 +147,96 @@ def _restore_escaped_tags(html: str) -> str:
     if len(_ESCAPED_TAG_TRIGGER.findall(html)) < _ESCAPED_TAG_THRESHOLD:
         return html
     return _ESCAPED_TAG.sub(lambda match: html_module.unescape(f"&lt;{match.group(1)}&gt;"), html)
+
+
+def _split_wcm_image_attribute_tail(value: str) -> tuple[dict[str, str], str] | None:
+    """Parse the attribute prefix and return its untouched caption suffix."""
+    quote = ""
+    tag_end = -1
+    for index, char in enumerate(value):
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == ">":
+            tag_end = index
+            break
+    if tag_end < 0:
+        return None
+
+    prefix, caption = value[: tag_end + 1], value[tag_end + 1 :]
+    probe = BeautifulSoup(f"<img {prefix.replace(chr(160), ' ')}", "html.parser")
+    image = probe.find("img")
+    if image is None or any(
+        isinstance(child, Tag) and child is not image for child in probe.contents
+    ):
+        return None
+    return (
+        {str(name).lower(): str(value).strip() for name, value in image.attrs.items()},
+        caption,
+    )
+
+
+def _wcm_tail_matches_image(
+    attributes: Mapping[str, str], image: Tag, *, linked_images: list[Tag]
+) -> bool:
+    """Require an exact source match or a verified WCM basename alias."""
+    image_src = str(image.get("src") or "").strip()
+    if image_src and image_src in {attributes.get(name, "") for name in _WCM_IMAGE_RESIDUE_MARKERS}:
+        return True
+
+    basenames = {
+        str(candidate.get("src") or "").rsplit("/", 1)[-1].lower()
+        for candidate in linked_images
+        if candidate.get("src")
+    }
+    fcksavedurl = attributes.get("_fcksavedurl", "")
+    oldsrc = attributes.get("oldsrc", "")
+    return bool(
+        _WCM_WEBPIC_IMAGE_PATH.search(fcksavedurl)
+        and fcksavedurl.rsplit("/", 1)[-1].lower() in basenames
+        or _WCM_UPLOAD_IMAGE_PATH.search(oldsrc)
+        and oldsrc.rsplit("/", 1)[-1].lower() in basenames
+    )
+
+
+def _strip_wcm_image_attribute_residue(soup: BeautifulSoup) -> None:
+    """Drop WCM/FCKeditor attribute tails beside a verified article image."""
+    for node in list(soup.find_all(string=True)):
+        if isinstance(node, Comment) or not _WCM_IMAGE_RESIDUE_RE.search(str(node)):
+            continue
+        if node.find_parent(["pre", "code", "script", "style", "textarea", "template"]):
+            continue
+
+        previous = node.previous_sibling
+        while isinstance(previous, NavigableString) and not str(previous).strip():
+            previous = previous.previous_sibling
+        previous_image = previous if isinstance(previous, Tag) and previous.name == "img" else None
+        anchor = node.find_parent("a")
+        linked_images = anchor.find_all("img") if anchor else []
+        image = previous_image or (linked_images[0] if linked_images else None)
+        if image is None:
+            continue
+
+        parsed = _split_wcm_image_attribute_tail(str(node))
+        if parsed is None:
+            continue
+        attributes, caption = parsed
+        names = set(attributes)
+        if (
+            names & _WCM_IMAGE_RESIDUE_MARKERS
+            and names <= _WCM_IMAGE_RESIDUE_ATTRS
+            and _wcm_tail_matches_image(
+                attributes,
+                image,
+                linked_images=linked_images if anchor else [],
+            )
+        ):
+            if caption:
+                node.replace_with(caption)
+            else:
+                node.extract()
 
 
 def _media_label(node, fallback: str) -> str:
@@ -672,6 +773,8 @@ def _prepare_soup(
     strip_selectors: tuple[str, ...],
 ) -> BeautifulSoup:
     soup = BeautifulSoup(_restore_escaped_tags(html), "html.parser")
+    if re.search(r"(?i)(?:_fcksavedurl|oldsrc)\s*=", html):
+        _strip_wcm_image_attribute_residue(soup)
     _inline_pdf_viewers(soup, base_url)
     for node in soup.find_all(["script", "style", "noscript"]):
         node.decompose()
