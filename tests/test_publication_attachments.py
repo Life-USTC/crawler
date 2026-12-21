@@ -4,6 +4,7 @@ import json
 import struct
 from contextlib import closing
 from datetime import datetime, timedelta
+from html import escape
 from io import BytesIO
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -1347,6 +1348,66 @@ def test_webplus_wrapper_title_belongs_to_its_own_verified_file(tmp_path, unsafe
     for url in (child, captioned, conflicting, unsafe):
         assert files[url].filename == paths[url][0].name
     assert all(obj.local_path == str(paths[url][0]) for url, obj in files.items())
+
+
+@pytest.mark.parametrize(
+    ("attribute_title", "editor_title", "caption", "conflicting_alias", "expected"),
+    [
+        (
+            "科研项目“申报”指南.docx",
+            "科研项目“申报”指南.docx",
+            " ",
+            False,
+            "科研项目“申报”指南.docx",
+        ),
+        ("申报指南.DOCX", "申报指南.docx", "", False, None),
+        ("申报指南.docx ", "申报指南.docx", "", False, None),
+        ("申报指南.docx", "修订稿.docx", "", False, None),
+        ("申报指南.docx", "申报指南.docx", "附件", False, None),
+        ("申报指南.docx", "申报指南.docx", '<img src="/file.gif">', False, None),
+        ("申报指南.docx", "申报指南.docx", "", True, None),
+        ("../申报指南.docx", "../申报指南.docx", "", False, None),
+        ("申报清单.xlsx", "申报清单.xlsx", "", False, None),
+    ],
+)
+def test_webplus_empty_anchor_uses_only_agreeing_verified_titles(
+    tmp_path, attribute_title, editor_title, caption, conflicting_alias, expected
+):
+    url = ROOT + "_upload/article/files/document.docx"
+    alias = ROOT + "_upload/article/files/same-bytes.docx"
+    body = (
+        f'<a href="{url}" title="{escape(attribute_title)}" '
+        f"sudyfile-attr=\"{{'title':'{escape(editor_title)}'}}\">{caption}</a>"
+    )
+    if conflicting_alias:
+        body += f'<a href="{alias}" title="其他项目指南.docx"></a>'
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", body + "</article>"), "text/html", "news"
+    ).article
+    original_markdown = article.body_markdown
+    data = BytesIO()
+    with ZipFile(data, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr("word/document.xml", "<document/>")
+    payload = data.getvalue()
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / (digest + ".docx")
+    path.write_bytes(payload)
+    mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    paths = {url: (path, mime)}
+    if conflicting_alias:
+        paths[alias] = (path, mime)
+    objects = spool_article_objects(article, tmp_path, asset_paths=paths)
+    [document] = [obj for obj in objects if obj.kind == "asset"]
+    assert document.filename == (expected or path.name)
+    assert (document.sha256, document.local_path, document.size) == (
+        digest,
+        str(path),
+        len(payload),
+    )
+    assert article.body_markdown == original_markdown
+    if expected:
+        assert url not in original_markdown
 
 
 @pytest.mark.parametrize(
