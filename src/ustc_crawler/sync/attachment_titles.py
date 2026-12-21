@@ -8,7 +8,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup, Tag
 
 from ..canonicalize import normalize_url
-from ..extract import VSB_APPENDIX_TITLES, vsb_appendix_title, vsb_appendix_url
+from ..extract import VSB_APPENDIX_ORDER, VSB_APPENDIX_TITLES, vsb_appendix_title, vsb_appendix_url
 from ..models import ArticleDocument
 from .models import LocalObjectManifest
 
@@ -145,3 +145,38 @@ def attachment_titles(
         for digest, names in choices.items()
         if len(names) == 1 and (name := next(iter(names)))
     }
+
+
+def vsb_appendix_sort_orders(
+    article: ArticleDocument,
+    objects: list[LocalObjectManifest],
+    aliases: dict[str, str],
+    names: dict[str, str],
+) -> dict[str, int]:
+    """Map a complete VSB appendix to its archived files in source order."""
+    urls = article.raw_metadata.get(VSB_APPENDIX_ORDER)
+    if aliases or not isinstance(urls, list) or len(urls) < 2:
+        return {}
+    titles = article.raw_metadata.get(VSB_APPENDIX_TITLES)
+    assets = [item for item in objects if item.kind == "asset"]
+    if len(assets) != len(urls) or len(names) != len(assets):
+        return {}
+    if any(not isinstance(url, str) for url in urls):
+        return {}
+    if not isinstance(titles, dict) or len(set(urls)) != len(urls) or set(urls) != titles.keys():
+        return {}
+    if len({Path(name).stem.strip().casefold() for name in names.values()}) != len(assets):
+        return {}
+
+    base = article.source_page_url or article.url
+    digests = {}
+    for item in assets:
+        if item.sort_order is not None or not item.source_url:
+            return {}
+        url = vsb_appendix_url(item.source_url, base)
+        title = names.get(item.sha256)
+        if url in digests or title is None or titles.get(url) != [title]:
+            return {}
+        digests[url] = item.sha256
+
+    return {digests[url]: index for index, url in enumerate(urls)}

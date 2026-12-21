@@ -20,7 +20,7 @@ from ..db.engine import Database
 from ..db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ..db.uow import transaction
 from ..models import ArticleDocument, sanitize_text
-from .attachment_titles import attachment_titles
+from .attachment_titles import attachment_titles, vsb_appendix_sort_orders
 from .models import (
     INGESTION_PROTOCOL_VERSION,
     MAX_OBJECT_SIZE,
@@ -317,9 +317,15 @@ def _spool_snapshot(
             objects.append(manifest)
     if seen_assets:
         names = attachment_titles(article, objects, aliases)
+        sort_orders = vsb_appendix_sort_orders(article, objects, aliases, names)
         for index, obj in enumerate(objects):
             if obj.kind == "asset" and obj.sha256 in names:
-                objects[index] = obj.model_copy(update={"filename": names[obj.sha256]})
+                objects[index] = obj.model_copy(
+                    update={
+                        "filename": names[obj.sha256],
+                        "sort_order": sort_orders.get(obj.sha256, obj.sort_order),
+                    }
+                )
     return tuple(objects), aliases
 
 

@@ -1227,6 +1227,7 @@ def _vsb_downloads(soup: BeautifulSoup, root: Tag, base_url: str) -> Tag | None:
 
 
 VSB_APPENDIX_TITLES = "vsbAppendixTitles"
+VSB_APPENDIX_ORDER = "vsbAppendixOrder"
 _VSB_APPENDIX_PATH = re.compile(
     r"/__local/[0-9a-f]/[0-9a-f]{2}/[0-9a-f]{2}/"
     r"[0-9a-f]{27}_[0-9a-f]{8}_[0-9a-f]+\.(docx?|xlsx?|pptx?|pdf|zip|rar)",
@@ -1274,8 +1275,8 @@ def vsb_appendix_title(url: str, value: str) -> str | None:
     return label
 
 
-def _vsb_appendix_titles(soup: BeautifulSoup, root: Tag, base_url: str) -> dict[str, list[str]]:
-    """Capture names from appendix siblings without adding them to the article body."""
+def _vsb_appendix_metadata(soup: BeautifulSoup, root: Tag, base_url: str) -> dict[str, Any]:
+    """Capture appendix names and preserve the order of a complete, unambiguous list."""
     parent = root.parent
     if (
         "v_news_content" not in root.get("class", [])
@@ -1293,9 +1294,16 @@ def _vsb_appendix_titles(soup: BeautifulSoup, root: Tag, base_url: str) -> dict[
         return {}
 
     titles: dict[str, set[str]] = {}
-    for node in root.find_next_siblings("a", class_="appendix", href=True):
+    urls: list[str] = []
+    complete = True
+    for node in root.find_next_siblings():
+        if "appendix" not in node.get("class", []):
+            if node.select_one(".appendix"):
+                complete = False
+            continue
         if (
-            node.get("class") != ["appendix"]
+            node.name != "a"
+            or node.get("class") != ["appendix"]
             or set(node.attrs) != {"href", "class"}
             or node.find(True)
             or any(
@@ -1305,11 +1313,23 @@ def _vsb_appendix_titles(soup: BeautifulSoup, root: Tag, base_url: str) -> dict[
                 for item in (node, *node.parents)
             )
         ):
+            complete = False
             continue
         target = vsb_appendix_url(str(node["href"]), base_url)
         if target and (title := vsb_appendix_title(target, node.get_text())):
             titles.setdefault(target, set()).add(title)
-    return {url: sorted(names) for url, names in titles.items()}
+            urls.append(target)
+        else:
+            complete = False
+
+    if not titles:
+        return {}
+    metadata: dict[str, Any] = {
+        VSB_APPENDIX_TITLES: {url: sorted(names) for url, names in titles.items()},
+    }
+    if complete and len(urls) == len(titles) and len(urls) >= 2:
+        metadata[VSB_APPENDIX_ORDER] = urls
+    return metadata
 
 
 def _vsb_video_url(script: Tag, base_url: str) -> str:
@@ -1914,8 +1934,7 @@ def extract_page(
             },
             images=images,
         )
-        if appendix_titles := _vsb_appendix_titles(soup, root, url):
-            article.raw_metadata[VSB_APPENDIX_TITLES] = appendix_titles
+        article.raw_metadata.update(_vsb_appendix_metadata(soup, root, url))
     adapter = adapter_for(source_id, url)
     if adapter is not None:
         try:

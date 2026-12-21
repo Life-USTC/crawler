@@ -838,7 +838,41 @@ class ExtractTests(unittest.TestCase):
             article.raw_metadata["vsbAppendixTitles"],
             {"https://www.ustc.edu.cn" + path: ["2、报名表.doc"]},
         )
+        self.assertNotIn("vsbAppendixOrder", article.raw_metadata)
         self.assertIn("https://www.ustc.edu.cn" + path, page.links)
+
+    def test_vsb_static_appendix_order_requires_a_complete_unique_list(self) -> None:
+        base = "https://www.ustc.edu.cn"
+        url = base + "/info/1055/97243.htm"
+        stem = "/__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_"
+        first, second = (stem + f"{i}.doc?e=.doc" for i in (2, 1))
+        links = (
+            f'<a href="{first}" class="appendix">2、报名表.doc</a>'
+            f'<a href="{second}" class="appendix">1、申请表.doc</a>'
+        )
+        html = """<title>报名通知</title><form name="_newscontent_fromname">
+            <div id="vsb_content" class="yyy">
+              <div class="v_news_content"><p>报名材料请见文末附件，请提前准备所需材料。</p>
+                <p>提交申请前请仔细阅读报名流程，及时与负责老师联系确认。</p></div>
+              {links}
+            </div></form>"""
+        original = extract_page(url, html.format(links=links)).article
+        assert original is not None
+        self.assertEqual(original.raw_metadata["vsbAppendixOrder"], [base + first, base + second])
+        for extra in (
+            f'<a href="{first}" class="appendix">2、报名表.doc</a>',
+            '<a class="appendix">缺少地址.doc</a>',
+            '<a href="/restricted/download.jsp" class="appendix">不可归档.doc</a>',
+            f'<span><a href="{first}" class="appendix">嵌套链接.doc</a></span>',
+        ):
+            with self.subTest(extra=extra):
+                article = extract_page(url, html.format(links=links + extra)).article
+                assert article is not None
+                self.assertNotIn("vsbAppendixOrder", article.raw_metadata)
+                self.assertEqual(
+                    article.raw_metadata["vsbAppendixTitles"],
+                    original.raw_metadata["vsbAppendixTitles"],
+                )
 
     def test_vsb_static_appendix_names_require_an_unambiguous_article_form(self) -> None:
         url = "https://www.ustc.edu.cn/info/1055/97243.htm"
