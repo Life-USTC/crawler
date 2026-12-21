@@ -729,6 +729,75 @@ class ExtractTests(unittest.TestCase):
         self.assertNotIn("<script", page.article.body_html)
         self.assertNotIn("showVsbVideo", page.article.body_text)
 
+    def test_vsb_article_form_preserves_named_downloads_in_order(self) -> None:
+        url = "https://news.ustc.edu.cn/info/1055/97243.htm"
+        path = "/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=7&wbfileid="
+        html = f"""<title>报名通知</title>
+            <form name="_newscontent_fromname">
+              <div class="v_news_content"><p>报名材料请见文末附件。</p></div>
+              <div id="div_vote_id"></div>
+              <p><ul>
+              <li>附件【<a href="{path}32" style="color:red">表格 A &amp; B.docx</a>】
+              已下载<span><script>getClickTimes(32)</script></span>次</li>
+              <li><a href="{path}33">附件2：申请须知.pdf</a></li>
+              <li><a href="{path}32">重复.docx</a></li>
+              </ul></p>
+            </form>"""
+        article = extract_page(url, html).article
+        assert article is not None
+        first = "https://news.ustc.edu.cn/system/_content/download.jsp?owner=7&urltype=news.DownloadAttachUrl&wbfileid=32"
+        self.assertIn(f"[表格 A & B.docx]({first})", article.body_markdown)
+        self.assertIn("原站附件", article.body_markdown)
+        self.assertLess(article.body_text.index("报名材料"), article.body_text.index("表格"))
+        self.assertLess(article.body_text.index("表格"), article.body_text.index("申请须知"))
+        self.assertEqual(article.body_markdown.count("download.jsp"), 2)
+        for text in ("重复", "已下载", "script", "getClickTimes", "color:red"):
+            self.assertNotIn(text, article.body_html)
+
+    def test_vsb_attachment_list_preserves_table_and_pdf_player(self) -> None:
+        url = "https://www.ustc.edu.cn/info/1001/10002.htm"
+        html = """<title>培训计划</title><form name="_newscontent_fromname">
+            <div class="v_news_content">
+            <table><tr><td rowspan="2">课程</td><td>上午<br>数学</td></tr>
+            <tr><td>下午<br>物理</td></tr></table>
+            <p><script>var vsb_pdf_image_data = [];
+            showVsbpdfIframe("/plan.pdf","100%","600","0","border:1px solid #DDDDDD",
+                vsb_pdf_image_data);</script></p></div>"""
+        original = extract_page(url, html + "</form>").article
+        footer = """<p><ul><li>
+            <a href="/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=7&wbfileid=6">课程选修表.xlsx</a>
+            </li></ul></p></form>"""
+        updated = extract_page(url, html + footer).article
+        assert original is not None and updated is not None
+        self.assertIn("plan.pdf", original.body_markdown)
+        self.assertTrue(updated.body_html.startswith(original.body_html))
+        self.assertTrue(updated.body_text.startswith(original.body_text))
+        self.assertTrue(updated.body_markdown.startswith(original.body_markdown))
+        self.assertIn("课程选修表.xlsx", updated.body_markdown)
+
+    def test_vsb_attachment_list_ignores_other_widgets_and_existing_links(self) -> None:
+        path = "/system/_content/download.jsp?urltype=news.DownloadAttachUrl&owner=7&wbfileid="
+        html = f"""<title>办理手续</title><form name="_newscontent_fromname">
+            <div class="v_news_content"><p>请阅读<a href="{path}1">办事指南</a>。</p></div>
+            <p><ul>
+                <li><a href="{path}1">已在正文.pdf</a></li>
+                <li><a href="//other.example{path}2">跨站.pdf</a></li>
+                <li><a href="{path}3&amp;next=x">额外参数.pdf</a></li>
+                <li><a href="{path}4&amp;owner=8">重复参数.pdf</a></li>
+                <li><a href="{path}bad">非数字.pdf</a></li>
+                <li><a href="{path}5" onclick="go()">脚本.pdf</a></li>
+                <li hidden><a href="{path}6">隐藏.pdf</a></li>
+                <li><a href="{path}7">返回栏目</a></li>
+                <li><a href="/other.pdf">其他链接.pdf</a></li>
+            </ul></p>
+            <nav><p><ul><li><a href="{path}8">导航.pdf</a></li></ul></p></nav>
+            <div class="related"><p><ul><li><a href="{path}10">相关通知.pdf</a></li></ul></p></div>
+            </form><form><p><ul><li><a href="{path}9">其他表单.pdf</a></li></ul></p></form>"""
+        article = extract_page("https://www.ustc.edu.cn/info/1001/10001.htm", html).article
+        assert article is not None
+        self.assertEqual(article.body_text, "请阅读办事指南。")
+        self.assertEqual(article.body_markdown.count("download.jsp"), 1)
+
     def test_vsb_player_keeps_its_place_without_script_content(self) -> None:
         html = """
         <html><head><title>校友返校活动</title></head><body>
