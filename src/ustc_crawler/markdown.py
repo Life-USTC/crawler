@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import html as html_module
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from string import punctuation
+from unicodedata import category
 from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
@@ -64,6 +66,15 @@ _PLAYER_URL_ATTRS = (
 )
 
 _HEADING_TAGS = re.compile(r"^h[1-6]$")
+_BOLD_TAGS = {"b", "strong"}
+_VERBATIM_TAGS = {"code", "kbd", "pre", "samp", "textarea"}
+_TRANSPARENT_INLINE = {"font", "span", "st1:chsdate"}
+_TEXT_BLOCKS = {"blockquote", "div", "li", "p", "td", "th"} | {f"h{i}" for i in range(1, 7)}
+_BARE_LINK = re.compile(r"https?\s*[:：]|(?<![a-z\d])www\s*[.。]|@\s*[a-z\d.-]+", re.I)
+_HAN_CHARACTER = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]")
+_BOLD_LAYOUT_STYLE = re.compile(
+    r"\b(?:content|direction|display|line-break|visibility|white-space)\s*:", re.I
+)
 
 # Residue line left after a visit counter/share widget is stripped, e.g.
 # ``2026-07-06 | 查看:`` — only dates, separators, and counter vocabulary.
@@ -734,6 +745,151 @@ def _separate_nested_links(soup: BeautifulSoup, base_url: str) -> None:
         outer.unwrap()
 
 
+def _plain_bold(node: Tag) -> bool:
+    text = node.get_text(strip=True)
+    return (
+        set(node.attrs) <= {"class", "style"}
+        and not _BOLD_LAYOUT_STYLE.search(node.get("style", ""))
+        and any(char.isalnum() for char in text)
+        and not any(char in text for char in "<>[]`")
+        and all(
+            child.name == "span"
+            and not child.has_attr("data-latex")
+            and not _BOLD_LAYOUT_STYLE.search(child.get("style", ""))
+            for child in node.find_all(True)
+        )
+    )
+
+
+def _inline_content(
+    siblings: Iterable[Tag | NavigableString], *, before: bool
+) -> Iterator[Tag | NavigableString]:
+    for sibling in siblings:
+        if isinstance(sibling, Comment):
+            continue
+        if isinstance(sibling, Tag) and sibling.name in _TRANSPARENT_INLINE:
+            children = reversed(sibling.contents) if before else sibling.children
+            yield from _inline_content(children, before=before)
+        elif sibling:
+            yield sibling
+
+
+def _inline_neighbor(node: Tag, *, before: bool) -> Tag | NavigableString | None:
+    # Some editor wrappers disappear from Markdown. Follow the same inline
+    # direction through them before deciding whether a run is separate.
+    while True:
+        siblings = node.previous_siblings if before else node.next_siblings
+        neighbor = next(_inline_content(siblings, before=before), None)
+        if neighbor is not None:
+            return neighbor
+        if node.parent is None or node.parent.name not in _TRANSPARENT_INLINE:
+            return None
+        node = node.parent
+
+
+def _adjacent_text_char(node: Tag | NavigableString | None, *, before: bool) -> str:
+    if type(node) is not NavigableString:
+        return ""
+    return node[-1] if before else node[0]
+
+
+def _closed_bold_edge(edge: str, adjacent: str) -> bool:
+    # CommonMark cannot open or close emphasis around punctuation pressed up
+    # against unformatted word text on the outside of the delimiter.
+    return not (
+        adjacent
+        and (edge in punctuation or category(edge).startswith("P"))
+        and not adjacent.isspace()
+        and adjacent not in punctuation
+        and not category(adjacent).startswith("P")
+    )
+
+
+def _could_be_title_row(block: Tag) -> bool:
+    """Leave ambiguous headerless first rows to the publication reader."""
+    cell = block if block.name == "td" else block.find_parent("td")
+    row = cell.find_parent("tr") if cell else None
+    table = row.find_parent("table") if row else None
+    if not table or table.find("tr") is not row:
+        return False
+    cells = row.find_all(["td", "th"], recursive=False)
+    return bool(cells) and all(
+        item.name == "td" and item.find(_BOLD_TAGS) is not None for item in cells
+    )
+
+
+def _join_adjacent_bold(soup: BeautifulSoup) -> None:
+    """Keep one Markdown delimiter pair around adjacent source emphasis."""
+    # Only the conversion DOM changes. Move existing children and any authored
+    # inline whitespace instead of inserting separators or flattening tags.
+    protected_blocks = {}
+    seen = set()
+    for first in soup.find_all(_BOLD_TAGS):
+        if (
+            id(first) in seen
+            or first.parent is None
+            or first.find_parent(_BOLD_TAGS | _VERBATIM_TAGS)
+        ):
+            continue
+        run = [(first, [])]
+        right = first.next_sibling
+        while right is not None:
+            gap = []
+            while type(right) is NavigableString and all(char in " \t\xa0\u3000" for char in right):
+                gap.append(right)
+                right = right.next_sibling
+            if not isinstance(right, Tag) or right.name not in _BOLD_TAGS:
+                break
+            seen.add(id(right))
+            run.append((right, gap))
+            right = right.next_sibling
+        # Shortening only part of a delimiter run can expose new literal stars.
+        if len(run) < 2 or any(
+            node.attrs != first.attrs or not _plain_bold(node) for node, _ in run
+        ):
+            continue
+        before = _inline_neighbor(first, before=True)
+        after = _inline_neighbor(run[-1][0], before=False)
+        if any(isinstance(node, Tag) and node.name in _BOLD_TAGS for node in (before, after)):
+            # Editing only the part of an emphasis run inside an editor wrapper
+            # can change how the reader pairs all of its delimiters.
+            continue
+        block = first.find_parent(_TEXT_BLOCKS) or first.parent
+        # Bare URLs and italic delimiters can interact with a bold run across
+        # source elements. Leave those blocks as authored.
+        block_key = id(block)
+        if block_key not in protected_blocks:
+            protected_blocks[block_key] = bool(
+                _BARE_LINK.search(block.get_text())
+                or block.find(["em", "i"])
+                or _could_be_title_row(block)
+            )
+        if protected_blocks[block_key]:
+            continue
+        texts = [node.get_text() for node, _ in run]
+        # The reader already separates adjacent Han words and bilingual
+        # labels when the source has no space. Keep that reading boundary.
+        if any(
+            not gap
+            and left_text[-1].isalpha()
+            and right_text[0].isalpha()
+            and len(left_text.strip()) > 1
+            and len(right_text.strip()) > 1
+            and _HAN_CHARACTER.search(left_text[-1] + right_text[0])
+            for left_text, right_text, (_, gap) in zip(texts, texts[1:], run[1:])
+        ):
+            continue
+        if not _closed_bold_edge(
+            texts[0].lstrip()[0], _adjacent_text_char(before, before=True)
+        ) or not _closed_bold_edge(
+            texts[-1].rstrip()[-1], _adjacent_text_char(after, before=False)
+        ):
+            continue
+        for node, gap in run[1:]:
+            first.extend([child.extract() for child in (*gap, *node.contents)])
+            node.extract()
+
+
 def _strip_noise(soup: BeautifulSoup, strip_selectors: tuple[str, ...]) -> None:
     for selector in [*_NOISE_SELECTORS, *strip_selectors]:
         for node in soup.select(selector):
@@ -919,6 +1075,7 @@ def html_to_markdown(
         _separate_nested_links(soup, base_url)
         if image_sources:
             _prepare_image_tables(soup)
+    _join_adjacent_bold(soup)
     md = _ArticleConverter(
         heading_style="ATX", bullets="-", image_sources=image_sources or {}
     ).convert_soup(soup)
