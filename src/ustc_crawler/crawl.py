@@ -14,12 +14,13 @@ from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 from .canonicalize import (
+    archive_suffix,
     document_download_error,
+    download_media_type,
     is_xml_media_type,
     looks_like_asset,
     looks_like_binary,
     normalize_url,
-    zip_attachment_url,
 )
 from .config import load_config
 from .crawl_diagnostics import CrawlFailureDiagnostics
@@ -393,7 +394,7 @@ class AsyncCrawler:
             return
         is_sitemap = urlsplit(url).path.lower().endswith("sitemap.xml")
         is_document = document_asset_url(url)
-        if is_document and zip_attachment_url(url) and not fresh_attachment:
+        if is_document and archive_suffix(url) and not fresh_attachment:
             # A site listing or navigation link is not an article attachment.
             return
         low_value, _ = is_obvious_low_value_url(url)
@@ -549,8 +550,8 @@ class AsyncCrawler:
                 continue
             published_at = _date_from_url(row["url"]) or self.store.article_hint(row["url"])
             linked_document = row["linked_document"] and document_asset_url(row["url"])
-            if zip_attachment_url(row["url"]) and (not linked_document or owner.discovery_only):
-                self.store.mark_filtered(row["url"], "ZIP without a public article owner")
+            if archive_suffix(row["url"]) and (not linked_document or owner.discovery_only):
+                self.store.mark_filtered(row["url"], "archive without a public article owner")
                 continue
             if (
                 self.options.incremental
@@ -614,15 +615,23 @@ class AsyncCrawler:
             and response.status == 200
             and (document_asset_url(url) or document_asset_url(response.final_url))
         ):
-            target = response.final_url if zip_attachment_url(response.final_url) else url
-            if zip_attachment_url(target) and (
+            requested_archive = archive_suffix(url)
+            redirected_archive = archive_suffix(response.final_url)
+            if (requested_archive or redirected_archive) and (
                 source.discovery_only
                 or not self.store.linked_document(url)
                 or self._source_for_url(response.final_url) != source
             ):
-                invalid_document = "ZIP download outside the article's configured source"
+                invalid_document = "archive download outside the article's configured source"
+            elif requested_archive and redirected_archive not in ("", requested_archive):
+                invalid_document = "archive format changed on redirect"
             else:
+                target = response.final_url if redirected_archive else url
                 invalid_document = document_download_error(target, response.body)
+                if redirected_archive and not requested_archive and not invalid_document:
+                    response.content_type = download_media_type(
+                        target, response.content_type, response.body
+                    )
             if invalid_document:
                 response.error = invalid_document
         if response.error or response.status >= 400 or response.status == 0:
@@ -888,7 +897,7 @@ class AsyncCrawler:
                         else documents
                     )
                 else:
-                    fresh_attachment_links = {u for u in documents if zip_attachment_url(u)}
+                    fresh_attachment_links = {u for u in documents if archive_suffix(u)}
         should_follow = (
             depth == 0
             or result.value_score >= self.options.min_value_score
