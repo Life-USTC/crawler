@@ -201,6 +201,24 @@ def _wcm_tail_matches_image(
     )
 
 
+def _wcm_linked_caption(caption: str, oldsrc: str, image: Tag, anchor: Tag) -> str:
+    """Some linked images have a second, separately closed webpic field."""
+    if not caption.lstrip().lower().startswith("_fcksavedurl"):
+        return caption
+    parsed = _split_wcm_image_attribute_tail(caption)
+    if parsed is None:
+        return caption
+    attributes, rest = parsed
+    target = attributes.get("_fcksavedurl", "")
+    if set(attributes) != {"_fcksavedurl"} or not _WCM_WEBPIC_IMAGE_PATH.search(target):
+        return caption
+
+    paths = (oldsrc, target, str(image.get("src") or ""), str(anchor.get("href") or ""))
+    if len({path.rsplit("/", 1)[-1].casefold() for path in paths}) == 1:
+        return rest
+    return caption
+
+
 def _strip_wcm_image_attribute_residue(soup: BeautifulSoup) -> None:
     """Drop WCM/FCKeditor attribute tails beside a verified article image."""
     for node in list(soup.find_all(string=True)):
@@ -233,6 +251,8 @@ def _strip_wcm_image_attribute_residue(soup: BeautifulSoup) -> None:
                 linked_images=linked_images if anchor else [],
             )
         ):
+            if anchor and "oldsrc" in attributes:
+                caption = _wcm_linked_caption(caption, attributes["oldsrc"], image, anchor)
             if caption:
                 node.replace_with(caption)
             else:

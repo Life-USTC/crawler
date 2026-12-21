@@ -810,6 +810,46 @@ class HtmlToMarkdownTests(unittest.TestCase):
         )
         self.assertIn("A &#39; B", md)
 
+    def test_paired_wcm_saved_url_tail_is_removed_for_the_linked_image(self) -> None:
+        image = "/_upload/article/images/a/b/photo.jpg"
+        html = (
+            f'<a href="{image}"><img src="{image}">width=500 height=700 '
+            f'OLDSRC="{image}"> _fcksavedurl="/webpic/W010/photo.jpg">'
+            "A &amp;#39; B</a>"
+        )
+        md = html_to_markdown(html, base_url="https://dept.example/news/")
+        self.assertEqual(
+            md,
+            "[![](https://dept.example/_upload/article/images/a/b/photo.jpg)"
+            "A &#39; B](https://dept.example/_upload/article/images/a/b/photo.jpg)",
+        )
+
+    def test_paired_wcm_saved_url_tail_needs_matching_image_and_link_paths(self) -> None:
+        md = html_to_markdown(
+            '<a href="/full/photo.jpg"><img src="/thumb/photo.jpg">'
+            'width=500 height=700 OLDSRC="/other/photo.jpg"> '
+            '_fcksavedurl="/webpic/W010/different.jpg">说明</a>',
+            base_url="https://dept.example/news/",
+        )
+        self.assertIn(r"\_fcksavedurl", md)
+        self.assertIn("/webpic/W010/different.jpg", md)
+        self.assertIn("说明", md)
+
+    def test_paired_wcm_tail_preserves_other_targets_and_authored_captions(self) -> None:
+        for target, suffix in [
+            ("/other.jpg", ' _fcksavedurl="/webpic/photo.jpg">说明'),
+            ("/photo.jpg", ' _fcksavedurl="/webpic/photo.jpg" alt="说明">'),
+            ("/photo.jpg", ' 图注 _fcksavedurl="/webpic/photo.jpg">说明'),
+            ("/photo.jpg", ' _fcksavedurl="/webpic/photo.jpg"说明'),
+        ]:
+            with self.subTest(target=target, suffix=suffix):
+                md = html_to_markdown(
+                    f'<a href="{target}"><img src="/photo.jpg"> OLDSRC="/photo.jpg">{suffix}</a>',
+                    base_url="https://dept.example/",
+                )
+                self.assertIn(r"\_fcksavedurl", md)
+                self.assertIn("说明", md)
+
     def test_recover_wcm_images_without_reinterpreting_captions(self) -> None:
         base = "https://campus.ustc.edu.cn/article/"
         path = "/_upload/article/images/ab/cd/a1/W001.jpg"
