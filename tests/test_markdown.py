@@ -12,6 +12,110 @@ from ustc_crawler.markdown import (
 
 
 class HtmlToMarkdownTests(unittest.TestCase):
+    def test_join_bold_fragments_without_inventing_spaces_or_consuming_literal_stars(self) -> None:
+        md = html_to_markdown(
+            "<p><b>2026</b><strong>03</strong> · <b>Post</b><strong>doctoral</strong> · "
+            "<b><span>报告已发布。</span></b><strong>报名说明</strong> · "
+            "<b>王志刚 </b><strong>理学博士</strong> · <b>甲</b>&nbsp;<strong>乙</strong> · "
+            "<b>编号AB123****456CD</b></p>"
+        )
+        self.assertEqual(
+            md,
+            "**202603** · **Postdoctoral** · **报告已发布。报名说明** · "
+            "**王志刚 理学博士** · **甲\xa0乙** · **编号AB123\\*\\*\\*\\*456CD**",
+        )
+
+    def test_leave_bare_link_blocks_code_line_breaks_and_different_styles_alone(self) -> None:
+        md = html_to_markdown(
+            "<p>https://example.org/guide<b>，</b><strong>说明</strong></p>"
+            "<p>help@example.org<b>：</b><strong>教务办</strong></p>"
+            "<p><b>甲</b><br><strong>乙</strong></p>"
+            "<pre><code><b>甲</b><b>乙</b></code></pre>"
+            '<p><b style="color:red">新</b><strong style="color:blue">旧</strong></p>'
+        )
+        self.assertEqual(
+            md,
+            "https://example.org/guide**，****说明**\n\n"
+            "help@example.org**：****教务办**\n\n"
+            "**甲**\n**乙**\n\n```\n甲乙\n```\n\n**新****旧**",
+        )
+
+    def test_keep_link_boundaries_and_registered_image_urls(self) -> None:
+        base = "https://example.org/"
+        photo = base + "photo.jpg"
+        md = html_to_markdown(
+            '<a href="/doc.pdf" title="文件"><b>报名</b><strong>表</strong></a> · '
+            '<b><a href="/a">甲</a></b><strong><a href="/b">乙</a></strong> · '
+            '<a href="/album"><img src="/photo.jpg" alt="布告"></a>',
+            base_url=base,
+            image_sources={image_source_hash(photo): photo},
+            strict_image_sources=True,
+        )
+        self.assertEqual(
+            md,
+            '[**报名表**](https://example.org/doc.pdf "文件") · '
+            "**[甲](https://example.org/a)****[乙](https://example.org/b)** · "
+            f"[![布告]({local_image_url(photo)})](https://example.org/album)",
+        )
+
+    def test_keep_ambiguous_headerless_first_rows_and_other_table_cells(self) -> None:
+        md = html_to_markdown(
+            "<table><tr><td><b>批次：</b><strong>03</strong></td><td><b>状态</b></td></tr>"
+            "<tr><td><b>20</b><strong>26</strong></td><td>完成</td></tr></table>"
+            "<table><tr><th>姓名</th><th>状态</th></tr>"
+            "<tr><td><b>成员</b><strong>（研究生）</strong></td><td>完成</td></tr></table>"
+        )
+        self.assertEqual(
+            md,
+            "|  |  |\n| --- | --- |\n| **批次：****03** | **状态** |\n| **2026** | 完成 |\n\n"
+            "| 姓名 | 状态 |\n| --- | --- |\n| **成员（研究生）** | 完成 |",
+        )
+
+    def test_preserve_reading_spaces_and_ambiguous_punctuation_boundaries(self) -> None:
+        md = html_to_markdown(
+            "<p><b>王志刚</b><strong>理学博士</strong> · "
+            "<b>实验室</b><strong>Materials Lab</strong></p>"
+            "<p><strong>1.</strong><b>&nbsp;&nbsp;填写申请表</b></p>"
+            "<p><b>03</b><strong>截止：</strong>请阅读条款</p>"
+            "<p><span><b>04</b><strong>截止：</strong></span><font>请阅读条款</font></p>"
+            "<p><b>姓名</b><strong>：</strong>请阅读条款</p>"
+            "<p><b>（</b><strong>1</strong><b>）开幕</b></p>"
+            "<p><b>x</b><strong>xxx[0]</strong></p>"
+        )
+        self.assertEqual(
+            md,
+            "**王志刚****理学博士** · **实验室****Materials Lab**\n\n"
+            "**1.\xa0\xa0填写申请表**\n\n"
+            "**03****截止：**请阅读条款\n\n"
+            "**04****截止：**请阅读条款\n\n"
+            "**姓名****：**请阅读条款\n\n"
+            "**（****1****）开幕**\n\n"
+            "**x****xxx[0]**",
+        )
+
+    def test_keep_bold_runs_that_continue_across_editor_wrappers(self) -> None:
+        md = html_to_markdown(
+            "<p>预计在<strong>2026年</strong>"
+            "<span><strong>1</strong><strong>月</strong><strong>18</strong><strong>日</strong></span>"
+            "发布。</p>"
+            "<p><b>3</b><b>月</b><span></span><font><span><strong>12日</strong></span></font>发布。</p>"
+            "<p><b>时间：</b><st1:chsdate><b>2026</b><b>年</b><b>3</b><b>月</b></st1:chsdate></p>"
+            "<p><strong>2026年</strong>：<span><b>1</b><b>月</b></span>启动。</p>"
+        )
+        self.assertEqual(
+            md,
+            "预计在**2026年****1****月****18****日**发布。\n\n"
+            "**3****月****12日**发布。\n\n"
+            "**时间：****2026****年****3****月**\n\n**2026年**：**1月**启动。",
+        )
+
+    def test_keep_bold_near_italic_or_literal_html_like_text(self) -> None:
+        md = html_to_markdown(
+            "<p><strong>1.</strong><b>Sample</b>, <i>Journal Title</i>.</p>"
+            "<p><strong>附件</strong><b>&lt;&lt;目录&gt;&gt;</b></p>"
+        )
+        self.assertEqual(md, "**1.****Sample**, *Journal Title*.\n\n**附件****<<目录>>**")
+
     def test_nested_application_forms_retain_their_own_captions(self) -> None:
         base = "https://som.ustc.edu.cn/news/"
         html = (
