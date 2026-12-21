@@ -1212,6 +1212,7 @@ class Store:
                 source=source,
                 local_objects=local_objects,
                 run_id=run_id,
+                asset_archive=self.data_dir,
             )
         return content_hash, created
 
