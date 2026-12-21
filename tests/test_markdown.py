@@ -356,6 +356,40 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertIn("[联系 我们](mailto:office@example.org)", md)
         self.assertIn("`https://example.org/open day/`", md)
 
+    def test_attachment_labels_escape_only_unmatched_literal_brackets(self) -> None:
+        base = "https://example.org/"
+        md = html_to_markdown(
+            '<a href="/_upload/article/files/rules.pdf">章程[补充]（修订]版）.pdf</a>'
+            '<a href="/_upload/article/files/paired.pdf">章程[补充]</a>'
+            '<a href="/_upload/article/files/escaped.pdf">已转义\\]标签.pdf</a>'
+            '<a href="/_upload/article/files/open.pdf">表格[上版</a>'
+            '<a href="/_upload/article/files/mixed.pdf">一]二[三]四[[五</a>'
+            '<a href="/news">普通链接]文字</a>',
+            base_url=base,
+        )
+        self.assertEqual(
+            md,
+            "[章程[补充]（修订\\]版）.pdf](https://example.org/_upload/article/files/rules.pdf)"
+            "[章程[补充]](https://example.org/_upload/article/files/paired.pdf)"
+            "[已转义\\]标签.pdf](https://example.org/_upload/article/files/escaped.pdf)"
+            "[表格\\[上版](https://example.org/_upload/article/files/open.pdf)"
+            "[一\\]二[三]四\\[\\[五](https://example.org/_upload/article/files/mixed.pdf)"
+            "[普通链接]文字](https://example.org/news)",
+        )
+
+    def test_attachment_labels_with_code_or_images_are_unchanged(self) -> None:
+        md = html_to_markdown(
+            '<a href="/_upload/article/files/code.pdf">附件 <code>code]</code></a>'
+            '<a href="/_upload/article/files/image.pdf"><img src="/cover.png" alt="图]注"></a>',
+            base_url="https://example.org/",
+        )
+        self.assertEqual(
+            md,
+            "[附件 `code]`](https://example.org/_upload/article/files/code.pdf)"
+            "[![图\\]注](https://example.org/cover.png)]"
+            "(https://example.org/_upload/article/files/image.pdf)",
+        )
+
     def test_table_image_needs_a_registered_source_and_keeps_literal_alt(self) -> None:
         url = "https://example.ustc.edu.cn/photo.jpg"
         local = local_image_url(url)

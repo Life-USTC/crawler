@@ -109,6 +109,16 @@ def local_image_url(url: str) -> str:
 
 
 class _ArticleConverter(MarkdownConverter):
+    def convert_a(self, el, text, parent_tags):
+        if (
+            ("[" in text or "]" in text)
+            and "_noformat" not in parent_tags
+            and document_asset_url(str(el.get("href") or ""))
+            and el.find(["a", "code", "img", "pre"]) is None
+        ):
+            text = _escape_unmatched_brackets(text)
+        return super().convert_a(el, text, parent_tags)
+
     def escape(self, text, parent_tags):
         """Escape literal punctuation that can join generated Markdown syntax.
 
@@ -151,6 +161,34 @@ class _ArticleConverter(MarkdownConverter):
                 el["title"] = title.replace("\\", "\\\\").replace("|", r"\|")
         el["alt"] = alt
         return super().convert_img(el, text, parent_tags)
+
+
+def _escape_unmatched_brackets(text: str) -> str:
+    """Keep an unmatched source bracket from truncating the Markdown link label."""
+    opening: list[int] = []
+    unmatched: list[int] = []
+    preceding_slashes = 0
+    for index, char in enumerate(text):
+        if char in "[]" and preceding_slashes % 2 == 0:
+            if char == "[":
+                opening.append(index)
+            elif opening:
+                opening.pop()
+            else:
+                unmatched.append(index)
+        preceding_slashes = preceding_slashes + 1 if char == "\\" else 0
+    # A closing bracket is unmatched only when there are no pending openings.
+    # Any unmatched openings therefore follow all unmatched closings.
+    unmatched.extend(opening)
+    if not unmatched:
+        return text
+    parts: list[str] = []
+    start = 0
+    for index in unmatched:
+        parts.extend((text[start:index], "\\"))
+        start = index
+    parts.append(text[start:])
+    return "".join(parts)
 
 
 def _restore_escaped_tags(html: str) -> str:
