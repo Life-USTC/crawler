@@ -29,11 +29,12 @@ _FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"}, 
 
 def _filename(link: Tag, title: str, suffix: str) -> str | None:
     editor_title = link.has_attr("sudyfile-attr")
+    explicit_title = link.get("title")
     # The MBA site displays the original upload path beside a UUID URL.
     # Take only a single safe name when the stored file is also a RAR.
     if not editor_title:
         match = _RAR_CAPTION.fullmatch(link.get_text(strip=True))
-        if not match or suffix.lower() != ".rar":
+        if explicit_title or not match or suffix.lower() != ".rar":
             return None
         label = ""
     else:
@@ -44,6 +45,10 @@ def _filename(link: Tag, title: str, suffix: str) -> str | None:
             text.strip() for text in link.strings if text.find_parent("a", href=True) is link
         )
     if not match:
+        return None
+    # Empty anchors are omitted from Markdown. Only recover a title there
+    # when the two editor fields on the same anchor agree exactly.
+    if explicit_title and (label or link.find(True) or explicit_title != f"{match[1]}.{match[2]}"):
         return None
     # Legacy Office objects can have a .doc storage name and a .docx title.
     # Compare only within the same product family and retain the verified suffix.
@@ -102,10 +107,10 @@ def attachment_titles(
         digest = next(iter(owners))
         if digest not in suffixes:
             continue
-        if link.get("title"):
-            choices[digest].add(None)
-        elif link.has_attr("sudyfile-attr") or link.get_text(strip=True).startswith(
-            "/userfiles/files/"
+        if (
+            link.get("title")
+            or link.has_attr("sudyfile-attr")
+            or link.get_text(strip=True).startswith("/userfiles/files/")
         ):
             choices[digest].add(_filename(link, article.title, suffixes[digest]))
         elif (label := link.get_text(strip=True)) and not _GENERIC.fullmatch(label):
