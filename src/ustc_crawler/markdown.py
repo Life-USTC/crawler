@@ -361,6 +361,31 @@ def _strip_paragraph_layout_whitespace(soup: BeautifulSoup) -> None:
                 break
 
 
+def _pasted_link_target(raw: str, label: str) -> str:
+    """Separate exported hyperlink fields from spaces inside real document paths."""
+    # Word's HYPERLINK switch can follow a descriptive label, not just a URL.
+    if raw.endswith('" /h'):
+        raw = raw.removesuffix('" /h')
+    for marker in (" normalLink /tdkey ", " <br/>"):
+        prefix, separator, _ = raw.partition(marker)
+        if separator:
+            return prefix if prefix == label else ""
+
+    # A pasted press link may run into the actual DOI. Only accept a complete
+    # DOI printed in the label and repeated at the end of the destination.
+    if re.search(r"\shttps?:/", raw, re.IGNORECASE):
+        doi = re.search(r": https:/{1,2}(doi\.org/10\.\d{4,9}/[\w./-]+)$", raw)
+        return f"https://{label}" if doi and doi[1] == label else ""
+
+    # A short video share contains an account, date and app code after the URL.
+    video = re.fullmatch(r"(https://v\.douyin\.com/[\w-]+/) [^@\s]*@\S* \d\d/\d\d \S+:/", raw)
+    if video:
+        return video[1]
+    if re.match(r"https?://(?:www\.)?(?:x|twitter)\.com/[^/?#]* ", raw):
+        return ""  # Never guess a profile by joining pieces of a handle.
+    return raw
+
+
 def _absolutize_links(soup: BeautifulSoup, base_url: str) -> None:
     """Rewrite relative link hrefs (attachments, site pages) against base_url.
 
@@ -373,12 +398,21 @@ def _absolutize_links(soup: BeautifulSoup, base_url: str) -> None:
         if not raw or raw.startswith("#"):
             continue
         absolute = normalize_url(raw, base_url)
-        if absolute:
-            # A space ends a Markdown link destination. Escape it here, leaving
-            # existing escapes and the crawler's document lookup key intact.
-            if " " in absolute and " " not in urlsplit(absolute).netloc:
-                absolute = absolute.replace(" ", "%20")
+        if not absolute:
+            continue
+        if " " in urlsplit(absolute).netloc:
             anchor["href"] = absolute
+            continue
+        if " " in raw and raw.startswith(("https://", "http://")):
+            absolute = normalize_url(
+                _pasted_link_target(raw, anchor.get_text(strip=True)), base_url
+            )
+            if not absolute:
+                anchor.unwrap()
+                continue
+        # A space ends a Markdown link destination. Escape it here, leaving
+        # existing escapes and the crawler's document lookup key intact.
+        anchor["href"] = absolute.replace(" ", "%20")
 
 
 def _strip_noise(soup: BeautifulSoup, strip_selectors: tuple[str, ...]) -> None:
