@@ -37,6 +37,32 @@ FIXTURE = Path(__file__).parent / "fixtures" / "ingestion_batch.json"
 
 
 class IngestionProtocolTests(unittest.TestCase):
+    @staticmethod
+    def _classifier_article(
+        url: str,
+        title: str,
+        *,
+        publication_type: str = "",
+        classifier_version: str = "",
+    ) -> ArticleDocument:
+        return ArticleDocument(
+            url=url,
+            source_id="source",
+            title=title,
+            author="",
+            published_at="2026-08-20",
+            updated_at="",
+            category="",
+            summary="",
+            body_html="<p>Body</p>",
+            body_text="Body",
+            body_markdown="Body",
+            extraction_method="html",
+            source_page_url=url,
+            publication_type=publication_type,
+            classifier_version=classifier_version,
+        )
+
     def test_wire_fixture_matches_strict_camel_case_contract(self) -> None:
         payload = json.loads(FIXTURE.read_text(encoding="utf-8"))
         batch = IngestionBatch.model_validate(payload)
@@ -84,6 +110,68 @@ class IngestionProtocolTests(unittest.TestCase):
                 objects=[{"kind": "body_html", "sha256": "b" * 64}] * 101,
             )
 
+    def test_unchanged_legacy_classifier_version_keeps_the_revision_hash(self) -> None:
+        article = self._classifier_article(
+            "https://example.edu/news/legacy",
+            "A saved news item",
+            publication_type="news",
+            classifier_version="publication-v3",
+        )
+
+        legacy_hash = revision_hash_for_article(
+            article,
+            publication_type="news",
+            classifier_version="publication-v3",
+        )
+        publication = build_publication(article)
+
+        self.assertEqual(publication.publication_type, "news")
+        self.assertEqual(publication.classifier_version, "publication-v3")
+        self.assertEqual(publication.revision_hash, legacy_hash)
+        self.assertEqual(revision_hash_for_article(article), legacy_hash)
+
+    def test_changed_legacy_classifier_type_uses_v4_and_is_reclassified(self) -> None:
+        article = self._classifier_article(
+            "https://example.edu/news/notice-prefix",
+            "【通知】职工体检安排",
+            publication_type="news",
+            classifier_version="publication-v3",
+        )
+
+        publication = build_publication(article)
+
+        self.assertEqual(publication.publication_type, "notice")
+        self.assertEqual(publication.classifier_version, "publication-v4")
+        self.assertEqual(
+            publication.revision_hash,
+            revision_hash_for_article(article, publication_type="notice"),
+        )
+
+    def test_explicit_type_and_classifier_version_override_legacy_defaults(self) -> None:
+        article = self._classifier_article(
+            "https://example.edu/news/explicit-override",
+            "【通知】职工体检安排",
+            publication_type="news",
+            classifier_version="publication-v3",
+        )
+
+        publication = build_publication(
+            article,
+            publication_type="news",
+            classifier_version="wechat-v1",
+        )
+
+        self.assertEqual(publication.publication_type, "news")
+        self.assertEqual(publication.classifier_version, "wechat-v1")
+        self.assertEqual(
+            publication.revision_hash,
+            revision_hash_for_article(
+                article,
+                publication_type="news",
+                classifier_version="wechat-v1",
+            ),
+        )
+
     def test_site_label_and_absent_summary_share_a_revision(self) -> None:
         url = "https://www.teach.ustc.edu.cn/notice/notice-info/1.html"
         html = """
@@ -101,6 +189,7 @@ class IngestionProtocolTests(unittest.TestCase):
         label = '<meta name="description" content="中国科学技术大学教务处主页">'
         without = revision("")
         branded = revision(label)
+        self.assertEqual(without.classifier_version, "publication-v4")
         self.assertIsNone(branded.summary)
         self.assertEqual(branded.revision_hash, without.revision_hash)
         corrected = revision(label + '<meta name="description" content="周三下午调课">')
@@ -681,6 +770,103 @@ class OrmAndOutboxTests(unittest.TestCase):
             extraction_method="article",
             source_page_url="https://example.edu/news/1",
         )
+
+    def test_real_saves_preserve_v3_when_the_classified_type_is_unchanged(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = Store(root / "crawler.sqlite", root / "data")
+            store.add_source(self._source())
+            try:
+                regular = self._article()
+                regular.title = "An ordinary story"
+                regular.category = ""
+                store.save_article(regular)
+                self.assertEqual(regular.classifier_version, "publication-v4")
+                regular_expected_hash = build_publication(
+                    replace(
+                        regular,
+                        publication_type="news",
+                        classifier_version="publication-v3",
+                    )
+                ).revision_hash
+
+                with store.database.session_factory.begin() as session:
+                    record = session.get(Article, regular.url)
+                    self.assertIsNotNone(record)
+                    record.classifier_version = "publication-v3"
+
+                regular_recrawl = replace(regular)
+                store.save_article(regular_recrawl)
+                self.assertEqual(regular_recrawl.publication_type, "news")
+                self.assertEqual(regular_recrawl.classifier_version, "publication-v3")
+                self.assertEqual(
+                    build_publication(regular_recrawl).revision_hash, regular_expected_hash
+                )
+                with store.database.session_factory() as session:
+                    record = session.get(Article, regular.url)
+                    self.assertIsNotNone(record)
+                    self.assertEqual(record.classifier_version, "publication-v3")
+
+                synced = self._article()
+                synced.url = "https://example.edu/news/sync-version"
+                synced.source_page_url = synced.url
+                synced.title = "Another ordinary story"
+                synced.category = ""
+                store.save_article(synced)
+                with store.database.session_factory.begin() as session:
+                    record = session.get(Article, synced.url)
+                    self.assertIsNotNone(record)
+                    record.classifier_version = "publication-v3"
+
+                expected_article = replace(
+                    synced,
+                    publication_type="news",
+                    classifier_version="publication-v3",
+                )
+                expected_objects = spool_article_objects(expected_article, store.data_dir)
+                expected_hash = build_publication(
+                    expected_article,
+                    objects=[wire_manifest(obj) for obj in expected_objects],
+                ).revision_hash
+                synced_recrawl = replace(synced)
+                store.save_article_and_enqueue_for_sync(synced_recrawl)
+                self.assertEqual(synced_recrawl.publication_type, "news")
+                self.assertEqual(synced_recrawl.classifier_version, "publication-v3")
+                with store.database.session_factory() as session:
+                    event = session.scalar(
+                        select(SyncOutbox).where(SyncOutbox.entity_key == f"source:{synced.url}")
+                    )
+                    self.assertIsNotNone(event)
+                    payload = json.loads(event.payload_json)
+                    self.assertEqual(payload["classifierVersion"], "publication-v3")
+                    self.assertEqual(payload["publicationType"], "news")
+                    self.assertEqual(payload["revisionHash"], expected_hash)
+
+                changed = self._article()
+                changed.url = "https://example.edu/news/changed-type"
+                changed.source_page_url = changed.url
+                changed.title = "A routine story"
+                changed.category = ""
+                store.save_article(changed)
+                with store.database.session_factory.begin() as session:
+                    record = session.get(Article, changed.url)
+                    self.assertIsNotNone(record)
+                    record.classifier_version = "publication-v3"
+
+                changed_recrawl = replace(changed, title="【通知】职工体检安排")
+                store.save_article_and_enqueue_for_sync(changed_recrawl)
+                self.assertEqual(changed_recrawl.publication_type, "notice")
+                self.assertEqual(changed_recrawl.classifier_version, "publication-v4")
+                with store.database.session_factory() as session:
+                    event = session.scalar(
+                        select(SyncOutbox).where(SyncOutbox.entity_key == f"source:{changed.url}")
+                    )
+                    self.assertIsNotNone(event)
+                    payload = json.loads(event.payload_json)
+                    self.assertEqual(payload["classifierVersion"], "publication-v4")
+                    self.assertEqual(payload["publicationType"], "notice")
+            finally:
+                store.close()
 
     def test_document_collection_preserves_every_object_and_bounds_unique_bytes(self) -> None:
         article = self._article()

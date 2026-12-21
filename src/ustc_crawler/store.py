@@ -52,7 +52,11 @@ from .models import (
     sanitize_article_document,
     sanitize_json_value,
 )
-from .publication import CLASSIFIER_VERSION, classify_publication
+from .publication import (
+    PublicationType,
+    classifier_version_for_type,
+    classify_publication,
+)
 from .routing import source_id_for_url
 from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_listing, url_priority
 from .sync.models import TombstonePublication
@@ -1135,15 +1139,6 @@ class Store:
         sanitize_article_document(article)
         content_hash = sha256_bytes(article.body_text.encode("utf-8", errors="replace"))
         now = utc_now()
-        publication_type = classify_publication(
-            url=article.url,
-            source_id=article.source_id,
-            title=article.title,
-            category=article.category,
-            source_page_url=article.source_page_url,
-        )
-        article.publication_type = publication_type
-        article.classifier_version = CLASSIFIER_VERSION
         with self.database.session_factory.begin() as session:
             self._save_article_record(session, article, content_hash, now)
         if write_bundle:
@@ -1151,15 +1146,48 @@ class Store:
         return content_hash
 
     @staticmethod
+    def _resolve_article_classifier(
+        article: ArticleDocument,
+        *,
+        previous_type: str = "",
+        previous_version: str = "",
+    ) -> tuple[PublicationType, str]:
+        publication_type = classify_publication(
+            url=article.url,
+            source_id=article.source_id,
+            title=article.title,
+            category=article.category,
+            source_page_url=article.source_page_url,
+        )
+        classifier_version = classifier_version_for_type(
+            publication_type,
+            previous_type=previous_type,
+            previous_version=previous_version,
+        )
+        return publication_type, classifier_version
+
+    @staticmethod
     def _save_article_record(
         session: Session,
         article: ArticleDocument,
         content_hash: str,
         now: str,
+        *,
+        resolved_classifier: tuple[PublicationType, str] | None = None,
     ) -> Article:
         sanitize_article_document(article)
         raw_json = json.dumps(sanitize_json_value(article.raw_metadata), ensure_ascii=False)
         record = session.get(Article, article.url)
+        previous_type = str(record.publication_type or "") if record is not None else ""
+        previous_version = str(record.classifier_version or "") if record is not None else ""
+        if resolved_classifier is None:
+            resolved_classifier = Store._resolve_article_classifier(
+                article,
+                previous_type=previous_type,
+                previous_version=previous_version,
+            )
+            article.publication_type, article.classifier_version = resolved_classifier
+        publication_type, classifier_version = resolved_classifier
         if record is None:
             record = Article(
                 url=article.url,
@@ -1186,14 +1214,8 @@ class Store:
         # A local-only replacement invalidates the previous publication's registry.
         record.publication_images_json = None
         record.content_hash = content_hash
-        record.publication_type = article.publication_type or classify_publication(
-            url=article.url,
-            source_id=article.source_id,
-            title=article.title,
-            category=article.category,
-            source_page_url=article.source_page_url,
-        )
-        record.classifier_version = article.classifier_version or CLASSIFIER_VERSION
+        record.publication_type = publication_type
+        record.classifier_version = classifier_version
         return record
 
     def save_article_and_enqueue_for_sync(
@@ -1226,15 +1248,18 @@ class Store:
             # publication ingestion inputs.
             return self.save_article(article), False
         content_hash = sha256_bytes(article.body_text.encode("utf-8", errors="replace"))
-        publication_type = classify_publication(
-            url=article.url,
-            source_id=article.source_id,
-            title=article.title,
-            category=article.category,
-            source_page_url=article.source_page_url,
+        # The version is part of the revision hash, so resolve it before spooling.
+        # This is a primary-key lookup, not an archive-wide classifier scan.
+        previous = self._core.execute(
+            "SELECT publication_type,classifier_version FROM articles WHERE url=?",
+            (article.url,),
+        ).fetchone()
+        resolved_classifier = self._resolve_article_classifier(
+            article,
+            previous_type=str(previous["publication_type"] or "") if previous else "",
+            previous_version=str(previous["classifier_version"] or "") if previous else "",
         )
-        article.publication_type = publication_type
-        article.classifier_version = CLASSIFIER_VERSION
+        article.publication_type, article.classifier_version = resolved_classifier
         if document_urls is None:
             asset_paths = self.asset_paths_for_article(
                 article.url, article.source_page_url, require_complete=True
@@ -1253,7 +1278,13 @@ class Store:
         now = utc_now()
         outbox = IngestionOutbox(self.database)
         with self.database.session_factory.begin() as session:
-            record = self._save_article_record(session, article, content_hash, now)
+            record = self._save_article_record(
+                session,
+                article,
+                content_hash,
+                now,
+                resolved_classifier=resolved_classifier,
+            )
             record.publication_images_json = json.dumps(
                 _image_records(article.images), ensure_ascii=False
             )
