@@ -722,6 +722,65 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual(page.article.title, "校友访谈")
         self.assertNotIn("当前位置", page.article.body_text)
         self.assertIn("https://ef.ustc.edu.cn/__local/interview.mp4?e=.mp4", page.links)
+        self.assertEqual(
+            page.article.body_markdown,
+            "[视频](https://ef.ustc.edu.cn/__local/interview.mp4?e=.mp4)",
+        )
+        self.assertNotIn("<script", page.article.body_html)
+        self.assertNotIn("showVsbVideo", page.article.body_text)
+
+    def test_vsb_player_keeps_its_place_without_script_content(self) -> None:
+        html = """
+        <html><head><title>校友返校活动</title></head><body>
+        <div class="v_news_content">
+        <p>第一段正文</p>
+        <p><script name="_videourl" vurl="/__local/visit.mp4?e=.mp4"
+            onclick="unexpected()" style="float:none">showVsbVideo("extra")</script></p>
+        <p>第二段正文</p>
+        <script vurl="/other.webm">showVsbVideo ()</script>
+        <p><a href="/form.pdf">表格</a></p>
+        </div></body></html>
+        """
+        page = extract_page("https://aga.ustc.edu.cn/info/1393/36206.htm", html)
+        assert page.article is not None
+        self.assertEqual(
+            page.article.body_markdown.split(),
+            [
+                "第一段正文",
+                "[视频](https://aga.ustc.edu.cn/__local/visit.mp4?e=.mp4)",
+                "第二段正文",
+                "[视频](https://aga.ustc.edu.cn/other.webm)",
+                "[表格](https://aga.ustc.edu.cn/form.pdf)",
+            ],
+        )
+        self.assertEqual(page.article.body_text.split(), ["第一段正文", "第二段正文", "表格"])
+        for token in ("<script", "onclick", "_videourl", "showVsbVideo", "extra", "style"):
+            self.assertNotIn(token, page.article.body_html)
+
+    def test_vsb_player_does_not_publish_hidden_or_unrelated_targets(self) -> None:
+        html = """
+        <html><head><title>校园视频</title></head><body><div class="v_news_content">
+        <p>保留这段正文</p>
+        <p hidden><script name="_videourl" vurl="/hidden.mp4"></script></p>
+        <script name="_videourl" vurl="javascript:example.mp4"></script>
+        <script name="_videourl" vurl="//elsewhere.example.org/other.mp4"></script>
+        <script name="_videourl" vurl="https://news.ustc.edu.cn:1234/port.mp4"></script>
+        <script name="_videourl" vurl="/file.php?name=.mp4"></script>
+        <script name="_videourl" vurl="/_vsl/placeholder"></script>
+        <script vurl="/widget.mp4">analytics()</script>
+        <script vurl="/noise.mp4">doNotshowVsbVideo()</script>
+        <script name="_videourl" vurl="https://other@news.ustc.edu.cn/unsafe.mp4"></script>
+        <template><script name="_videourl" vurl="/fallback.mp4"></script></template>
+        <a href="/guide.pdf">指南<script name="_videourl" vurl="/nested.mp4"></script></a>
+        </div></body></html>
+        """
+        page = extract_page("https://news.ustc.edu.cn/info/1055/97243.htm", html)
+        assert page.article is not None
+        self.assertEqual(
+            page.article.body_markdown.split(),
+            ["保留这段正文", "[指南](https://news.ustc.edu.cn/guide.pdf)"],
+        )
+        self.assertNotIn("vurl", page.article.body_html)
 
     def test_sudy_video_player_keeps_custom_video_container_and_link(self) -> None:
         html = """

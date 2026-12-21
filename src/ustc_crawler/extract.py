@@ -1177,11 +1177,39 @@ def _article_attachment_footer(node: Tag, base_url: str) -> bool:
     )
 
 
+def _vsb_video_url(script: Tag, base_url: str) -> str:
+    """Recognize a same-site VSB player without interpreting its JavaScript."""
+    raw = str(script.get("vurl") or "").strip()
+    if not raw or (
+        script.get("name") != "_videourl"
+        and not re.search(r"\bshowVsbVideo\s*\(", script.get_text())
+    ):
+        return ""
+    if script.find_parent("a") or not (
+        script.find_parent(class_="v_news_content") or script.find_parent(id="vsb_content")
+    ):
+        return ""
+    if re.search(r'[\s\\<>"@]', raw):
+        return ""
+    target = normalize_url(raw, base_url)
+    if not target:
+        return ""
+    parts = urlsplit(target)
+    origin = urlsplit(normalize_url(base_url))
+    if (parts.scheme, parts.netloc) != (origin.scheme, origin.netloc):
+        return ""
+    return target if parts.path.lower().endswith((".mp4", ".webm")) else ""
+
+
 def _clean_root(root: Tag, base_url: str) -> None:
     for node in reversed(root.find_all(True)):
         if _is_hidden(node):
             node.decompose()
     for node in root.find_all(REMOVE_TAGS):
+        if node.name == "script" and (url := _vsb_video_url(node, base_url)):
+            # Keep only the inert marker consumed by Markdown's player converter.
+            node.replace_with(Tag(name="span", attrs={"vurl": url}))
+            continue
         if node.name == "script" and "vsb_pdf_image_data" in node.get_text():
             # "看图" pages carry the whole article as an image list in this
             # script; html_to_markdown turns it into <img> tags, so it must

@@ -306,6 +306,35 @@ def test_archive_redirect_must_stay_with_its_public_source(
     assert not store.asset_paths_for_article(URL)
 
 
+def test_vsb_video_link_survives_an_attachment_refresh(make_store, make_source_config):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    video = ROOT + "__local/visit.mp4?e=.mp4"
+    html = """<html><head><title>校友返校活动</title></head><body>
+        <div class="v_news_content"><p>
+        <script name="_videourl" vurl="/__local/visit.mp4?e=.mp4">showVsbVideo()</script>
+        </p></div></body></html>"""
+    page = extract_page(URL, html, "text/html", source.id)
+    links = article_document_urls(page.article, set(page.links))
+    assert links == {video}
+    assert page.article.body_markdown == f"[视频]({video})"
+    store.save_article_and_enqueue_for_sync(page.article, document_urls=links)
+    first = _batch(store, "body").items[0]
+    assert [obj.kind for obj in first.objects] == ["body_html", "body_markdown"]
+    IngestionOutbox(store.database).mark_batch("body", status="acked")
+
+    movie = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41"
+    store.save_asset(
+        url=video, source_url=URL, body=movie, mime_type="video/mp4", refresh_publications=True
+    )
+    assert _resume(store, source)["attachment_updates"] == 1
+    updated = _batch(store, "updated").items[0]
+    assert updated.objects[:2] == first.objects
+    (asset,) = updated.objects[2:]
+    assert asset.source_url == video and asset.sha256 == hashlib.sha256(movie).hexdigest()
+    assert _resume(store, source)["attachment_updates"] == 0
+
+
 def test_late_document_keeps_registered_preview_after_restart(make_store, make_source_config):
     source = make_source_config(seed_urls=[])
     store = make_store(source)
