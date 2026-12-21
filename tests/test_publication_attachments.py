@@ -1281,6 +1281,73 @@ def test_webplus_titles_follow_the_verified_file_across_attachment_refresh(
     assert article.body_markdown == original
 
 
+def test_vsb_appendix_names_apply_only_to_the_exact_archived_url(tmp_path):
+    base = ROOT + "__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_"
+    named, unarchived, unrelated = (base + f"{i}.pdf?e=.pdf" for i in range(3))
+    html = f"""<title>报名通知</title><form name="_newscontent_fromname">
+      <div id="vsb_content" class="yyy">
+        <div class="v_news_content"><p>报名材料请见文末附件，请参加的同学提前准备所需材料。</p>
+          <p>提交申请前请仔细阅读报名流程，及时与负责老师联系确认。</p></div>
+        <a class="appendix" href="{named}">2、报名表.pdf</a>
+        <a class="appendix" href="{unarchived}">申请须知.pdf</a>
+      </div></form>"""
+    article = extract_page(URL, html, source_id="news").article
+    assert article is not None
+    paths = {}
+    for url, data in ((named, b"%PDF-first"), (unrelated, b"%PDF-third")):
+        path = tmp_path / (hashlib.sha256(data).hexdigest() + ".pdf")
+        path.write_bytes(data)
+        paths[url] = (path, "application/pdf")
+
+    item, manifests = spool_publication(article, tmp_path, asset_paths=paths)
+
+    assert {o.source_url: o.filename for o in item.objects if o.kind == "asset"} == {
+        named: "2、报名表.pdf",
+        unrelated: paths[unrelated][0].name,
+    }
+    assert {o.source_url: o.local_path for o in manifests if o.kind == "asset"} == {
+        url: str(path) for url, (path, _) in paths.items()
+    }
+    assert "报名表.pdf" not in article.body_markdown
+    assert "attachmentAliases" not in item.raw_metadata
+
+
+@pytest.mark.parametrize(
+    "case", ["competing_url", "competing_label", "existing", "query", "suffix"]
+)
+def test_vsb_appendix_names_respect_conflicts_and_archive_hints(tmp_path, case):
+    base = ROOT + "__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_"
+    first, alias = (base + f"{i}.pdf?e=.pdf" for i in range(2))
+    second = ""
+    if case == "competing_url":
+        second = f'<a class="appendix" href="{alias}">另一名称.pdf</a>'
+    elif case == "competing_label":
+        second = f'<a class="appendix" href="{first}">另一名称.pdf</a>'
+    html = f"""<title>报名通知</title><form name="_newscontent_fromname">
+      <div id="vsb_content" class="yyy">
+        <div class="v_news_content"><p>报名材料请见文末附件，请参加的同学提前准备所需材料。</p>
+          <p>提交申请前请仔细阅读报名流程，及时与负责老师联系确认。</p></div>
+        <a class="appendix" href="{first}">报名表.pdf</a>{second}
+      </div></form>"""
+    article = extract_page(URL, html).article
+    assert article is not None
+    assert "报名表.pdf" in article.raw_metadata["vsbAppendixTitles"][first]
+    data = b"%PDF-shared"
+    stem = "已有名称" if case == "existing" else hashlib.sha256(data).hexdigest()
+    suffix = ".doc" if case == "suffix" else ".pdf"
+    path = tmp_path / (stem + suffix)
+    path.write_bytes(data)
+    archive_url = first + "&utm_medium=other" if case == "query" else first
+    paths = {archive_url: (path, "application/pdf")}
+    if case == "competing_url":
+        paths[alias] = paths[archive_url]
+
+    [asset] = [
+        o for o in spool_article_objects(article, tmp_path, asset_paths=paths) if o.kind == "asset"
+    ]
+    assert asset.filename == path.name
+
+
 def test_webplus_metadata_cannot_choose_the_extension_or_overwrite_a_local_name(tmp_path):
     urls = [ROOT + f"_upload/article/files/{i}.docx" for i in range(3)]
     links = "".join(

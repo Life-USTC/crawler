@@ -1,4 +1,4 @@
-"""Recover WebPlus editor labels for otherwise anonymous article downloads."""
+"""Recover publisher labels for otherwise anonymous article downloads."""
 
 import re
 import unicodedata
@@ -8,6 +8,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup, Tag
 
 from ..canonicalize import normalize_url
+from ..extract import VSB_APPENDIX_TITLES, vsb_appendix_title, vsb_appendix_url
 from ..models import ArticleDocument
 from .models import LocalObjectManifest
 
@@ -75,14 +76,25 @@ def _filename(link: Tag, title: str, suffix: str) -> str | None:
 def attachment_titles(
     article: ArticleDocument, objects: list[LocalObjectManifest], aliases: dict[str, str]
 ) -> dict[str, str]:
-    """Return unambiguous editor labels for generated filenames in this snapshot."""
-    if "sudyfile-attr" not in article.body_html and "/userfiles/files/" not in article.body_html:
+    """Return unambiguous publisher labels for generated filenames in this snapshot."""
+    appendices = article.raw_metadata.get(VSB_APPENDIX_TITLES)
+    if not isinstance(appendices, dict):
+        appendices = {}
+    if (
+        not appendices
+        and "sudyfile-attr" not in article.body_html
+        and "/userfiles/files/" not in article.body_html
+    ):
         return {}
     by_url: dict[str, set[str]] = defaultdict(set)
+    appendix_urls: set[str] = set()
     suffixes = {}
+    base = article.source_page_url or article.url
     for obj in objects:
         if obj.kind == "asset" and obj.source_url and "@" not in obj.source_url:
             by_url[normalize_url(obj.source_url)].add(obj.sha256)
+            if appendices and (url := vsb_appendix_url(obj.source_url, base)):
+                appendix_urls.add(url)
             if obj.filename and Path(obj.filename).stem == obj.sha256:
                 suffixes[obj.sha256] = Path(obj.filename).suffix
     if not suffixes:
@@ -90,11 +102,12 @@ def attachment_titles(
     for url, digest in aliases.items():
         if "@" not in url:
             by_url[normalize_url(url)].add(digest)
+            if appendices and (target := vsb_appendix_url(url, base)):
+                appendix_urls.add(target)
 
     # Competing file titles or descriptive labels on another link to these
     # same bytes take precedence over the editor's fallback.
     choices: dict[str, set[str | None]] = defaultdict(set)
-    base = article.source_page_url or article.url
     soup = BeautifulSoup(article.body_html, "html.parser")
     for link in soup.select("a[href]"):
         href = str(link["href"]).strip()
@@ -115,6 +128,18 @@ def attachment_titles(
             choices[digest].add(_filename(link, article.title, suffixes[digest]))
         elif (label := link.get_text(strip=True)) and not _GENERIC.fullmatch(label):
             choices[digest].add(None)
+
+    for url, labels in appendices.items():
+        if url not in appendix_urls or not isinstance(labels, list) or len(by_url[url]) != 1:
+            continue
+        digest = next(iter(by_url[url]))
+        if digest not in suffixes:
+            continue
+        for label in labels:
+            title = vsb_appendix_title(url, label) if isinstance(label, str) else None
+            choices[digest].add(
+                title if title and Path(title).suffix.lower() == suffixes[digest].lower() else None
+            )
     return {
         digest: name
         for digest, names in choices.items()
