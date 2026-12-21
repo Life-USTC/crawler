@@ -481,6 +481,77 @@ class HtmlToMarkdownTests(unittest.TestCase):
                 self.assertNotIn("](https://campus.example/manual.pdf)", md)
                 self.assertIn("oldsrc", md)
 
+    def test_wcm_download_icon_retains_its_registered_gif_and_restores_its_label(self) -> None:
+        base = "https://campus.example/notice"
+        directory = "aa/bb/0123456789abcdef0123456789ab"
+        icon = f"/_upload/article/images/{directory}/W020000000000000000001.gif"
+        file = f"/_upload/article/files/{directory}/W020000000000000000002.pdf"
+        html = (
+            "<p>有关材料</p>"
+            f'<p><img <a="" a="" border="0" href="{file}" needdownload="true" '
+            f'oldsrc="{file}" src="{icon}" target="_blank" 课程说明.pdf<=""/></p>'
+            "<p>后续说明</p>"
+        )
+        image_url = "https://campus.example" + icon
+        self.assertEqual(image_source_urls(html, base_url=base), (image_url,))
+        md = html_to_markdown(
+            html,
+            base_url=base,
+            image_sources={image_source_hash(image_url): image_url},
+            strict_image_sources=True,
+        )
+        self.assertEqual(
+            md,
+            f"有关材料\n\n![]({local_image_url(image_url)}) "
+            f"[课程说明.pdf](https://campus.example{file})\n\n后续说明",
+        )
+
+    def test_wcm_download_icon_uses_the_verified_type_for_a_timestamp_label(self) -> None:
+        base = "https://campus.example/notice"
+        directory = "aa/bb/0123456789abcdef0123456789ab"
+        icon = f"/_upload/article/images/{directory}/W020000000000000000001.gif"
+        file = (
+            f"https://campus.example/_upload/article/files/{directory}/W020000000000000000002.ppt"
+        )
+        html = (
+            f'<p><img 20111221124400.ppt<="" <a="" a="" border="0" href="{file}" '
+            f'needdownload="true" oldsrc="{file}" src="{icon}" target="_blank"/></p>'
+        )
+        self.assertEqual(
+            html_to_markdown(html, base_url=base, image_sources={}, strict_image_sources=True),
+            f"[附件（PPT）]({file})",
+        )
+
+    def test_unverified_wcm_download_icons_do_not_create_links(self) -> None:
+        base = "https://campus.example/notice"
+        directory = "aa/bb/0123456789abcdef0123456789ab"
+        icon = f"/_upload/article/images/{directory}/W020000000000000000001.gif"
+        file = f"/_upload/article/files/{directory}/W020000000000000000002.doc"
+        fragment = (
+            f'<img <a="" a="" border="0" href="{file}" needdownload="true" '
+            f'oldsrc="{file}" src="{icon}" target="_blank" 申请表.doc<=""/>'
+        )
+        for html in (
+            fragment.replace(' <a=""', ""),
+            fragment.replace(' a=""', ""),
+            fragment.replace(' needdownload="true"', ""),
+            fragment.replace(f'oldsrc="{file}"', f'oldsrc="{file.replace("002.doc", "003.doc")}"'),
+            fragment.replace(file, "https://elsewhere.example" + file),
+            fragment.replace(file, "https://campus.example@elsewhere.example" + file),
+            fragment.replace(file, file + "?token=example"),
+            fragment.replace(icon, icon.replace(".gif", ".jpg")),
+            fragment.replace(icon, icon.replace("/aa/", "/cc/")),
+            fragment.replace("申请表.doc", "申请表.pdf"),
+            fragment.replace('申请表.doc<=""', '申请表.doc<="" 其他名称.doc<=""'),
+            fragment.replace('申请表.doc<=""', '申请表.doc<="" onclick="show()"'),
+            f'<a href="/existing">{fragment}</a>',
+            f"<pre>{fragment}</pre>",
+            f"<div hidden>{fragment}</div>",
+        ):
+            with self.subTest(html=html):
+                md = html_to_markdown(html, base_url=base)
+                self.assertNotRegex(md, r"\]\(https?://[^\s)]+/_upload/article/files/")
+
     def test_nested_citation_in_image_title_becomes_plain_text_with_url(self) -> None:
         source = "https://journal.example/articles/example"
         title = (

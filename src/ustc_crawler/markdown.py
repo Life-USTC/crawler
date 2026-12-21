@@ -59,6 +59,13 @@ _WCM_NESTED_CITATION_ATTR = re.compile(r"""_fcksavedurl\s*=\s*(["'])(.*?)\1""", 
 _WCM_PDF_TITLE = re.compile(r"《[^《》]+》")
 _WCM_UPLOAD_IMAGE_PATH = re.compile(r"/_upload/article/.+\.(?:jpe?g|png|gif|webp)$", re.I)
 _WCM_WEBPIC_IMAGE_PATH = re.compile(r"/webpic/.+\.(?:jpe?g|png|gif|webp)$", re.I)
+_WCM_DOWNLOAD_ICON_FIELDS = {"<a", "a", "border", "href", "needdownload", "oldsrc", "src", "target"}
+_WCM_DOWNLOAD_ICON_PATH = re.compile(
+    r"/_upload/article/(?P<kind>files|images)/(?P<directory>[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{28})/"
+    r"W0[0-9]{20}\.(?P<suffix>gif|pdf|doc|ppt)",
+    re.I,
+)
+_WCM_DOWNLOAD_ICON_TITLE = re.compile(r"([\w()（）《》【】、，。—·-]{1,120})\.(pdf|doc|ppt)<", re.I)
 
 # ``sudyfile-attr="{'title':'...'}"`` carries the media's display name.
 _SUDYFILE_TITLE = re.compile(r"'title'\s*:\s*'([^']*)'")
@@ -443,6 +450,67 @@ def _strip_broken_wcm_document_fields(soup: BeautifulSoup, base_url: str) -> Non
         if suffix:
             replacement.append(NavigableString(suffix))
         node.replace_with(*replacement)
+
+
+def _restore_wcm_download_icons(soup: BeautifulSoup, base_url: str) -> None:
+    """Recover an unclosed WCM attachment anchor parsed as part of its GIF."""
+    origin = normalize_url(base_url)
+    if not origin:
+        return
+    for image in soup.find_all("img", href=True, needdownload="true"):
+        attributes = image.attrs
+        title_fields = attributes.keys() - _WCM_DOWNLOAD_ICON_FIELDS
+        if (
+            attributes.get("<a") != ""
+            or attributes.get("a") != ""
+            or attributes.get("border") != "0"
+            or attributes.get("target") != "_blank"
+            or attributes.get("oldsrc") != attributes["href"]
+            or not attributes.get("src")
+            or len(title_fields) != 1
+            or image.find_parent([*_VERBATIM_TAGS, "a", "script", "style", "template", "noscript"])
+            or any(is_hidden(node) for node in (image, *image.parents))
+        ):
+            continue
+
+        title_field = next(iter(title_fields))
+        title = _WCM_DOWNLOAD_ICON_TITLE.fullmatch(title_field)
+        if not title or attributes[title_field] != "":
+            continue
+
+        raw_href = str(attributes["href"])
+        raw_icon = str(attributes["src"])
+        if any(re.search(r"[\s\x00-\x1f\x7f\\<>\"'?#@]", url) for url in (raw_href, raw_icon)):
+            continue
+        try:
+            document, icon = urlsplit(raw_href), urlsplit(raw_icon)
+        except ValueError:
+            continue
+        document_path = _WCM_DOWNLOAD_ICON_PATH.fullmatch(document.path)
+        icon_path = _WCM_DOWNLOAD_ICON_PATH.fullmatch(icon.path)
+        href, icon_url = normalize_url(raw_href, base_url), normalize_url(raw_icon, base_url)
+        suffix = title[2].lower()
+        if (
+            not document_path
+            or not icon_path
+            or document_path["kind"].lower() != "files"
+            or icon_path["kind"].lower() != "images"
+            or document_path["directory"] != icon_path["directory"]
+            or document_path["suffix"].lower() != suffix
+            or icon_path["suffix"].lower() != "gif"
+            or not same_origin(href, origin)
+            or not same_origin(icon_url, origin)
+        ):
+            continue
+
+        link = soup.new_tag("a", href=href)
+        if re.fullmatch(r"(?:w0)?[0-9][0-9_-]*", title[1], re.I):
+            link.string = f"附件（{suffix.upper()}）"
+        elif any(char.isalpha() for char in title[1]):
+            link.string = title_field[:-1]
+        else:
+            continue
+        image.insert_after(" ", link)
 
 
 def _clean_nested_wcm_citation_titles(soup: BeautifulSoup) -> None:
@@ -1211,6 +1279,7 @@ def _prepare_soup(
     soup = BeautifulSoup(_restore_escaped_tags(html), "html.parser")
     if re.search(r"(?i)(?:_fcksavedurl|oldsrc)\s*=", html):
         _strip_broken_wcm_document_fields(soup, base_url)
+        _restore_wcm_download_icons(soup, base_url)
         _clean_nested_wcm_citation_titles(soup)
         _strip_wcm_image_attribute_residue(soup)
     if "&lt;" in html and "oldsrc" in html.lower():
