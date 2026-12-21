@@ -99,6 +99,50 @@ class HtmlToMarkdownTests(unittest.TestCase):
             rf'| ![a\] \| \[b]({local_image_url(url)} "说明 \| \"图\"") | 右栏 |',
         )
 
+    def test_static_webplus_form_keeps_paragraphs_links_and_registered_images(self) -> None:
+        base = "https://fc.ustc.edu.cn/2025/page.htm"
+        image = "https://news.ustc.edu.cn/picture.jpg"
+        html = (
+            '<div class="wp_articlecontent"><form>\n'
+            '<p class="vsbcontentstart"><span>会议纪要</span></p>'
+            f'<p><img src="{image}" alt="会场"></p>'
+            '<p>参见<a href="/news.htm">原文</a>。</p></form><p><br></p></div>'
+        )
+        self.assertEqual(image_source_urls(html, base_url=base), (image,))
+        self.assertEqual(
+            html_to_markdown(
+                html,
+                base_url=base,
+                image_sources={image_source_hash(image): image},
+                strict_image_sources=True,
+            ),
+            f"会议纪要\n\n![会场]({local_image_url(image)})"
+            "\n\n参见[原文](https://fc.ustc.edu.cn/news.htm)。",
+        )
+
+    def test_unrelated_or_interactive_forms_in_webplus_stay_out(self) -> None:
+        article = '<p>检索提示</p><p>登录说明<img src="/icon.png"></p>'
+        content = '<div class="wp_articlecontent">{}</div>'
+        for block in (
+            f"<form>{article}</form>",
+            content.format(f"<div><form>{article}</form></div>"),
+            content.format(f'<form action="/login">{article}</form>'),
+            content.format(f'<form name="search">{article}</form>'),
+            content.format("<form><p>检索</p><p><br></p></form>"),
+            content.format(f"<form>{article}<p><input></p></form>"),
+            content.format(f"<form><p><button>提交</button></p>{article}</form>"),
+            content.format(f"<form><form>{article}</form></form>"),
+            content.format(f"<form>工具栏{article}</form>"),
+            content.format(f'<form>{article}<p><span role="button">提交</span></p></form>'),
+            f"<div hidden>{content.format(f'<form>{article}</form>')}</div>",
+            content.format(f"<form>{article}<p hidden>隐藏</p></form>"),
+            content.format(f"<form>{article}<p contenteditable>填写信息</p></form>"),
+            content.format(f'<form>{article}<p><span onclick="submit()">查询</span></p></form>'),
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(html_to_markdown("<p>正文</p>" + block), "正文")
+                self.assertEqual(image_source_urls(block, base_url="https://fc.ustc.edu.cn/"), ())
+
     def test_news_form_in_layout_tables_keeps_paragraphs_and_files(self) -> None:
         html = (
             '<table><tbody><tr><td><form name="_newscontent_fromname">'

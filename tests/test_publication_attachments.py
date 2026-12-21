@@ -461,18 +461,29 @@ def test_late_document_keeps_registered_preview_after_restart(make_store, make_s
     assert store.sync_article_snapshot_page()[0].article.images == []
 
 
-def test_static_news_form_rebuild_restores_the_download_and_inline_image(make_store):
+@pytest.mark.parametrize(
+    ("opening", "closing", "previous"),
+    [
+        (
+            '<table><tr><td><form name="_newscontent_fromname">',
+            "</form></td></tr></table>",
+            "|  |\n| --- |\n|  |",
+        ),
+        ("<form>", "</form><p><br></p>", ""),
+    ],
+    ids=["vsb-layout", "webplus-paragraphs"],
+)
+def test_static_news_form_rebuild_restores_the_download_and_inline_image(
+    make_store, opening, closing, previous
+):
     store = make_store()
     html = (
         _html(urls=[])
-        .replace(
-            "</h1>",
-            '</h1><div class="wp_articlecontent"><table><tr><td><form name="_newscontent_fromname">',
-        )
+        .replace("</h1>", f'</h1><div class="wp_articlecontent">{opening}')
         .replace(
             "</article>",
-            '<p><a href="/guide.pdf">参观指南.pdf</a></p><img src="/map.jpg" alt="路线图">'
-            "</form></td></tr></table></div></article>",
+            '<p><a href="/guide.pdf">参观指南.pdf</a></p><p><img src="/map.jpg" alt="路线图"></p>'
+            f"{closing}</div></article>",
         )
     )
     page = extract_page(URL, html, "text/html", "news")
@@ -488,7 +499,7 @@ def test_static_news_form_rebuild_restores_the_download_and_inline_image(make_st
 
     # Reproduce an old extraction, then rebuild using only the stored HTML.
     _save(store, guide)
-    article.body_markdown = "|  |\n| --- |\n|  |"
+    article.body_markdown = previous
     article.images = []
     store.save_article_and_enqueue_for_sync(article, document_urls=links)
     assert store.rebuild_markdown()["changed"] == 1

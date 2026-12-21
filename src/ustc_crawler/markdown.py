@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup, NavigableString, Tag
 from markdownify import MarkdownConverter
 
+from .adapters.base import is_hidden
 from .canonicalize import normalize_url, same_origin
 
 # Site-chrome blocks that leak into extracted body HTML across the VSB/Joomla
@@ -417,9 +418,41 @@ def _flatten_news_layout(table: Tag) -> None:
     table.name = "div"
 
 
+def _is_webplus_article_form(form: Tag) -> bool:
+    # WebPlus sometimes pastes an entire news story into an anonymous form.
+    # Only retain the static paragraph layout directly inside the article.
+    parent = form.parent
+    if (
+        form.attrs
+        or not parent
+        or parent.name != "div"
+        or "wp_articlecontent" not in parent.get("class", [])
+        or any(is_hidden(node) for node in form.parents)
+        or any(text.strip() for text in form.find_all(string=True, recursive=False))
+    ):
+        return False
+    paragraphs = form.find_all(recursive=False)
+    if (
+        any(p.name != "p" for p in paragraphs)
+        or sum(bool(p.get_text(strip=True)) for p in paragraphs) < 2
+    ):
+        return False
+    return all(
+        node.name in {"p", "span", "a", "img", "br", "b", "strong", "em", "i"}
+        and not is_hidden(node)
+        and not node.has_attr("contenteditable")
+        and not node.has_attr("role")
+        and not any(attr.startswith("on") for attr in node.attrs)
+        for node in form.find_all(True)
+    )
+
+
 def _strip_forms(soup: BeautifulSoup) -> None:
     for form in soup.find_all("form"):
         if not form.parent:
+            continue
+        if _is_webplus_article_form(form):
+            form.unwrap()
             continue
         # VSB wraps static articles in a form with this exact name. WebPlus
         # also embeds these exports between two one-cell layout tables.
