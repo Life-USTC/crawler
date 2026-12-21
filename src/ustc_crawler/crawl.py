@@ -44,6 +44,7 @@ from .sync.models import MAX_OBJECT_SIZE
 from .sync.outbox import IngestionOutbox
 
 HTML_TYPES = {"text/html", "application/xhtml+xml", ""}
+INCREMENTAL_PAGE_KINDS = {"news_listing", "feed", "news_article", "article"}
 
 # Raw bodies below this size are mostly redirect stubs and empty shells whose
 # digests collide across unrelated hosts; they never mark a page duplicate.
@@ -209,6 +210,8 @@ class AsyncCrawler:
         self.enqueued: set[str] = set()
         self._queue_sequence = 0
         self._promoted_documents: Counter[str] = Counter()
+        self.recovery_source: str | None = None
+        self.recovery_documents: set[str] = set()
         self.source_counts: dict[str, int] = {}
         self.processed = 0
         self.articles = 0
@@ -230,6 +233,8 @@ class AsyncCrawler:
 
     def prepare(self) -> None:
         secondary = self.options.secondary_sources
+        if secondary and self.options.max_pages:
+            secondary = min(secondary, self.options.max_pages)
         sources, directory_url = load_config(
             self.options.config_path,
             include_supplemental=self.options.include_supplemental or bool(secondary),
@@ -272,10 +277,19 @@ class AsyncCrawler:
                     else SECONDARY_CRAWL_INTERVAL_SECONDS
                 )
                 if now - last_attempt >= interval:
-                    due.append((last_attempt, source_id))
-            self.sources = {
-                source_id: eligible_sources[source_id] for _, source_id in sorted(due)[:secondary]
-            }
+                    due.append((last_attempt, source_id, last_attempt + interval))
+            normal = [source_id for _, source_id, _ in sorted(due)[:secondary]]
+            candidates = set(eligible_sources).difference(primary_ids, normal[: secondary - 1])
+            if recovery := self._secondary_document_recovery(candidates):
+                source_id, urls, waiting_since = recovery
+                # With one slot, compare when discovery and document work became
+                # due. With more slots, leave the other slots to normal discovery.
+                next_discovery = min((ready for _, _, ready in due), default=float("inf"))
+                if secondary > 1 or waiting_since < next_discovery:
+                    self.recovery_source = source_id
+                    self.recovery_documents = urls
+                    normal = [*normal[: secondary - 1], source_id]
+            self.sources = {source_id: eligible_sources[source_id] for source_id in normal}
             if not self.sources:
                 return
         else:
@@ -318,11 +332,14 @@ class AsyncCrawler:
             source_seeds = {
                 source.id: {normalize_url(seed) for seed in source.seed_urls if seed}
                 for source in self.sources.values()
+                if source.id != self.recovery_source
             }
             self.store.reset_seeds_and_listings(source_seeds)
         self.store.reset_processing()
         self.store.filter_frontier(self.options.min_value_score)
         for source in self.sources.values():
+            if source.id == self.recovery_source:
+                continue
             for seed in source.seed_urls:
                 if seed:
                     # A newly added source must get one fair turn before the
@@ -334,6 +351,72 @@ class AsyncCrawler:
                     for sitemap_path in ("/sitemap.xml", "/wp-sitemap.xml"):
                         sitemap = f"{parts.scheme}://{parts.netloc}{sitemap_path}"
                         self.store.enqueue(sitemap, source.id, 0, seed, seed_priority + 80)
+
+    def _secondary_document_recovery(
+        self, source_ids: set[str]
+    ) -> tuple[str, set[str], int] | None:
+        source_ids = {
+            source_id
+            for source_id in source_ids
+            if not self.configured_sources[source_id].discovery_only
+        }
+        queued: dict[str, list[tuple[int, str]]] = {}
+        for row in self.store.pending_public_documents(source_ids):
+            url, source_id, depth = row["url"], row["source_id"], row["depth"]
+            owner = self._source_for_url(url)
+            if (
+                owner is None
+                or owner.id != source_id
+                or normalize_url(url) != url
+                or not document_asset_url(url)
+                or (self.options.max_depth and depth > self.options.max_depth)
+                or is_obvious_low_value_url(url)[0]
+                or (row["legacy_url"] and normalize_url(row["legacy_url"]) == url)
+            ):
+                continue
+            kind = row["page_kind"]
+            if (
+                depth > 0
+                and kind not in {None, "error"}
+                and (
+                    kind not in INCREMENTAL_PAGE_KINDS
+                    or (
+                        kind not in {"news_listing", "feed"}
+                        and row["value_score"] < self.options.min_value_score
+                    )
+                )
+            ):
+                continue
+            if (
+                self.options.since
+                and self._before_cutoff(
+                    url,
+                    source_id,
+                    depth,
+                    _date_from_url(url) or self.store.article_hint(url),
+                    linked_document=True,
+                )[0]
+            ):
+                continue
+            queued.setdefault(source_id, []).append((row["queued_at"] or 0, url))
+        if not queued:
+            return None
+        attempts = self.store.last_document_attempts(set(queued))
+        # A source that just tried a document goes behind equally old work.
+        waiting_since, source_id = min(
+            (max(documents[0][0], attempts.get(source_id, 0)), source_id)
+            for source_id, documents in queued.items()
+        )
+        limit = min(
+            (
+                limit
+                for limit in (self.options.max_pages, self.options.max_pages_per_source)
+                if limit
+            ),
+            default=0,
+        )
+        capacity = max(1, _attachment_slots(limit))
+        return source_id, {url for _, url in queued[source_id][:capacity]}, waiting_since
 
     def _source_for_url(self, url: str) -> SourceConfig | None:
         """Return the configured source that owns a discovered URL."""
@@ -388,9 +471,15 @@ class AsyncCrawler:
         *,
         fresh_attachment: bool = False,
     ) -> None:
+        if source.id == self.recovery_source:
+            return
         url = normalize_url(url)
         source = self._source_for_url(url) if url else None
-        if source is None or (fresh_attachment and source.discovery_only):
+        if (
+            source is None
+            or source.id == self.recovery_source
+            or (fresh_attachment and source.discovery_only)
+        ):
             return
         is_sitemap = urlsplit(url).path.lower().endswith("sitemap.xml")
         is_document = document_asset_url(url)
@@ -466,7 +555,10 @@ class AsyncCrawler:
         # allowance. Keep this temporary boost out of the persisted frontier.
         total = self.options.max_pages
         per_source = self.options.max_pages_per_source
-        if (
+        if url in self.recovery_documents:
+            priority = MAX_URL_PRIORITY + 1
+            self._promoted_documents[source.id] += 1
+        elif (
             linked_document
             and self.options.incremental
             and self.options.news_first
@@ -485,6 +577,9 @@ class AsyncCrawler:
 
     async def _seed_queue(self) -> None:
         rows = self.store.pending()
+        if self.recovery_documents:
+            # Give the selected documents first access to the existing shared allowance.
+            rows.sort(key=lambda row: row["url"] not in self.recovery_documents)
         # Use the same ordered frontier for deduplication and queueing. Workers
         # start after this pass, so every pending URL is known before discovery.
         for row in rows:
@@ -506,6 +601,8 @@ class AsyncCrawler:
             if source_id != row["source_id"]:
                 self.store.set_frontier_source(row["url"], source_id)
             if source_id not in self.sources:
+                continue
+            if source_id == self.recovery_source and row["url"] not in self.recovery_documents:
                 continue
             if self.options.max_depth and int(row["depth"] or 0) > self.options.max_depth:
                 self.store.mark_filtered(
@@ -529,8 +626,7 @@ class AsyncCrawler:
                 self.options.incremental
                 and int(row["depth"] or 0) > 0
                 and saved
-                and str(saved["page_kind"] or "unknown")
-                not in {"news_listing", "feed", "news_article", "article"}
+                and str(saved["page_kind"] or "unknown") not in INCREMENTAL_PAGE_KINDS
             ):
                 self.store.mark_filtered(
                     row["url"],

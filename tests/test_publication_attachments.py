@@ -3,7 +3,7 @@ import hashlib
 import json
 import struct
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -19,7 +19,7 @@ from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, _is_xml, run_crawl
 from ustc_crawler.db.models import Article, Page, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.http import Fetcher
-from ustc_crawler.models import FetchResponse, ImageRef
+from ustc_crawler.models import FetchResponse, ImageRef, PageDocument
 from ustc_crawler.store import Store, article_bundle_path
 from ustc_crawler.sync.outbox import IngestionOutbox, spool_article_objects
 from ustc_crawler.web import DashboardStore
@@ -792,6 +792,209 @@ def test_incremental_budgets_drain_article_documents_among_recurring_seeds(
         DOCUMENTS
     )
     assert unrelated in {row["url"] for row in store.pending()}
+
+
+@pytest.mark.parametrize("single_slot", [False, True])
+def test_secondary_document_backlogs_rotate_without_rediscovering_articles(
+    make_store, make_source_config, tmp_path, single_slot
+):
+    def source(name):
+        host = f"{name}.example.test"
+        return make_source_config(id=name, allowed_hosts=[host], seed_urls=[f"https://{host}/"])
+
+    secondary = [source(name) for name in ("mba", "nsrl", "xcb")]
+    discovery = [source(f"discovery-{index}") for index in range(6)]
+    store = make_store(secondary + discovery)
+    units = tmp_path / "units.json"
+    units.write_text('{"units":[]}', encoding="utf-8")
+    now = datetime.fromisoformat("2026-12-22T00:00:00+08:00")
+    if single_slot:
+        # Under a one-request limit, leave the due seed as the next discovery
+        # request so the test exercises selection independently of sitemap priority.
+        with patch(
+            "ustc_crawler.store.utc_now", return_value=(now - timedelta(days=2)).isoformat()
+        ):
+            for config in discovery:
+                for suffix in ("sitemap.xml", "wp-sitemap.xml"):
+                    sitemap = config.seed_urls[0] + suffix
+                    store.enqueue(sitemap, config.id)
+                    store.mark_done(sitemap)
+    documents = {}
+    articles = {}
+    for config in secondary:
+        seed = config.seed_urls[0]
+        article_url = f"{seed}2026/0916/c29383a753622/page.htm"
+        files = {f"{seed}_upload/article/files/form-{index}.pdf" for index in range(2)}
+        articles[article_url] = files
+        article = extract_page(
+            article_url, _html(urls=sorted(files)), "text/html", config.id
+        ).article
+        article.publication_type = "notice"
+        store.save_article_and_enqueue_for_sync(article, document_urls=files)
+        with patch("ustc_crawler.store.utc_now", return_value=now.isoformat()):
+            store.enqueue(seed, config.id)
+            store.mark_done(seed)
+            for url in files:
+                store.enqueue(url, config.id, 5, article_url, 300)
+                documents[url] = f"%PDF-{url}".encode()
+    assert _batch(store, "secondary-bodies")
+    IngestionOutbox(store.database).mark_batch("secondary-bodies", status="acked")
+
+    fetched = []
+
+    async def fetch(url, **kwargs):
+        fetched.append(url)
+        return FetchResponse(
+            requested_url=url,
+            final_url=url,
+            status=200,
+            body=documents.get(url, b"<html>News</html>"),
+            content_type="application/pdf" if url in documents else "text/html",
+            headers={},
+        )
+
+    options = CrawlOptions(
+        db_path=str(store.db_path),
+        data_dir=str(store.data_dir),
+        units_path=str(units),
+        incremental=True,
+        secondary_sources=1 if single_slot else 2,
+        max_pages=1 if single_slot else 8,
+        max_pages_per_source=4,
+        concurrency=1,
+    )
+    with (
+        patch("ustc_crawler.crawl.load_config") as config,
+        patch("ustc_crawler.crawl.Fetcher.fetch", side_effect=fetch),
+    ):
+        config.side_effect = lambda path, include_supplemental=False: (
+            (secondary + discovery if include_supplemental else []),
+            "",
+        )
+        if single_slot:
+            plan = [(known, None) for known in discovery] + [(None, s) for s in secondary * 2]
+        else:
+            plan = list(zip(discovery, secondary * 2, strict=True))
+        for run, (known, expected) in enumerate(plan, start=1):
+            fetched.clear()
+            observed = now + timedelta(minutes=run)
+            with (
+                patch("ustc_crawler.crawl.time.time", return_value=observed.timestamp()),
+                patch("ustc_crawler.store.utc_now", return_value=observed.isoformat()),
+            ):
+                result = run_crawl(options)
+            assert result["secondary_sources"] == [s.id for s in (known, expected) if s]
+            assert result["attachment_updates"] == int(expected is not None)
+            assert result["processed"] == len(fetched) <= options.max_pages
+            if expected:
+                assert fetched[0] in documents and fetched[0].startswith(expected.seed_urls[0])
+            discoveries = fetched[int(expected is not None) :]
+            if known:
+                assert 1 <= len(discoveries) <= options.max_pages_per_source
+                assert all(url.startswith(known.seed_urls[0]) for url in discoveries)
+            else:
+                assert not discoveries
+        with patch(
+            "ustc_crawler.crawl.time.time",
+            return_value=(now + timedelta(minutes=len(plan) + 1)).timestamp(),
+        ):
+            assert run_crawl(options)["processed"] == 0
+
+    archive = _batch(store, "secondary-attached")
+    assert {item.canonical_url for item in archive.items} == set(articles)
+    for item in archive.items:
+        assets = {obj.source_url: obj.sha256 for obj in item.objects if obj.kind == "asset"}
+        assert assets == {
+            url: hashlib.sha256(documents[url]).hexdigest() for url in articles[item.canonical_url]
+        }
+
+
+def test_secondary_document_recovery_ignores_ineligible_frontier(
+    make_store, make_source_config, tmp_path
+):
+    seed = "https://mba.ustc.edu.cn/"
+    config = make_source_config(id="mba", allowed_hosts=["mba.ustc.edu.cn"], seed_urls=[seed])
+    store = make_store(config)
+    units = tmp_path / "units.json"
+    units.write_text('{"units":[]}', encoding="utf-8")
+    now = datetime.fromisoformat("2026-12-22T00:00:00+08:00")
+    private = f"{seed}info/1001/23502.htm"
+    blocked = "https://outside.example.test/attachment.pdf"
+    pdfs = {
+        name: f"{seed}{name}.pdf"
+        for name in ("too-deep", "stale", "oversized", "legacy", "unlinked", "private", "error")
+    }
+    article = extract_page(URL.replace(ROOT, seed), _html(urls=[]), "text/html", config.id).article
+    article.publication_type = "notice"
+    public = {
+        blocked,
+        pdfs["too-deep"],
+        pdfs["stale"],
+        pdfs["oversized"],
+        pdfs["legacy"],
+        pdfs["error"],
+    }
+    store.save_article_and_enqueue_for_sync(article, document_urls=public)
+    private_article = extract_page(private, _html(urls=[]), "text/html", config.id).article
+    private_article.publication_type = "notice"
+    store.save_article_and_enqueue_for_sync(private_article, document_urls={pdfs["private"]})
+    for url, error, access in (
+        (private, "", "login_required"),
+        (pdfs["oversized"], "body exceeds 33554432 bytes", "public"),
+    ):
+        store.save_page(
+            PageDocument(
+                url,
+                url,
+                413 if error else 200,
+                "text/html",
+                now.isoformat(),
+                "",
+                url,
+                "",
+                [],
+                [],
+                error=error,
+                page_kind="error",
+                access_mode=access,
+            ),
+            config.id,
+            3,
+        )
+    store.save_asset(
+        url=pdfs["legacy"].replace("https:", "http:"),
+        source_url=article.url,
+        body=b"%PDF-legacy",
+        mime_type="application/pdf",
+    )
+    store.save_article_hint(pdfs["stale"], "2025-12-01", article.url)
+    with patch("ustc_crawler.store.utc_now", return_value=now.isoformat()):
+        store.enqueue(seed, config.id)
+        store.mark_done(seed)
+        for url in public | {pdfs["unlinked"], pdfs["private"]}:
+            store.enqueue(url, config.id, 6 if url == pdfs["too-deep"] else 3, article.url)
+        store.mark_done(pdfs["error"], "HTTP 503")
+    options = CrawlOptions(
+        db_path=str(store.db_path),
+        data_dir=str(store.data_dir),
+        units_path=str(units),
+        incremental=True,
+        secondary_sources=2,
+        max_pages_per_source=4,
+        max_depth=5,
+        since="2026-01-01",
+    )
+    with (
+        patch("ustc_crawler.crawl.time.time", return_value=now.timestamp()),
+        patch("ustc_crawler.crawl.load_config", return_value=([config], "")) as load_config,
+        patch("ustc_crawler.crawl.Fetcher.fetch") as fetch,
+    ):
+        load_config.side_effect = lambda path, include_supplemental=False: (
+            ([config] if include_supplemental else []),
+            "",
+        )
+        assert run_crawl(options)["secondary_sources"] == []
+        fetch.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
