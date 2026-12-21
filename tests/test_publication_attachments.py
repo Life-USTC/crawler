@@ -3,7 +3,9 @@ import hashlib
 import json
 from contextlib import closing
 from datetime import datetime
+from io import BytesIO
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import httpx
 import pytest
@@ -107,6 +109,101 @@ def test_office_downloads_and_redirects_reach_the_article_instead_of_feed_parsin
     assert {o.source_url: o.sha256 for o in batch.items[0].objects if o.kind == "asset"} == {
         url: hashlib.sha256(body).hexdigest() for url, (_, body) in downloads.items()
     }
+
+
+def _zip_file():
+    data = BytesIO()
+    with ZipFile(data, "w") as package:
+        package.writestr("申请表.txt", "申请表")
+    return data.getvalue()
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_only_article_zip_downloads_survive_a_restart(make_store, make_source_config, incremental):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    store.enqueue(URL, source.id, 1, ROOT)
+    download = ROOT + "files/42.ZIP%20?version=1"
+    html = _html(urls=[download]).replace(
+        ">附件</a>", """ sudyfile-attr="{'title':'报名表汇总.zip'}">附件</a>"""
+    )
+    html = html.replace("</body>", '<nav><a href="/site.zip">网站下载</a></nav></body>')
+    options = CrawlOptions(
+        db_path=str(store.db_path),
+        data_dir=str(store.data_dir),
+        incremental=incremental,
+        concurrency=1,
+        max_pages=1,
+    )
+    response = FetchResponse(URL, URL, 200, "text/html", {}, html.encode())
+    with (
+        patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
+        patch("ustc_crawler.crawl.Fetcher.fetch", return_value=response) as fetch,
+    ):
+        assert run_crawl(options)["errors"] == 0
+        assert fetch.await_count == 1 and fetch.await_args.args[0] == URL
+    assert [(r["url"], r["linked_document"]) for r in store.pending()] == [(download, True)]
+    original = _batch(store, "original").items[0]
+    IngestionOutbox(store.database).mark_batch("original", status="acked")
+    store.enqueue(ROOT + "unrelated.zip", source.id, 1, ROOT)
+    body = _zip_file()
+    received = FetchResponse(download, ROOT + "opaque", 200, "application/octet-stream", {}, body)
+    options.max_pages = 10
+    with (
+        patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
+        patch("ustc_crawler.crawl.Fetcher.fetch", return_value=received) as fetch,
+        patch.object(ZipFile, "open", side_effect=AssertionError("must not unpack files")),
+    ):
+        assert run_crawl(options)["attachment_updates"] == 1
+        assert run_crawl(options)["attachment_updates"] == 0
+        fetch.assert_awaited_once_with(download, max_bytes=32 * 1024 * 1024)
+    updated = _batch(store, "with-zip").items[0]
+    assert updated.objects[:2] == original.objects and len(updated.objects) == 3
+    archive = updated.objects[-1]
+    assert archive.source_url == download and archive.content_type == "application/zip"
+    assert archive.sha256 == hashlib.sha256(body).hexdigest()
+    assert archive.filename == "报名表汇总.zip"
+
+
+@pytest.mark.parametrize("body", [b"<html>login</html>", b"PK\x03\x04invalid", _zip_file()[:-8]])
+def test_invalid_zip_is_not_a_public_download(make_store, make_source_config, body):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    url = ROOT + "files/data.zip"
+    article = extract_page(URL, _html(urls=[url]), "text/html", source.id).article
+    store.save_article_and_enqueue_for_sync(article, document_urls={url})
+    store.enqueue(url, source.id, 2, URL)
+    response = FetchResponse(url, url, 200, "application/zip", {}, body)
+    with patch("ustc_crawler.crawl.Fetcher.fetch", return_value=response):
+        result = _resume(store, source)
+    assert result["errors"] == 1 and result["attachment_updates"] == 0
+    assert (
+        store.save_asset(
+            url=url,
+            source_url=URL,
+            body=body,
+            mime_type="application/zip",
+            refresh_publications=True,
+        )
+        is None
+    )
+    assert not store.pending_article_assets()
+    assert not store.asset_paths_for_article(URL)
+
+
+def test_zip_redirect_must_stay_with_its_public_source(make_store, make_source_config):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    url = ROOT + "files/guide.zip"
+    article = extract_page(URL, _html(urls=[url]), "text/html", source.id).article
+    store.save_article_and_enqueue_for_sync(article, document_urls={url})
+    store.enqueue(url, source.id, 2, URL)
+    redirect = "https://another.example.test/files/guide.zip"
+    response = FetchResponse(url, redirect, 200, "application/zip", {}, _zip_file())
+    with patch("ustc_crawler.crawl.Fetcher.fetch", return_value=response):
+        result = _resume(store, source)
+    assert result["errors"] == 1 and result["attachment_updates"] == 0
+    assert not store.asset_paths_for_article(URL)
 
 
 def test_late_document_keeps_registered_preview_after_restart(make_store, make_source_config):
@@ -583,7 +680,8 @@ def test_refresh_of_old_article_queues_only_unseen_documents_and_survives_restar
 @pytest.mark.parametrize(
     "limit", ["since", "depth", "discovery", "target", "low_score", "duplicate"]
 )
-def test_refresh_of_old_article_respects_limits(make_store, make_source_config, limit):
+@pytest.mark.parametrize("extension", ["pdf", "zip"])
+def test_refresh_of_old_article_respects_limits(make_store, make_source_config, limit, extension):
     source = make_source_config(discovery_only=limit == "discovery")
     target = make_source_config(
         id="files",
@@ -592,7 +690,7 @@ def test_refresh_of_old_article_respects_limits(make_store, make_source_config, 
         discovery_only=limit == "target",
     )
     store = make_store([source, target])
-    html = _html(urls=["https://files.example.test/report.pdf"]).replace(
+    html = _html(urls=[f"https://files.example.test/report.{extension}"]).replace(
         "</h1>", "</h1><time>2026-07-29</time>"
     )
     article = extract_page(URL, html, "text/html", source.id).article
