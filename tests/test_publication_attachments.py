@@ -11,6 +11,7 @@ from zlib import crc32
 
 import httpx
 import pytest
+from markdown_it import MarkdownIt
 from sqlalchemy import event, select
 
 from ustc_crawler.canonicalize import document_download_error
@@ -1128,6 +1129,26 @@ def test_webplus_fallback_ignores_ambiguous_unsafe_or_unrelated_names(tmp_path):
     ]
     assert len(files) == 9
     assert all(f.filename == f.sha256 + ".pdf" for f in files)
+
+
+def test_markdown_escapes_spaces_without_changing_the_document_key(make_store):
+    store = make_store()
+    path = "dl/EndNote X7基本功能介绍.pdf"
+    url = ROOT + path
+    link = f'<a href="/{path}">EndNote X7基本功能介绍</a>'
+    html = _html(urls=[]).replace("</article>", link + "</article>")
+    article = extract_page(URL, html, "text/html", "news").article
+    links = article_document_urls(article, {url})
+    assert links == {url}
+    store.save_asset(url=url, source_url=URL, body=b"%PDF-lecture", mime_type="application/pdf")
+    store.save_article_and_enqueue_for_sync(article, document_urls=links)
+    item = _batch(store, "lecture").items[0]
+    assert [o.source_url for o in item.objects if o.kind == "asset"] == [url]
+    body = next(o for o in item.objects if o.kind == "body_markdown")
+    assert body.sha256 == hashlib.sha256(article.body_markdown.encode()).hexdigest()
+    rendered = MarkdownIt("commonmark").render(article.body_markdown)
+    assert ">EndNote X7基本功能介绍</a>" in rendered
+    assert 'href="https://news.example.test/dl/EndNote%20X7' in rendered
 
 
 def test_same_document_keeps_all_public_urls_with_one_upload(make_store, make_source_config):

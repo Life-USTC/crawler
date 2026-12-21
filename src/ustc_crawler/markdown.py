@@ -374,6 +374,10 @@ def _absolutize_links(soup: BeautifulSoup, base_url: str) -> None:
             continue
         absolute = normalize_url(raw, base_url)
         if absolute:
+            # A space ends a Markdown link destination. Escape it here, leaving
+            # existing escapes and the crawler's document lookup key intact.
+            if " " in absolute and " " not in urlsplit(absolute).netloc:
+                absolute = absolute.replace(" ", "%20")
             anchor["href"] = absolute
 
 

@@ -12,6 +12,19 @@ from ustc_crawler.markdown import (
 
 
 class HtmlToMarkdownTests(unittest.TestCase):
+    def test_spaces_in_link_paths_do_not_end_the_markdown_destination(self) -> None:
+        md = html_to_markdown(
+            '<p><a href="../docs/报告 2025%20(2).pdf" title="校内 公告">报告 2025</a></p>'
+            '<p><a href="https://example.org/open day/">开放日</a></p>'
+            '<p><a href="mailto:office@example.org">联系 我们</a></p>'
+            "<code>https://example.org/open day/</code>",
+            base_url="https://example.org/list/index.html",
+        )
+        self.assertIn('[报告 2025](https://example.org/docs/报告%202025%20(2).pdf "校内 公告")', md)
+        self.assertIn("[开放日](https://example.org/open%20day/)", md)
+        self.assertIn("[联系 我们](mailto:office@example.org)", md)
+        self.assertIn("`https://example.org/open day/`", md)
+
     def test_table_image_needs_a_registered_source_and_keeps_literal_alt(self) -> None:
         url = "https://example.ustc.edu.cn/photo.jpg"
         local = local_image_url(url)
