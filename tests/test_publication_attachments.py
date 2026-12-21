@@ -21,7 +21,12 @@ from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.http import Fetcher
 from ustc_crawler.models import FetchResponse, ImageRef, PageDocument
 from ustc_crawler.store import Store, article_bundle_path
-from ustc_crawler.sync.outbox import IngestionOutbox, spool_article_objects
+from ustc_crawler.sync.outbox import (
+    IngestionOutbox,
+    spool_article_objects,
+    spool_publication,
+    wire_manifest,
+)
 from ustc_crawler.web import DashboardStore
 
 ROOT = "https://news.example.test/"
@@ -1548,6 +1553,96 @@ def test_pending_download_is_retryable_and_never_recreates_a_committed_event(
         assert len(session.scalars(select(SyncOutbox)).all()) == 2
     item = _batch(store, "recovered").items[0]
     assert [o.source_url for o in item.objects if o.kind == "asset"] == [second]
+
+
+@pytest.mark.parametrize("state", ["acked", "batched", "pending", "corrupt-old-file"])
+def test_office_suffix_refresh_reuses_only_a_verified_acknowledgment(
+    make_store, make_source_config, state
+):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    document = ROOT + "legacy.xlsx"
+    mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    data = BytesIO()
+    with ZipFile(data, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr("xl/workbook.xml", "<workbook/>")
+    body = data.getvalue()
+    # Model the archive before downloads recognized this legacy MIME alias.
+    with patch("ustc_crawler.store.download_media_type", return_value="text/plain"):
+        original = store.save_asset(url=document, source_url=URL, body=body, mime_type="text/plain")
+    assert original.suffix == ".txt"
+    article = extract_page(URL, _html(urls=[document]), "text/html", source.id).article
+    store.save_article_and_enqueue_for_sync(article, document_urls={document})
+    outbox = IngestionOutbox(store.database)
+    if state != "pending":
+        batch = _batch(store, "legacy-office")
+        assert batch.items[0].objects[-1].content_type == mime
+        if state != "batched":
+            outbox.mark_batch("legacy-office", status="acked")
+
+    def event_snapshot():
+        with store.database.session_factory() as session:
+            event = session.scalars(select(SyncOutbox)).one()
+            return (
+                event.event_id,
+                event.status,
+                event.batch_id,
+                event.updated_at,
+                event.source_json,
+                event.payload_json,
+                event.payload_sha256,
+                event.object_manifest_json,
+            )
+
+    before = event_snapshot()
+    corrected = store.save_asset(
+        url=document, source_url=URL, body=body, mime_type=mime, refresh_publications=True
+    )
+    assert corrected.suffix == ".xlsx"
+    assert store.pending_article_assets() == {URL: {document}}
+    if state == "corrupt-old-file":
+        original.write_bytes(b"x" * len(body))
+    with patch("ustc_crawler.crawl.Fetcher.fetch") as fetch:
+        result = _resume(store, source)
+        fetch.assert_not_awaited()
+    assert result["errors"] == int(state != "acked")
+    assert result["attachment_updates"] == 0
+    assert store.pending_article_assets() == ({} if state == "acked" else {URL: {document}})
+    if state == "acked":
+        assert _resume(store, source)["attachment_updates"] == 0
+        # The ordinary article save can see the corrected path on a later visit.
+        store.save_article_and_enqueue_for_sync(article, document_urls={document})
+        assert _batch(store, "after-refresh") is None
+
+        publication, manifests = spool_publication(
+            article, store.data_dir, asset_paths={document: (corrected, mime)}
+        )
+        asset = next(item for item in manifests if item.kind == "asset")
+        other_dir = store.data_dir / "other"
+        other_dir.mkdir()
+        unmanaged = other_dir / corrected.name
+        unmanaged.write_bytes(body)
+        wrong_key = corrected.with_name("0" * 64 + ".xlsx")
+        for manifest in (
+            asset.model_copy(update={"local_path": str(unmanaged)}),
+            asset.model_copy(update={"local_path": str(wrong_key)}),
+            asset.model_copy(update={"filename": "changed.xlsx"}),
+        ):
+            altered = tuple(manifest if item.kind == "asset" else item for item in manifests)
+            changed = publication.model_copy(
+                update={"objects": [wire_manifest(item) for item in altered]}
+            )
+            with store.database.session_factory.begin() as session:
+                with pytest.raises(ValueError, match="immutable outbox event changed"):
+                    outbox.enqueue_publication_in_session_with_status(
+                        session,
+                        changed,
+                        source=store.source_descriptor(source.id),
+                        local_objects=altered,
+                        asset_archive=store.data_dir,
+                    )
+    assert event_snapshot() == before
 
 
 def test_canonical_documents_reuse_public_campus_http_bytes_for_all_owners(make_store):

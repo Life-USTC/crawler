@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from ..archive_paths import blob_key
+from ..archive_paths import archive_file, blob_key
 from ..canonicalize import DOCUMENT_HEADER_BYTES, asset_path_for_suffix, looks_like_document_error
 from ..db.engine import Database
 from ..db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
@@ -360,6 +360,31 @@ def _portable_manifests(raw: str) -> str:
     return canonical_json(objects)
 
 
+def _same_acknowledged_assets(previous: str, current: str, data_dir: Path) -> bool:
+    """Recognize a corrected archive suffix without changing a delivered event."""
+    before = json.loads(_portable_manifests(previous))
+    after = json.loads(_portable_manifests(current))
+    if len(before) != len(after):
+        return False
+    for old, new in zip(before, after, strict=True):
+        if canonical_json(old) == canonical_json(new):
+            continue
+        keys = (Path(old.pop("local_path")), Path(new.pop("local_path")))
+        if canonical_json(old) != canonical_json(new) or old["kind"] != "asset":
+            return False
+        digest, size = old["sha256"], old["size"]
+        for key in keys:
+            if key.parts[:1] != ("assets",) or blob_key(key) != key or key.stem != digest:
+                return False
+            path = archive_file(data_dir, str(key), "assets")
+            try:
+                if path is None or _sha256_file(path)[:2] != (digest, size):
+                    return False
+            except OSError:
+                return False
+    return True
+
+
 class IngestionOutbox:
     """Durable immutable revision events and deterministic batch construction."""
 
@@ -413,6 +438,7 @@ class IngestionOutbox:
         local_objects: Iterable[LocalObjectManifest] = (),
         run_id: str | None = None,
         created_at: str | None = None,
+        asset_archive: Path | None = None,
     ) -> tuple[str, bool]:
         """Return the event id and whether the caller's transaction added it."""
 
@@ -460,8 +486,15 @@ class IngestionOutbox:
             if (
                 existing.payload_sha256 != existing_payload_digest
                 or existing_payload != current_payload
-                or not same_objects
                 or existing.source_json != source_json
+            ):
+                raise ValueError(f"immutable outbox event changed: {event_id}")
+            if not same_objects and not (
+                existing.status == "acked"
+                and asset_archive is not None
+                and _same_acknowledged_assets(
+                    existing.object_manifest_json, object_manifest_json, asset_archive
+                )
             ):
                 raise ValueError(f"immutable outbox event changed: {event_id}")
             return event_id, False
@@ -572,12 +605,15 @@ class IngestionOutbox:
         publication, local_objects = spool_publication(
             article, data_dir, asset_paths=asset_paths, observed_at=observed_at
         )
-        return self.enqueue_publication_with_status(
-            publication,
-            source=source,
-            local_objects=local_objects,
-            run_id=run_id,
-        )
+        with transaction(self.database) as session:
+            return self.enqueue_publication_in_session_with_status(
+                session,
+                publication,
+                source=source,
+                local_objects=local_objects,
+                run_id=run_id,
+                asset_archive=Path(data_dir),
+            )
 
     @staticmethod
     def _publication(row: SyncOutbox) -> PublicationItem:
