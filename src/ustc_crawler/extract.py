@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 import warnings
 from datetime import datetime, timedelta
 from typing import Any
@@ -12,7 +13,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
 
 from .adapters import adapter_for
 from .adapters.base import is_hidden
-from .canonicalize import document_asset_url, normalize_url
+from .canonicalize import document_asset_url, normalize_url, same_origin
 from .markdown import html_to_markdown, image_source_hash, image_source_urls
 from .models import ArticleDocument, ImageRef, PageDocument
 
@@ -1225,6 +1226,92 @@ def _vsb_downloads(soup: BeautifulSoup, root: Tag, base_url: str) -> Tag | None:
     return section
 
 
+VSB_APPENDIX_TITLES = "vsbAppendixTitles"
+_VSB_APPENDIX_PATH = re.compile(
+    r"/__local/[0-9a-f]/[0-9a-f]{2}/[0-9a-f]{2}/"
+    r"[0-9a-f]{27}_[0-9a-f]{8}_[0-9a-f]+\.(docx?|xlsx?|pptx?|pdf|zip|rar)",
+    re.I,
+)
+_VSB_APPENDIX_FILENAME = re.compile(
+    r"([\w +\-()（）【】《》，、]{1,60})\.(docx?|xlsx?|pptx?|pdf|zip|rar)", re.I
+)
+
+
+def vsb_appendix_url(value: str, base_url: str) -> str:
+    """Identify the exact same-origin static download emitted by this VSB template."""
+    if len(value) > 256 or re.search(r"[\s\\<>\"'@#]", value):
+        return ""
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return ""
+    if (parts.scheme or parts.netloc) and (
+        parts.scheme not in {"http", "https"} or not parts.netloc
+    ):
+        return ""
+    path = _VSB_APPENDIX_PATH.fullmatch(parts.path)
+    if not path or parts.query != "e=." + path[1].lower():
+        return ""
+    url = normalize_url(value, base_url)
+    return url if url and same_origin(url, normalize_url(base_url)) else ""
+
+
+def vsb_appendix_title(url: str, value: str) -> str | None:
+    """Keep a publisher's literal filename when it describes the same file type."""
+    label = unicodedata.normalize("NFC", value.strip())
+    match = _VSB_APPENDIX_FILENAME.fullmatch(label)
+    if not match or not urlsplit(url).path.lower().endswith("." + match[2].lower()):
+        return None
+    stem = match[1].strip()
+    if (
+        not any(char.isalpha() for char in stem)
+        or re.search(r"[a-fA-F0-9]{12}", stem)
+        or re.fullmatch(
+            r"(?:附件|下载|点击下载|文件|download) *[0-9]*|con|prn|aux|nul|com\d|lpt\d", stem, re.I
+        )
+    ):
+        return None
+    return label
+
+
+def _vsb_appendix_titles(soup: BeautifulSoup, root: Tag, base_url: str) -> dict[str, list[str]]:
+    """Capture names from appendix siblings without adding them to the article body."""
+    parent = root.parent
+    if (
+        "v_news_content" not in root.get("class", [])
+        or not isinstance(parent, Tag)
+        or parent.get("id") != "vsb_content"
+        or "yyy" not in parent.get("class", [])
+    ):
+        return {}
+    form = root.find_parent("form", attrs={"name": "_newscontent_fromname"})
+    if (
+        form is None
+        or soup.find_all("form", attrs={"name": "_newscontent_fromname"}, limit=2) != [form]
+        or form.select(".v_news_content") != [root]
+    ):
+        return {}
+
+    titles: dict[str, set[str]] = {}
+    for node in root.find_next_siblings("a", class_="appendix", href=True):
+        if (
+            node.get("class") != ["appendix"]
+            or set(node.attrs) != {"href", "class"}
+            or node.find(True)
+            or any(
+                is_hidden(item)
+                or _is_shell_container(item)
+                or item.name in {"template", "noscript"}
+                for item in (node, *node.parents)
+            )
+        ):
+            continue
+        target = vsb_appendix_url(str(node["href"]), base_url)
+        if target and (title := vsb_appendix_title(target, node.get_text())):
+            titles.setdefault(target, set()).add(title)
+    return {url: sorted(names) for url, names in titles.items()}
+
+
 def _vsb_video_url(script: Tag, base_url: str) -> str:
     """Recognize a same-site VSB player without interpreting its JavaScript."""
     raw = str(script.get("vurl") or "").strip()
@@ -1827,6 +1914,8 @@ def extract_page(
             },
             images=images,
         )
+        if appendix_titles := _vsb_appendix_titles(soup, root, url):
+            article.raw_metadata[VSB_APPENDIX_TITLES] = appendix_titles
     adapter = adapter_for(source_id, url)
     if adapter is not None:
         try:

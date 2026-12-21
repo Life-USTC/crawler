@@ -816,6 +816,59 @@ class ExtractTests(unittest.TestCase):
         self.assertEqual(article.body_text, "请阅读办事指南。")
         self.assertEqual(article.body_markdown.count("download.jsp"), 1)
 
+    def test_vsb_static_appendix_names_leave_the_article_body_unchanged(self) -> None:
+        url = "https://www.ustc.edu.cn/info/1055/97243.htm"
+        path = "/__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_12345.doc?e=.doc"
+        html = """<title>报名通知</title><form name="_newscontent_fromname">
+            <div id="vsb_content" class="yyy">
+              <div class="v_news_content"><p>报名材料请见文末附件。</p></div>
+              {after_body}
+            </div></form>"""
+        baseline = extract_page(url, html.format(after_body="")).article
+        page = extract_page(
+            url,
+            html.format(after_body=f'<a href="{path}" class="appendix">2、报名表.doc</a>'),
+        )
+        assert baseline is not None and page.article is not None
+        article = page.article
+        self.assertEqual(article.body_html, baseline.body_html)
+        self.assertEqual(article.body_text, baseline.body_text)
+        self.assertEqual(article.body_markdown, baseline.body_markdown)
+        self.assertEqual(
+            article.raw_metadata["vsbAppendixTitles"],
+            {"https://www.ustc.edu.cn" + path: ["2、报名表.doc"]},
+        )
+        self.assertIn("https://www.ustc.edu.cn" + path, page.links)
+
+    def test_vsb_static_appendix_names_require_an_unambiguous_article_form(self) -> None:
+        url = "https://www.ustc.edu.cn/info/1055/97243.htm"
+        path = "/__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_12345.doc?e=.doc"
+        link = f'<a href="{path}" class="appendix">报名表.doc</a>'
+        html = """<title>报名通知</title><form name="_newscontent_fromname">
+            <div id="vsb_content" class="yyy">
+              {before_body}<div class="v_news_content"><p>报名材料请见文末附件。</p></div>
+              {after_body}
+            </div></form>{after_form}"""
+        for before, after, tail in (
+            (link, "", ""),
+            ("", "", f'<form><div id="vsb_content" class="yyy">{link}</div></form>'),
+            ("", link, '<form name="_newscontent_fromname"></form>'),
+            ("", f'<div class="v_news_content"><p>其他内容</p></div>{link}', ""),
+            ("", f"<nav>{link}</nav>", ""),
+            ("", link.replace('class="appendix"', 'class="appendix" hidden'), ""),
+            ("", link.replace(path, "https://outside.example" + path), ""),
+            ("", link.replace(path, "/restricted/download.jsp?fileid=1"), ""),
+            ("", link.replace(path, path + "&amp;token=secret"), ""),
+            ("", link.replace("报名表.doc", "报名表.pdf"), ""),
+            ("", link.replace("报名表.doc", "<span>报名表.doc</span>"), ""),
+        ):
+            with self.subTest(before=before, after=after, tail=tail):
+                article = extract_page(
+                    url, html.format(before_body=before, after_body=after, after_form=tail)
+                ).article
+                assert article is not None
+                self.assertNotIn("vsbAppendixTitles", article.raw_metadata)
+
     def test_vsb_player_keeps_its_place_without_script_content(self) -> None:
         html = """
         <html><head><title>校友返校活动</title></head><body>
