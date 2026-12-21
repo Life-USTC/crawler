@@ -85,6 +85,99 @@ def test_html_is_not_an_image():
         images.raster_type(b"<html>Access denied</html>")
 
 
+# Minimal marker sequences exercise framing, without claiming to decode pixels.
+JPEG_FRAME = bytes.fromhex("ff c0 00 0b 08 00 01 00 01 01 01 11 00")
+JPEG_SCAN = bytes.fromhex("ff da 00 08 01 01 00 00 3f 00")
+JPEG_DATA = b"a\xff\x00b\xff\xd1c"
+JPEG = b"\xff\xd8" + JPEG_FRAME + JPEG_SCAN + JPEG_DATA + b"\xff\xd9"
+
+
+def test_jpeg_requires_the_main_end_marker_after_the_last_scan():
+    # An APP thumbnail has its own EOI and can conceal a truncated main photo.
+    app = b"\xff\xe1" + (len(JPEG) + 2).to_bytes(2) + JPEG
+    progressive = JPEG_FRAME.replace(b"\xff\xc0", b"\xff\xc2")
+    photo = b"\xff\xd8" + app + progressive + (JPEG_SCAN + JPEG_DATA) * 2 + b"\xff\xff\xd9"
+    assert images.raster_type(JPEG) == "image/jpeg"
+    assert images.raster_type(photo + b"trailer") == "image/jpeg"
+    for stop in range(len(photo)):
+        with pytest.raises(images.OriginError, match="invalid_image"):
+            images.raster_type(photo[:stop])
+
+
+@pytest.mark.parametrize(
+    "segments",
+    [
+        JPEG_FRAME,  # no scan
+        JPEG_SCAN,  # no frame
+        JPEG_FRAME.replace(b"\x01\x01\x11", b"\x03\x01\x11") + JPEG_SCAN,
+        JPEG_FRAME + JPEG_SCAN.replace(b"\x08\x01", b"\x08\x03"),
+        b"\xff\xe1\x00\x01" + JPEG_FRAME + JPEG_SCAN,
+        b"\xff\xd0" + JPEG_FRAME + JPEG_SCAN,  # restart outside the scan
+    ],
+)
+def test_jpeg_rejects_inconsistent_segments_even_with_an_end_marker(segments):
+    with pytest.raises(images.OriginError, match="invalid_image"):
+        images.raster_type(b"\xff\xd8" + segments + b"\xff\xd9")
+
+
+def test_direct_head_normalizes_raster_type_and_rejects_incomplete_metadata():
+    bucket = object.__new__(images.ImageBucket)
+    bucket.s3 = Mock()
+    valid = {"ContentLength": images.MAX_BYTES, "ContentType": " Image/PNG ; version=1"}
+    bucket.s3.head_object.return_value = valid
+    assert bucket.exists(DIGEST)
+    for metadata in (
+        {"ContentLength": 234},
+        {"ContentType": "image/jpeg"},
+        {**valid, "ContentLength": 0},
+        {**valid, "ContentLength": None},
+        {**valid, "ContentType": None},
+        {**valid, "ContentLength": images.MAX_BYTES + 1},
+        {**valid, "ContentType": "text/html"},
+    ):
+        bucket.s3.head_object.return_value = metadata
+        with pytest.raises(images.OriginError, match="existing_invalid"):
+            bucket.exists(DIGEST)
+    bucket.s3.put_object.assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["origin", "local", "spool"])
+def test_direct_writer_never_uploads_a_partial_jpeg(tmp_path, monkeypatch, source):
+    root = tmp_path / "data"
+    spool = root / "r2-spool" / DIGEST
+    spool.parent.mkdir(parents=True)
+    partial = JPEG[:-2]
+    bucket = Mock()
+    bucket.exists.return_value = False
+    download = Mock(return_value=partial)
+    monkeypatch.setattr(images, "download", download)
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        if source == "spool":
+            spool.write_bytes(partial)
+        if source == "local":
+            (root / "photo.jpg").write_bytes(partial)
+            db.execute(
+                "INSERT INTO media VALUES (?, 'data/photo.jpg', ?, ?, 'ok')",
+                (URL, len(partial), hashlib.sha256(partial).hexdigest()),
+            )
+        job = (DIGEST, URL, "news.example.org", 0)
+        assert images.archive_one(bucket, db, db, root, job) == "invalid_image"
+        assert db.execute("SELECT status FROM result").fetchone() == ("invalid_image",)
+        bucket.put.assert_not_called()
+        assert download.call_count == int(source == "origin")
+        assert not spool.exists()
+        if source == "local":
+            assert (root / "photo.jpg").read_bytes() == partial
+            db.execute("DELETE FROM media")
+        download.return_value = JPEG
+        bucket.put.return_value = "archived"
+        assert images.archive_one(bucket, db, db, root, job) == "archived"
+        bucket.put.assert_called_once_with(DIGEST, JPEG, "image/jpeg")
+        assert not spool.exists()
+
+
 def test_direct_writer_uses_verified_local_image_and_skips_completed_work(tmp_path, monkeypatch):
     root = tmp_path / "data"
     root.mkdir()
