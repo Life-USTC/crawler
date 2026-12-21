@@ -614,7 +614,7 @@ def _save(store, url, *, parent=URL, **kwargs):
     )
 
 
-async def _refresh_old_article(options, sources, html):
+async def _refresh_old_article(options, sources, html, *, depth=2):
     alias = ROOT + "latest.htm"
     crawler = AsyncCrawler(options)
     crawler.sources = {source.id: source for source in sources}
@@ -622,9 +622,59 @@ async def _refresh_old_article(options, sources, html):
     response = FetchResponse(alias, URL, 200, "text/html", {}, html.encode())
     try:
         with patch.object(crawler.fetcher, "fetch", return_value=response):
-            await crawler._process(alias, "news", 2, ROOT)
+            await crawler._process(alias, "news", depth, ROOT)
     finally:
         await crawler.close()
+
+
+@pytest.mark.parametrize("mode", ["discovery", "resume", "explicit-since"])
+def test_dated_attachment_at_depth_five_respects_article_cutoffs(
+    make_store, make_source_config, mode
+):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    document, unrelated = DOCUMENTS
+    html = (
+        _html(urls=[])
+        .replace("</h1>", "</h1><time>2025-09-26</time>")
+        .replace(
+            "</article>",
+            f'<p>2024-11-01 <a href="{document}">学位授予实施细则.pdf</a></p></article>',
+        )
+    )
+    page = extract_page(URL, html, "text/html", source.id)
+    assert page.link_dates[document] == "2024-11-01"
+    options = CrawlOptions(
+        db_path=str(store.db_path), data_dir=str(store.data_dir), incremental=True
+    )
+    if mode != "discovery":
+        # Start after a previous visit saved the article but exhausted its download budget.
+        store.save_article_and_enqueue_for_sync(page.article, document_urls={document})
+        store.save_article_hint(document, page.link_dates[document], URL)
+        store.enqueue(document, source.id, 5, URL)
+    else:
+        asyncio.run(_refresh_old_article(options, [source], html, depth=4))
+    assert [(row["url"], row["depth"]) for row in store.pending()] == [(document, 5)]
+    assert store.article_hint(document) == page.link_dates[document]
+    store.save_article_hint(unrelated, page.link_dates[document], ROOT)
+    store.enqueue(unrelated, source.id, 5, ROOT)
+    response = FetchResponse(document, document, 200, "application/pdf", {}, DOCUMENTS[document])
+    with (
+        patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
+        patch("ustc_crawler.crawl.Fetcher.fetch", return_value=response) as fetch,
+    ):
+        if mode == "explicit-since":
+            options.since = "2025-01-01"
+            assert run_crawl(options)["attachment_updates"] == 0
+            fetch.assert_not_awaited()
+            return
+        assert run_crawl(options)["attachment_updates"] == 1
+        assert run_crawl(options)["attachment_updates"] == 0
+        fetch.assert_awaited_once_with(document, max_bytes=32 * 1024 * 1024)
+    (item,) = _batch(store, "dated-attachment").items
+    (asset,) = (obj for obj in item.objects if obj.kind == "asset")
+    assert asset.source_url == document
+    assert asset.sha256 == hashlib.sha256(DOCUMENTS[document]).hexdigest()
 
 
 def test_refresh_of_old_article_queues_only_unseen_documents_and_survives_restart(

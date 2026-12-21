@@ -356,12 +356,18 @@ class AsyncCrawler:
         source_id: str,
         depth: int,
         published_at: str,
+        *,
+        linked_document: bool,
     ) -> tuple[bool, str]:
         """Decide whether a dated URL should be excluded from this run."""
 
         explicit_since = _parse_since(self.options.since)
         if explicit_since and not _is_after_since(published_at, explicit_since):
             return True, f"published {published_at} is before --since {self.options.since}"
+        # A date beside a file can describe a regulation issued years before
+        # the article that links it. The article already passed discovery.
+        if linked_document:
+            return False, ""
         incremental_since = self.source_since.get(source_id)
         if incremental_since and not _is_after_since(published_at, incremental_since):
             # A current shallow listing can expose a gap older than the newest
@@ -404,7 +410,10 @@ class AsyncCrawler:
         if self.options.incremental and not published_at and depth > 4 and not fresh_attachment:
             self.store.mark_filtered(url, "incremental skip: undated deep link")
             return
-        before_cutoff, cutoff_reason = self._before_cutoff(url, source.id, depth, published_at)
+        linked_document = fresh_attachment and is_document
+        before_cutoff, cutoff_reason = self._before_cutoff(
+            url, source.id, depth, published_at, linked_document=linked_document
+        )
         if before_cutoff:
             self.store.mark_filtered(url, cutoff_reason)
             return
@@ -439,7 +448,7 @@ class AsyncCrawler:
                     depth,
                     parent,
                     priority,
-                    linked_document=fresh_attachment and is_document,
+                    linked_document=linked_document,
                 )
 
     async def _queue_url(
@@ -552,7 +561,11 @@ class AsyncCrawler:
                 self.store.mark_filtered(row["url"], "incremental skip: undated deep link")
                 continue
             before_cutoff, cutoff_reason = self._before_cutoff(
-                row["url"], source_id, int(row["depth"] or 0), published_at
+                row["url"],
+                source_id,
+                int(row["depth"] or 0),
+                published_at,
+                linked_document=linked_document and not owner.discovery_only,
             )
             if before_cutoff:
                 self.store.mark_filtered(row["url"], cutoff_reason)
