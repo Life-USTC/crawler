@@ -575,6 +575,24 @@ class ExtractTests(unittest.TestCase):
                 page.article.body_markdown,
             )
 
+    def test_isolated_wcm_image_is_registered_without_replacing_the_archive(self) -> None:
+        path = "/_upload/article/images/13/58/a1/W001.jpg"
+        html = f"""
+        <html><head><title>图片新闻</title></head><body><article>
+        <p>记录本次开放日活动中的参观情况，以下照片由参加活动的同学拍摄。</p>
+        <p>&lt;IMG src=&quot;{path}&quot; width=500 OLDsrc=&quot;{path}&quot;</p>
+        <p>图为交流环节的现场照片。</p>
+        </article></body></html>
+        """
+        root = "https://www.ustc.edu.cn"
+        page = extract_page(f"{root}/info/1055/1235.htm", html)
+        assert page.article is not None
+        self.assertIn("&lt;IMG", page.article.body_html)
+        self.assertEqual([image.url for image in page.article.images], [root + path])
+        self.assertIn(local_image_url(root + path), page.article.body_markdown)
+        self.assertIn("图为交流环节", page.article.body_markdown)
+        self.assertNotIn("OLDsrc", page.article.body_markdown)
+
     def test_table_cells_and_rows_are_separated_in_body_text(self) -> None:
         html = """
         <html><head><title>奖学金评选结果公示</title></head><body>

@@ -810,6 +810,64 @@ class HtmlToMarkdownTests(unittest.TestCase):
         )
         self.assertIn("A &#39; B", md)
 
+    def test_recover_wcm_images_without_reinterpreting_captions(self) -> None:
+        base = "https://campus.ustc.edu.cn/article/"
+        path = "/_upload/article/images/ab/cd/a1/W001.jpg"
+        other = "/_upload/article/images/ab/cd/b2/W002.png"
+        tag = (
+            '&lt;IMG border=0 src="' + path + '" width=500 height=380 '
+            '_fcksavedurl="/wcm/WCMV6/system/read_image.jsp?FileName=001.jpg" '
+            'OLDsrc="' + path + '"'
+        )
+        html = (
+            f'<p><a href="show.htm">会议{tag} 点击下载</a></p>'
+            f'<p>&lt;img alt="第二张" src="{other}" OLDsrc="{other}"图注 &amp;lt;示例&amp;gt;</p>'
+        )
+        photo, diagram = [f"https://campus.ustc.edu.cn{key}" for key in (path, other)]
+        self.assertEqual(image_source_urls(html, base_url=base), (photo, diagram))
+        md = html_to_markdown(
+            html,
+            base_url=base,
+            image_sources={image_source_hash(url): url for url in (photo, diagram)},
+            strict_image_sources=True,
+        )
+        self.assertIn(f"[会议![]({local_image_url(photo)}) 点击下载]({base}show.htm)", md)
+        self.assertIn(f"![第二张]({local_image_url(diagram)})图注 &lt;示例&gt;", md)
+        self.assertNotIn("OLDsrc", md)
+        self.assertNotIn("read_image.jsp", md)
+        limited = html_to_markdown(html, base_url=base, image_sources={}, strict_image_sources=True)
+        self.assertNotIn("![", limited)
+        self.assertIn("图注", limited)
+
+    def test_migrated_wcm_image_keeps_the_current_host(self) -> None:
+        path = "/_upload/article/images/ab/cd/a1/W001.jpg"
+        src = "https://physics.ustc.edu.cn" + path
+        html = (
+            f"<p>&lt;img width=500 src={src} border=0 oldsrc={path} "
+            "_fcksavedurl=http://physics.ustc.edu.cn/upload_files/article/1.jpg p= </p>"
+        )
+        base = "https://mphy.ustc.edu.cn/"
+        self.assertEqual(image_source_urls(html, base_url=base), (src,))
+        self.assertEqual(html_to_markdown(html, base_url=base), f"![]({src})")
+
+    def test_isolated_image_examples_and_unrelated_markup_stay_literal(self) -> None:
+        base = "https://campus.ustc.edu.cn/"
+        path = "/_upload/article/images/ab/cd/a1/W001.jpg"
+        fragment = f'&lt;IMG src="{path}" OLDsrc="{path}"'
+        for example in [
+            f"<pre>{fragment}</pre>",
+            f"<code>{fragment}</code>",
+            f"<p>示例 {fragment}&gt;</p>",
+            '<p>&lt;img src="/images/a.jpg" oldsrc="/images/a.jpg"</p>',
+            f'<p>&lt;img src="/other.jpg" oldsrc="{path}"</p>',
+            f'<p>&lt;img src="https://example.org{path}" oldsrc="{path}"</p>',
+            f'<p>&lt;img data-src="{path}" oldsrc="{path}"</p>',
+            f'<p>&lt;img src="{path}" title="OLDsrc" alt="示例"</p>',
+        ]:
+            with self.subTest(example=example):
+                self.assertEqual(image_source_urls(example, base_url=base), ())
+                self.assertNotIn("![", html_to_markdown(example, base_url=base))
+
     def test_isolated_escaped_tag_is_left_alone(self) -> None:
         html = (
             "<div><p>写法示例:&lt;img src=&quot;x.png&quot;&gt; 是图片标签。</p>"
