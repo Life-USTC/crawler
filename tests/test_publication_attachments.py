@@ -307,6 +307,40 @@ def test_archive_redirect_must_stay_with_its_public_source(
     assert not store.asset_paths_for_article(URL)
 
 
+def test_nested_editor_downloads_remain_separate_after_refresh(make_store, make_source_config):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    html = _html(urls=[]).replace(
+        "</article>",
+        '<a href="/guide.pdf">报名指南.pdf<a href="/schedule.pdf">日程表.pdf</a></a></article>',
+    )
+    page = extract_page(URL, html, "text/html", source.id)
+    links = article_document_urls(page.article, set(page.links))
+    assert links == set(DOCUMENTS)
+    inline = MarkdownIt().parse(page.article.body_markdown)
+    assert [
+        item.attrGet("href")
+        for block in inline
+        for item in block.children or []
+        if item.type == "link_open"
+    ] == list(DOCUMENTS)
+    assert "报名指南.pdf" in page.article.body_markdown
+    assert "日程表.pdf" in page.article.body_markdown
+
+    store.save_article_and_enqueue_for_sync(page.article, document_urls=links)
+    first = _batch(store, "body").items[0]
+    IngestionOutbox(store.database).mark_batch("body", status="acked")
+    for url in DOCUMENTS:
+        _save(store, url)
+    assert _resume(store, source)["attachment_updates"] == 1
+    (updated,) = _batch(store, "downloads").items
+    assert updated.objects[:2] == first.objects
+    assert {o.source_url: o.sha256 for o in updated.objects if o.kind == "asset"} == {
+        url: hashlib.sha256(data).hexdigest() for url, data in DOCUMENTS.items()
+    }
+    assert _resume(store, source)["attachment_updates"] == 0
+
+
 def test_vsb_named_download_can_be_a_file_or_a_verification_page(make_store, make_source_config):
     store = make_store()
     source = make_source_config()

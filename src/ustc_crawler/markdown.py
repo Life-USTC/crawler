@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 from markdownify import MarkdownConverter
 
 from .adapters.base import is_hidden
-from .canonicalize import normalize_url, same_origin
+from .canonicalize import document_asset_url, normalize_url, same_origin
 
 # Site-chrome blocks that leak into extracted body HTML across the VSB/Joomla
 # CMS family: share buttons, visit counters, metadata bars, pagers, and
@@ -386,15 +386,45 @@ def _pasted_link_target(raw: str, label: str) -> str:
     return raw
 
 
+def _unwrap_migrated_icons(soup: BeautifulSoup) -> None:
+    """A WebPlus migration left stale /webpic/ links on editor icons."""
+    for anchor in soup.find_all("a", href=re.compile("^/webpic/")):
+        icon = anchor.find("img", src=re.compile(r"/icon_[a-z]+\.gif$"), recursive=False)
+        if not icon or icon.get("alt") or icon.get("title"):
+            continue
+        # The named file can be adjacent, or nested when the editor failed
+        # to close the icon link. Neither form gives the icon a caption.
+        file = anchor.find("a", href=True, recursive=False) or anchor.next_sibling
+        suffix = "." + str(icon["src"]).rsplit("_", 1)[1].removesuffix(".gif")
+        if (
+            isinstance(file, Tag)
+            and file.name == "a"
+            and str(file.get("href", "")).startswith("/_upload/article/files/")
+            and document_asset_url(str(file["href"]))
+            and urlsplit(str(file["href"])).path.lower().endswith(suffix)
+            and urlsplit(str(anchor["href"])).path.lower().endswith(suffix)
+            and file.get_text(strip=True)
+            and all(node is icon or node is file for node in anchor.contents)
+        ):
+            anchor.unwrap()
+
+
 def _absolutize_links(soup: BeautifulSoup, base_url: str) -> None:
     """Rewrite relative link hrefs (attachments, site pages) against base_url.
 
-    ``normalize_url`` rejects non-http schemes, so ``mailto:``,
-    ``javascript:``, and ``data:`` values pass through unchanged; in-page
-    ``#fragment`` anchors are explicitly kept as-is.
+    Leave fragments and non-HTTP destinations alone, except for
+    malformed mail addresses that would break the Markdown link.
     """
     for anchor in soup.find_all("a", href=True):
         raw = str(anchor["href"]).strip()
+        if raw.lower().startswith("mailto:"):
+            # Pasted contact lines sometimes include the next sentence in
+            # the address. Unbalanced parentheses leak the destination into
+            # the page. Keep the visible text without guessing a recipient.
+            address = raw.partition("?")[0]
+            if address.count("(") != address.count(")") and not anchor.find_parent(["pre", "code"]):
+                anchor.unwrap()
+            continue
         if not raw or raw.startswith("#"):
             continue
         absolute = normalize_url(raw, base_url)
@@ -413,6 +443,125 @@ def _absolutize_links(soup: BeautifulSoup, base_url: str) -> None:
         # A space ends a Markdown link destination. Escape it here, leaving
         # existing escapes and the crawler's document lookup key intact.
         anchor["href"] = absolute.replace(" ", "%20")
+
+
+def _has_link_caption(node: Tag | NavigableString) -> bool:
+    if node.get_text(strip=True):
+        return True
+    return (
+        isinstance(node, Tag) and node.name == "img" and bool(node.get("alt") or node.get("title"))
+    )
+
+
+def _empty_download_title(anchor: Tag, origin: str) -> bool:
+    before = anchor.previous_sibling
+    start = anchor.contents[0] if anchor.contents else None
+    href = str(anchor["href"])
+    return (
+        isinstance(before, NavigableString)
+        and before.endswith("《")
+        and isinstance(start, NavigableString)
+        and start.startswith("》")
+        and same_origin(href, origin)
+        and document_asset_url(href)
+    )
+
+
+def _leading_caption(outer: Tag, inner: Tag) -> tuple[list[Tag | NavigableString], bool]:
+    """Find the first link's label and whether its neighbour needs a space."""
+    # An editor can open the next link before closing the preceding one.
+    # Move only the leading caption, leaving the next file's icon in place.
+    first = inner
+    while first.parent is not outer and not any(
+        _has_link_caption(node) for node in first.previous_siblings
+    ):
+        first = first.parent
+    prefix = list(first.previous_siblings)[::-1]
+    while prefix and not _has_link_caption(prefix[-1]):
+        prefix.pop()
+    # A formatted title may be followed by ordinary prose and the
+    # opening 《 of the next document, still inside the first link.
+    separate = True
+    if (
+        len(prefix) > 1
+        and isinstance(prefix[-1], NavigableString)
+        and prefix[-1].endswith("《")
+        and isinstance(prefix[-2], Tag)
+        and document_asset_url(str(inner["href"]))
+    ):
+        tail = inner.find_all(string=True)
+        if len(tail) > 1 and tail[-1].startswith("》"):
+            inner.insert_after(tail[-1].extract())
+            prefix.pop()
+            separate = False
+    return prefix, separate
+
+
+def _separate_nested_links(soup: BeautifulSoup, base_url: str) -> None:
+    """Split malformed editor anchors before they become invalid Markdown."""
+    anchors = soup.find_all("a", href=True)
+    nested = [(a, child) for a in anchors if (child := a.find("a", href=True))]
+    if not nested:
+        return
+    origin = normalize_url(base_url)
+    linked = {
+        str(a["href"])
+        for a in anchors
+        if not a.find("a", href=True) and (a.get_text(strip=True) or a.find("img", src=True))
+    }
+    for outer, inner in nested:
+        if outer.parent is None:
+            continue
+        href, target = str(outer["href"]), str(inner["href"])
+        if outer.find_parent(["code", "pre"]) or not all(
+            url.startswith("mailto:") or normalize_url(url) for url in (href, target)
+        ):
+            continue
+        children = outer.find_all("a", href=True)
+        # Some report titles were stripped, leaving a chain of open links
+        # inside empty 《》. Keep the following sentences outside the titles.
+        if all(_empty_download_title(a, origin) for a in (outer, *children)):
+            for anchor in (outer, *children):
+                link = soup.new_tag("a", href=anchor["href"])
+                link.string = "文件"
+                anchor.insert_before(link)
+                linked.add(str(anchor["href"]))
+                anchor.unwrap()
+            continue
+        if href == target and all(child["href"] == href for child in children):
+            for child in children:
+                if child.get("title") and not outer.get("title"):
+                    outer["title"] = child["title"]
+                child.unwrap()
+            continue
+        if not inner.get_text(strip=True) and not inner.find("img", src=True):
+            continue
+
+        prefix, separate = _leading_caption(outer, inner)
+        caption = "".join(node.get_text() for node in prefix)
+        link = soup.new_tag("a", href=href)
+        if outer.get("title"):
+            link["title"] = outer["title"]
+        if re.search(r"[^\W\d_]", caption) or (prefix and prefix[-1].name == "img"):
+            prefix[0].insert_before(link)
+            for node in prefix:
+                link.append(node.extract())
+            if separate:
+                link.insert_after(" ")
+            linked.add(href)
+        elif (
+            href not in linked
+            and href.startswith(("https://", "http://"))
+            and same_origin(href, origin)
+            and document_asset_url(href)
+        ):
+            # Old templates can wrap a campus download in an unlabelled
+            # link to an unrelated publisher. Retain an unnamed local file
+            # once, without borrowing the inner file's name.
+            link.string = "文件"
+            outer.insert_after("（另附", link, "）")
+            linked.add(href)
+        outer.unwrap()
 
 
 def _strip_noise(soup: BeautifulSoup, strip_selectors: tuple[str, ...]) -> None:
@@ -584,6 +733,8 @@ def html_to_markdown(
         strip_selectors=strip_selectors,
     )
     if base_url:
+        if "/webpic/" in html:
+            _unwrap_migrated_icons(soup)
         _absolutize_images(
             soup,
             base_url,
@@ -591,6 +742,7 @@ def html_to_markdown(
             strict_image_sources=strict_image_sources,
         )
         _absolutize_links(soup, base_url)
+        _separate_nested_links(soup, base_url)
         if image_sources:
             _prepare_image_tables(soup)
     md = _ArticleConverter(

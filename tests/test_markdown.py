@@ -12,6 +12,188 @@ from ustc_crawler.markdown import (
 
 
 class HtmlToMarkdownTests(unittest.TestCase):
+    def test_nested_application_forms_retain_their_own_captions(self) -> None:
+        base = "https://som.ustc.edu.cn/news/"
+        html = (
+            '<a href="/tech.doc">科创申请表.doc<img src="icon.gif">'
+            '<a href="/other.doc" title="申请表">卓越申请表.doc</a></a>及附件'
+        )
+        icon = base + "icon.gif"
+        md = html_to_markdown(html, base_url=base, image_sources={image_source_hash(icon): icon})
+        self.assertEqual(
+            md,
+            "[科创申请表.doc](https://som.ustc.edu.cn/tech.doc) "
+            f"![]({local_image_url(icon)})"
+            '[卓越申请表.doc](https://som.ustc.edu.cn/other.doc "申请表")及附件',
+        )
+
+    def test_unlabelled_wrapper_does_not_replace_a_named_campus_download(self) -> None:
+        md = html_to_markdown(
+            '<a href="https://elsewhere.org/stale.pdf"><span>：'
+            '<a href="/download.pdf">磋商文件.pdf</a></span></a>。'
+            '<a href="/a.doc"><a href="/a.doc">同一附件</a></a>',
+            base_url="https://dept.ustc.edu.cn/",
+        )
+        self.assertEqual(
+            md,
+            "：[磋商文件.pdf](https://dept.ustc.edu.cn/download.pdf)。"
+            "[同一附件](https://dept.ustc.edu.cn/a.doc)",
+        )
+
+    def test_keep_distinct_nested_document_targets_without_borrowing_names(self) -> None:
+        md = html_to_markdown(
+            '<a href="/a.doc"><span><a href="/b.docx"><a href="/form.docx">'
+            '申请表.docx</a></a></span></a>，并提交<a href="/a.doc">承诺书</a>',
+            base_url="https://mba.ustc.edu.cn/",
+        )
+        self.assertEqual(
+            md,
+            "[申请表.docx](https://mba.ustc.edu.cn/form.docx)"
+            "（另附[文件](https://mba.ustc.edu.cn/b.docx)），并提交"
+            "[承诺书](https://mba.ustc.edu.cn/a.doc)",
+        )
+
+    def test_separate_nested_files_without_changing_ordinary_links_and_images(self) -> None:
+        base = "https://campus.example/"
+        md = html_to_markdown(
+            '<a href="https://elsewhere.org/terms.pdf">章程.pdf'
+            '<a href="/one.pdf">申请表.pdf<a href="/two.pdf">备案表.pdf</a></a></a>'
+            '<a href="/details"><img src="/photo.jpg" alt="相册"></a>'
+            '<a href="/register">报名</a>',
+            base_url=base,
+        )
+        self.assertEqual(
+            md,
+            "[章程.pdf](https://elsewhere.org/terms.pdf) "
+            "[申请表.pdf](https://campus.example/one.pdf) "
+            "[备案表.pdf](https://campus.example/two.pdf)"
+            "[![相册](https://campus.example/photo.jpg)](https://campus.example/details)"
+            "[报名](https://campus.example/register)",
+        )
+
+    def test_empty_wrappers_do_not_invent_downloads_or_rename_a_linked_image(self) -> None:
+        md = html_to_markdown(
+            '<a href="outer.doc"><a href="inner.doc"></a></a>'
+            '<a href="old.doc"><img src="cover.png" alt="原表"></a>'
+            '<a href="old.doc"><a href="new.doc">新版.doc</a></a>',
+            base_url="https://study.example/",
+        )
+        self.assertEqual(
+            md,
+            "[![原表](https://study.example/cover.png)](https://study.example/old.doc)"
+            "[新版.doc](https://study.example/new.doc)",
+        )
+
+    def test_nested_editor_links_leave_plain_text_and_the_inner_destination_intact(self) -> None:
+        md = html_to_markdown(
+            '<a href="apply?id=1"><a href="apply?id=2">https://campus.example/apply?id=2</a></a>。'
+            '<a href="mailto:help@example.org">咨询：'
+            '<a href="mailto:help@example.org">教务办</a></a>'
+            '<code>&lt;a href="one.doc"&gt;示例&lt;/a&gt;</code>',
+            base_url="https://campus.example/",
+        )
+        self.assertEqual(
+            md,
+            "<https://campus.example/apply?id=2>。[咨询：教务办](mailto:help@example.org)"
+            '`<a href="one.doc">示例</a>`',
+        )
+
+    def test_empty_report_titles_do_not_turn_following_prose_into_filenames(self) -> None:
+        md = html_to_markdown(
+            '两场报告《<a href="/first.ppt">》和《<a href="/second.ppt">》。'
+            "报告结束后进行了讨论。</a></a>",
+            base_url="https://campus.example/",
+        )
+        self.assertEqual(
+            md,
+            "两场报告《[文件](https://campus.example/first.ppt)》和"
+            "《[文件](https://campus.example/second.ppt)》。报告结束后进行了讨论。",
+        )
+
+    def test_pasted_contact_sentences_do_not_leak_mailto_markup(self) -> None:
+        md = html_to_markdown(
+            '<a href="mailto:0123-4567/help@example.org%E3%80%82(office%EF%BC%89">'
+            "help@example.org。(office）</a>，"
+            '<a href="mailto:help@example.org?subject=Report%20(1)">其他问题</a>',
+            base_url="https://campus.example/",
+        )
+        self.assertEqual(
+            md,
+            "help@example.org。(office），[其他问题](mailto:help@example.org?subject=Report%20(1))",
+        )
+
+    def test_migrated_download_does_not_reuse_the_editor_icons_old_target(self) -> None:
+        base = "https://campus.example/"
+        icon = base + "images/icon_pdf.gif"
+        md = html_to_markdown(
+            '<a href="/webpic/W010.pdf"><img src="/images/icon_pdf.gif"></a>'
+            '<a href="/_upload/article/files/a.pdf">安装说明.pdf</a>、'
+            '<a href="/webpic/W020.pdf"><img src="/images/icon_pdf.gif">'
+            '<a href="/_upload/article/files/b.pdf">使用说明.pdf</a></a>。'
+            '<a href="/webpic/W030.pdf">旧版指南.pdf</a>',
+            base_url=base,
+            image_sources={image_source_hash(icon): icon},
+        )
+        self.assertEqual(
+            md,
+            f"![]({local_image_url(icon)})[安装说明.pdf]({base}_upload/article/files/a.pdf)、"
+            f"![]({local_image_url(icon)})[使用说明.pdf]({base}_upload/article/files/b.pdf)。"
+            f"[旧版指南.pdf]({base}webpic/W030.pdf)",
+        )
+
+    def test_nested_links_inside_a_shared_style_do_not_lose_the_first_destination(self) -> None:
+        md = html_to_markdown(
+            '<a href="/policy"><font color="blue"><span>归档办法</span>，请填写《'
+            '<a href="/form.doc"><font><span>登记簿</span>》，交接双方签字。</font></a>'
+            "</font></a>",
+            base_url="https://campus.example/",
+        )
+        self.assertEqual(
+            md,
+            "[归档办法](https://campus.example/policy)，请填写《"
+            "[登记簿](https://campus.example/form.doc)》，交接双方签字。",
+        )
+
+    def test_keep_the_inline_format_of_captions_inside_a_wrapper(self) -> None:
+        md = html_to_markdown(
+            '<a href="/ref"><strong>上课地点<a href="/map">地图</a></strong></a>',
+            base_url="https://campus.example/",
+        )
+        self.assertEqual(
+            md, "**[上课地点](https://campus.example/ref) [地图](https://campus.example/map)**"
+        )
+
+    def test_preserve_a_real_image_or_a_different_file_beside_a_new_upload(self) -> None:
+        md = html_to_markdown(
+            '<a href="/webpic/map.pdf"><img src="/images/icon_pdf.gif" alt="地图"></a>'
+            '<a href="/_upload/article/files/a.pdf">新通知</a>'
+            '<a href="/webpic/rules.xls"><img src="/images/icon_xls.gif"></a>'
+            '<a href="/_upload/article/files/b.pdf">报名表</a>',
+            base_url="https://campus.example/",
+        )
+        self.assertIn("[![地图](https://campus.example/images/icon_pdf.gif)]", md)
+        self.assertIn("](https://campus.example/webpic/rules.xls)", md)
+
+    def test_multiple_pasted_copies_of_one_destination_make_one_link(self) -> None:
+        md = html_to_markdown(
+            '<a href="mailto:help@example.org"><a href="mailto:help@example.org"></a>'
+            '<strong><a href="mailto:help@example.org">请联系</a></strong>教务办</a>',
+            base_url="https://campus.example/",
+        )
+        self.assertEqual(md, "[**请联系**教务办](mailto:help@example.org)")
+
+    def test_preserve_a_labelled_image_before_another_nested_download(self) -> None:
+        md = html_to_markdown(
+            '<a href="https://press.example/show.pdf"><img src="poster.png" alt="展览介绍">'
+            '<a href="/map.pdf">地图</a></a>',
+            base_url="https://campus.example/",
+        )
+        self.assertEqual(
+            md,
+            "[![展览介绍](https://campus.example/poster.png)](https://press.example/show.pdf) "
+            "[地图](https://campus.example/map.pdf)",
+        )
+
     def test_pasted_editor_switches_do_not_become_link_destinations(self) -> None:
         md = html_to_markdown(
             '<p><a href="https://example.org/paper.pdf&quot; /h">下载论文</a></p>'
