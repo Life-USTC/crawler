@@ -25,6 +25,7 @@ from ustc_crawler.store import Store, article_bundle_path
 from ustc_crawler.sync.outbox import (
     IngestionOutbox,
     spool_article_objects,
+    spool_file,
     spool_publication,
     wire_manifest,
 )
@@ -1346,6 +1347,91 @@ def test_vsb_appendix_names_respect_conflicts_and_archive_hints(tmp_path, case):
         o for o in spool_article_objects(article, tmp_path, asset_paths=paths) if o.kind == "asset"
     ]
     assert asset.filename == path.name
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete",
+        "legacy",
+        "partial",
+        "mixed",
+        "wrong_url",
+        "duplicate_url",
+        "duplicate_name",
+        "alias",
+        "existing_name",
+        "existing_order",
+        "body_caption",
+        "conflict",
+        "malformed_order",
+    ],
+)
+def test_vsb_appendix_sort_order_requires_a_complete_verified_snapshot(tmp_path, case):
+    base = ROOT + "__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_"
+    first, second, unrelated = (base + f"{i}.pdf?e=.pdf" for i in (2, 1, 3))
+    first_label = "2、报名表.pdf"
+    second_label = first_label if case == "duplicate_name" else "1、申请表.pdf"
+    body_caption = f'<a href="{first}">正文标题.pdf</a>' if case == "body_caption" else ""
+    html = f"""<title>报名通知</title><form name="_newscontent_fromname">
+      <div id="vsb_content" class="yyy">
+        <div class="v_news_content"><p>报名材料请见文末附件，请参加的同学提前准备所需材料。</p>
+          <p>提交申请前请仔细阅读报名流程，及时与负责老师联系确认。</p>{body_caption}</div>
+        <a class="appendix" href="{first}">{first_label}</a>
+        <a class="appendix" href="{second}">{second_label}</a>
+      </div></form>"""
+    article = extract_page(URL, html, source_id="news").article
+    assert article is not None
+    # Both the store and wire serializer sort the metadata dictionary keys.
+    article.raw_metadata = json.loads(json.dumps(article.raw_metadata, sort_keys=True))
+    assert list(article.raw_metadata["vsbAppendixTitles"]) == [second, first]
+    assert article.raw_metadata["vsbAppendixOrder"] == [first, second]
+    if case == "legacy":
+        article.raw_metadata.pop("vsbAppendixOrder")
+    elif case == "duplicate_url":
+        article.raw_metadata["vsbAppendixOrder"] = [first, first]
+    elif case == "conflict":
+        article.raw_metadata["vsbAppendixTitles"][first].append("相冲突名称.pdf")
+    elif case == "malformed_order":
+        article.raw_metadata["vsbAppendixOrder"] = [first, [second]]
+
+    data = {first: b"%PDF-first", second: b"%PDF-second"}
+    if case == "partial":
+        del data[second]
+    elif case == "mixed":
+        data[unrelated] = b"%PDF-unrelated"
+    elif case == "wrong_url":
+        data[unrelated] = data.pop(second)
+    elif case == "alias":
+        data[unrelated] = data[first]
+    paths = {}
+    for url, body in data.items():
+        stem = (
+            "已有名称"
+            if case == "existing_name" and url == first
+            else hashlib.sha256(body).hexdigest()
+        )
+        path = tmp_path / (stem + ".pdf")
+        path.write_bytes(body)
+        paths[url] = (path, "application/pdf")
+
+    def spool_with_existing_order(*args, **kwargs):
+        item = spool_file(*args, **kwargs)
+        if case == "existing_order" and item.source_url == second:
+            return item.model_copy(update={"sort_order": 7})
+        return item
+
+    with patch("ustc_crawler.sync.outbox.spool_file", side_effect=spool_with_existing_order):
+        item, _ = spool_publication(article, tmp_path, asset_paths=paths)
+    orders = {
+        o.source_url: o.sort_order
+        for o in item.objects
+        if o.kind == "asset" and o.sort_order is not None
+    }
+    expected = {first: 0, second: 1} if case == "complete" else {}
+    if case == "existing_order":
+        expected = {second: 7}
+    assert orders == expected
 
 
 def test_webplus_metadata_cannot_choose_the_extension_or_overwrite_a_local_name(tmp_path):
