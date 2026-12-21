@@ -645,6 +645,230 @@ class SyncClientTests(unittest.TestCase):
                 sync.close()
                 store.close()
 
+    def test_batch_image_conflict_replays_only_unaffected_immutable_items(self) -> None:
+        image = "https://example.edu/images/shared.png"
+        image_key = hashlib.sha256(image.encode()).hexdigest()
+        posted: list[dict] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/batches"):
+                wire = json.loads(request.content)
+                posted.append(wire)
+                self.assertEqual(request.headers["Idempotency-Key"], wire["batchId"])
+                if len(posted) == 1:
+                    return httpx.Response(
+                        400,
+                        json={
+                            "error": f"Image source {image_key} does not match its stored URL",
+                        },
+                    )
+                return httpx.Response(200, json=self._batch_response(request))
+            self.assertTrue(request.url.path.endswith("/objects/plan"))
+            return httpx.Response(200, json=self._plan_response(request, upload=False))
+
+        with (
+            TemporaryDirectory() as temp,
+            closing(self._store(Path(temp))) as store,
+            httpx.Client(transport=httpx.MockTransport(handler)) as http,
+        ):
+            for number in range(4):
+                article = self._article(number)
+                if number % 2:
+                    article.images = [ImageRef(url=image)]
+                store.enqueue_article_for_sync(article)
+            with store.database.session_factory() as session:
+                original_events = {
+                    row.event_id: (row.payload_json, row.payload_sha256, row.object_manifest_json)
+                    for row in session.scalars(select(SyncOutbox))
+                }
+            sync = IngestionSyncClient(
+                store.database,
+                store.data_dir,
+                self.server,
+                self.ingestion_secret,
+                http_client=http,
+            )
+            result = sync.sync(
+                run_id="original-run",
+                options=SyncOptions(
+                    missing_only=True,
+                    producer_version="original-producer",
+                    additional_sources=(
+                        PublicationSourceDescriptor(
+                            id="extra",
+                            name="Extra snapshot",
+                            allowedHosts=["extra.example.edu"],
+                        ),
+                    ),
+                ),
+            )
+            self.assertEqual((result["failed"], result["rejected"], len(posted)), (1, 2, 1))
+            with store.database.session_factory() as session:
+                before = session.get(SyncBatch, posted[0]["batchId"])
+                child_id = json.loads(before.response_json)["retryBatchId"]
+                child = session.get(SyncBatch, child_id)
+                self.assertEqual(
+                    (before.status, before.last_error, before.attempts),
+                    (
+                        "failed",
+                        "image_source_conflict",
+                        1,
+                    ),
+                )
+                self.assertEqual(
+                    before.payload_sha256, IngestionBatch.model_validate(posted[0]).payload_sha256()
+                )
+                self.assertEqual((child.status, child.attempts), ("pending", 0))
+                self.assertEqual(child.sources_json, before.sources_json)
+                self.assertEqual(child.run_id, before.run_id)
+                items = session.scalars(
+                    select(SyncBatchItem).where(SyncBatchItem.batch_id == before.id)
+                ).all()
+                self.assertEqual(len(items), 4)
+                for item in items:
+                    event_row = session.get(SyncOutbox, item.item_key)
+                    if item.canonical_url.endswith(("/1", "/3")):
+                        self.assertEqual(
+                            (item.status, event_row.status, event_row.batch_id),
+                            (
+                                "failed",
+                                "failed",
+                                before.id,
+                            ),
+                        )
+                    else:
+                        self.assertEqual(
+                            (item.status, event_row.status, event_row.batch_id),
+                            (
+                                "superseded",
+                                "batched",
+                                child_id,
+                            ),
+                        )
+                rows = {
+                    row.event_id: (row.payload_json, row.payload_sha256, row.object_manifest_json)
+                    for row in session.scalars(select(SyncOutbox))
+                }
+                self.assertEqual(rows, original_events)
+            # A fresh client has no in-memory partition or prior options.
+            sync = IngestionSyncClient(
+                store.database,
+                store.data_dir,
+                self.server,
+                self.ingestion_secret,
+                http_client=http,
+            )
+            second = sync.sync(run_id="later-run", options=SyncOptions(batch_size=1))
+            self.assertEqual((second["replayed"], second["created"], second["acked"]), (1, 0, 1))
+            expected = {
+                **posted[0],
+                "batchId": child_id,
+                "items": [
+                    item for item in posted[0]["items"] if image_key not in item["imageSources"]
+                ],
+            }
+            self.assertEqual(posted, [posted[0], expected])
+            self.assertEqual(expected["revisionPolicy"], "missingOnly")
+            self.assertEqual(sync.sync()["batches"], 0)
+
+    def test_image_conflict_does_not_split_unknown_complete_or_non_batch_failures(self) -> None:
+        image = "https://example.edu/images/shared.png"
+        image_key = hashlib.sha256(image.encode()).hexdigest()
+        stored = f"Image source {image_key} does not match its stored URL"
+        for declarations, status, reply, upload in (
+            ((False, False), 400, {"error": stored}, False),
+            ((True,), 400, {"error": stored}, False),
+            ((True, True), 400, {"error": stored}, False),
+            ((True, False), 409, {"error": stored}, False),
+            (
+                (True, False),
+                400,
+                {"error": f"Image source key does not match its URL: {image_key}"},
+                False,
+            ),
+            ((True, False), 400, {"error": stored, "extra": self.ingestion_secret}, False),
+            ((True, False), 400, {"error": stored}, True),
+        ):
+            with (
+                self.subTest(declarations=declarations, status=status, reply=reply, upload=upload),
+                TemporaryDirectory() as temp,
+                closing(self._store(Path(temp))) as store,
+            ):
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    if request.url.path.endswith("/batches"):
+                        if upload:
+                            return httpx.Response(200, json=self._batch_response(request))
+                        return httpx.Response(status, json=reply)
+                    self.assertTrue(upload)
+                    if request.url.path.endswith("/objects/plan"):
+                        return httpx.Response(200, json=self._plan_response(request, upload=True))
+                    self.assertEqual(request.method, "PUT")
+                    return httpx.Response(status, json=reply)
+
+                for number, has_image in enumerate(declarations):
+                    article = self._article(number)
+                    if has_image:
+                        article.images = [ImageRef(url=image)]
+                    store.enqueue_article_for_sync(article)
+                with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+                    sync = IngestionSyncClient(
+                        store.database,
+                        store.data_dir,
+                        self.server,
+                        self.ingestion_secret,
+                        http_client=http,
+                    )
+                    result = sync.sync()
+                self.assertEqual((result["failed"], result["rejected"]), (1, 0))
+                with store.database.session_factory() as session:
+                    (only,) = session.scalars(select(SyncBatch)).all()
+                    self.assertEqual((only.status, only.last_error), ("failed", f"http_{status}"))
+                    self.assertNotIn(self.ingestion_secret, only.response_json)
+                    for row in session.scalars(select(SyncOutbox)):
+                        self.assertEqual((row.status, row.batch_id), ("failed", only.id))
+
+    def test_image_conflict_rolls_back_a_split_that_fails_after_flush(self) -> None:
+        image = "https://example.edu/images/shared.png"
+        with TemporaryDirectory() as temp, closing(self._store(Path(temp))) as store:
+            bad = self._article(1)
+            bad.images = [ImageRef(url=image)]
+            store.enqueue_article_for_sync(bad)
+            store.enqueue_article_for_sync(self._article(2))
+            outbox = IngestionOutbox(store.database)
+            original = outbox.build_batch(
+                run_id="original-run",
+                batch_id="original-batch",
+                producer_version="crawler",
+                observed_at="2026-08-20",
+            )
+            outbox.mark_batch(original.batch_id, status="uploading")
+
+            def fail_child_commit(session, _context):
+                if any(
+                    isinstance(row, SyncBatch) and row.id != original.batch_id
+                    for row in session.new
+                ):
+                    raise RuntimeError("simulated child insert failure")
+
+            with self.assertRaisesRegex(RuntimeError, "simulated child insert failure"):
+                event.listen(store.database.session_factory, "after_flush", fail_child_commit)
+                try:
+                    outbox.isolate_image_source_conflict(
+                        original, hashlib.sha256(image.encode()).hexdigest()
+                    )
+                finally:
+                    event.remove(store.database.session_factory, "after_flush", fail_child_commit)
+
+            with store.database.session_factory() as session:
+                (existing,) = session.scalars(select(SyncBatch)).all()
+                self.assertEqual((existing.id, existing.status), (original.batch_id, "uploading"))
+                self.assertIsNone(existing.response_json)
+                for row in session.scalars(select(SyncOutbox)):
+                    self.assertEqual((row.status, row.batch_id), ("uploading", original.batch_id))
+                for item in session.scalars(select(SyncBatchItem)):
+                    self.assertEqual((item.status, item.batch_id), ("uploading", original.batch_id))
+
     def test_large_batch_checks_existing_objects_at_protocol_limit(self) -> None:
         plan_requests: list[dict] = []
 

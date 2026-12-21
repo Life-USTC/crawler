@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -63,6 +64,9 @@ MAX_OBJECT_CONCURRENCY = 64
 DEFAULT_BATCH_CONCURRENCY = 1
 MAX_BATCH_CONCURRENCY = 16
 DEFAULT_HTTP_TIMEOUT = 60.0
+_STORED_IMAGE_SOURCE_CONFLICT = re.compile(
+    r"Image source ([0-9a-f]{64}) does not match its stored URL"
+)
 SAFE_SERVER_ERROR_CODES = frozenset(
     {
         "bad_request",
@@ -123,6 +127,14 @@ class SyncProtocolError(SyncPermanentError):
     """A strict response did not match the expected server contract."""
 
 
+class StoredImageSourceConflictError(SyncPermanentError):
+    """The atomic batch POST rejected an image source stored under a different URL."""
+
+    def __init__(self, image_key: str, detail: str | None) -> None:
+        self.image_key = image_key
+        super().__init__("http_400", detail)
+
+
 class ImmutableObjectChangedError(SyncPermanentError):
     """A local spool file no longer matches its persisted manifest."""
 
@@ -155,7 +167,7 @@ class SyncOptions:
 
 @dataclass(frozen=True, slots=True)
 class DeliveryResult:
-    """Durable result of one server-accepted batch."""
+    """Durable result of processing one batch."""
 
     status: str
     accepted: int
@@ -554,6 +566,10 @@ class IngestionSyncClient:
             )
             return DeliveryResult(status, len(accepted_identities), len(rejected_identities))
         except SyncPermanentError as exc:
+            if isinstance(exc, StoredImageSourceConflictError) and (
+                rejected := self.outbox.isolate_image_source_conflict(batch, exc.image_key)
+            ):
+                return DeliveryResult("failed", 0, rejected)
             self.outbox.mark_batch(batch.batch_id, status="failed")
             self.outbox.mark_batch_error(batch.batch_id, exc.code, detail=exc.detail or "")
             raise
@@ -618,6 +634,20 @@ class IngestionSyncClient:
             },
             content=batch.payload_bytes(),
         )
+        if response.status_code == 400:
+            try:
+                value = response.json()
+            except ValueError:
+                value = None
+            if (
+                isinstance(value, dict)
+                and value.keys() == {"error"}
+                and isinstance(value["error"], str)
+                and (match := _STORED_IMAGE_SOURCE_CONFLICT.fullmatch(value["error"]))
+            ):
+                raise StoredImageSourceConflictError(
+                    match[1], _error_detail(response, secret=self._ingestion_secret)
+                )
         self._require_success(response)
         try:
             parsed = IngestionBatchResponse.model_validate(response.json())

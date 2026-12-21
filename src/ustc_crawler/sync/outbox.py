@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import tempfile
+import uuid
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import date, datetime
@@ -61,28 +62,23 @@ RELEASABLE_ITEM_STATUSES = frozenset({"pending", "uploading", "failed"})
 RELEASABLE_OUTBOX_STATUSES = frozenset({"pending", "batched", "uploading", "failed"})
 
 
-def _release_batch_events(
+def _unfinished_batch_events(
     session: Session,
-    batch: SyncBatch,
-    *,
-    error: str,
+    batch_id: str,
 ) -> tuple[list[SyncBatchItem], list[SyncOutbox]]:
-    """Supersede a batch and return its events to the pending outbox.
-
-    The batch and item rows stay as an immutable audit record; only events
-    whose membership and unfinished statuses validate exactly are released.
-    """
-
+    """Read and validate membership in the original event claim order."""
     batch_items = list(
         session.scalars(
             select(SyncBatchItem)
-            .where(SyncBatchItem.batch_id == batch.id)
+            .where(SyncBatchItem.batch_id == batch_id)
             .order_by(SyncBatchItem.item_key)
         ).all()
     )
     outbox_rows = list(
         session.scalars(
-            select(SyncOutbox).where(SyncOutbox.batch_id == batch.id).order_by(SyncOutbox.event_id)
+            select(SyncOutbox)
+            .where(SyncOutbox.batch_id == batch_id)
+            .order_by(SyncOutbox.created_at.desc(), SyncOutbox.event_id)
         ).all()
     )
     if {item.item_key for item in batch_items} != {row.event_id for row in outbox_rows}:
@@ -91,7 +87,17 @@ def _release_batch_events(
         raise ValueError("batch contains completed or rejected items")
     if any(row.status not in RELEASABLE_OUTBOX_STATUSES for row in outbox_rows):
         raise ValueError("batch contains completed outbox events")
+    return batch_items, outbox_rows
 
+
+def _release_batch_events(
+    session: Session,
+    batch: SyncBatch,
+    *,
+    error: str,
+) -> tuple[list[SyncBatchItem], list[SyncOutbox]]:
+    """Supersede a batch and return its unfinished events to the pending outbox."""
+    batch_items, outbox_rows = _unfinished_batch_events(session, batch.id)
     now = datetime.now().astimezone().isoformat(timespec="seconds")
     batch.status = "superseded"
     batch.next_attempt_at = None
@@ -675,6 +681,20 @@ class IngestionOutbox:
             for value in json.loads(row.sources_json)
         ]
 
+    def _rebuild_batch(self, batch: SyncBatch, rows: list[SyncOutbox]) -> IngestionBatch:
+        rebuilt = build_ingestion_batch(
+            [self._publication(row) for row in rows],
+            sources=self._stored_batch_sources(batch),
+            client_run_id=batch.client_run_id,
+            batch_id=batch.id,
+            observed_at=batch.observed_at,
+            producer_version=batch.producer_version,
+            missing_only=batch.revision_policy == "missingOnly",
+        )
+        if rebuilt.payload_sha256() != batch.payload_sha256:
+            raise ValueError(f"immutable batch payload changed: {batch.id}")
+        return rebuilt
+
     def pending_batches(self) -> list[SyncBatch]:
         """Return batches that need delivery, oldest first."""
 
@@ -847,6 +867,97 @@ class IngestionOutbox:
                 row.last_error = error_code
                 row.updated_at = now
 
+    def isolate_image_source_conflict(self, batch: IngestionBatch, image_key: str) -> int:
+        """Keep the failed batch for audit and persist its unaffected subset for replay."""
+        affected = [
+            isinstance(item, IngestionPublication) and image_key in item.image_sources
+            for item in batch.items
+        ]
+        if not any(affected) or all(affected):
+            return 0
+
+        with transaction(self.database) as session:
+            original = session.get(SyncBatch, batch.batch_id)
+            if original is None or original.status != "uploading":
+                raise ValueError("image source conflict requires an in-flight batch")
+            members, rows = _unfinished_batch_events(session, original.id)
+            if any(member.status != "uploading" for member in members) or any(
+                row.status != "uploading" for row in rows
+            ):
+                raise ValueError("image source conflict requires in-flight batch items")
+            if self._rebuild_batch(original, rows) != batch:
+                raise ValueError("image source conflict does not match the immutable batch")
+            by_key = {item.item_key: item for item in members}
+            for row, item in zip(rows, batch.items, strict=True):
+                prior = by_key[row.event_id]
+                if (prior.source_id, prior.canonical_url, prior.revision_hash) != (
+                    item.source_id,
+                    item.canonical_url,
+                    item.revision_hash,
+                ):
+                    raise ValueError("batch item and outbox identity mismatch")
+
+            child_id = uuid.uuid4().hex
+            child = batch.model_copy(
+                update={
+                    "batch_id": child_id,
+                    "items": [
+                        item
+                        for item, conflict in zip(batch.items, affected, strict=True)
+                        if not conflict
+                    ],
+                }
+            )
+            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            session.add(
+                SyncBatch(
+                    id=child_id,
+                    run_id=original.run_id,
+                    client_run_id=original.client_run_id,
+                    sources_json=original.sources_json,
+                    observed_at=original.observed_at,
+                    payload_sha256=child.payload_sha256(),
+                    protocol_version=original.protocol_version,
+                    revision_policy=original.revision_policy,
+                    producer_version=original.producer_version,
+                    status="pending",
+                    attempts=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            original.status = "failed"
+            original.last_error = "image_source_conflict"
+            original.attempts += 1
+            original.updated_at = now
+            original.response_json = canonical_json(
+                {"error": original.last_error, "retryBatchId": child_id}
+            )
+            for row, conflict in zip(rows, affected, strict=True):
+                prior = by_key[row.event_id]
+                row.updated_at = now
+                if conflict:
+                    prior.status = row.status = "failed"
+                    prior.error = row.last_error = "image_source_conflict"
+                else:
+                    prior.status = "superseded"
+                    row.batch_id = child_id
+                    row.status = "batched"
+                    row.last_error = row.response_json = row.next_attempt_at = row.locked_until = (
+                        None
+                    )
+                    session.add(
+                        SyncBatchItem(
+                            batch_id=child_id,
+                            item_key=row.event_id,
+                            source_id=prior.source_id,
+                            canonical_url=prior.canonical_url,
+                            revision_hash=prior.revision_hash,
+                            status="pending",
+                        )
+                    )
+            return sum(affected)
+
     @staticmethod
     def _coalesce_pending_events(session: Session) -> int:
         """Supersede all but the newest pending event for each entity.
@@ -921,23 +1032,14 @@ class IngestionOutbox:
                 # Rebuild must use the exact claim-time ordering (fresh-first):
                 # the persisted payload hash covers the item sequence, so a
                 # different order would fail the immutability check below.
-                rows = session.scalars(
-                    select(SyncOutbox)
-                    .where(SyncOutbox.batch_id == batch_id)
-                    .order_by(SyncOutbox.created_at.desc(), SyncOutbox.event_id)
-                ).all()
-                batch = build_ingestion_batch(
-                    [self._publication(row) for row in rows],
-                    sources=self._stored_batch_sources(existing),
-                    client_run_id=existing.client_run_id,
-                    batch_id=existing.id,
-                    observed_at=existing.observed_at,
-                    producer_version=existing.producer_version,
-                    missing_only=existing.revision_policy == "missingOnly",
+                rows = list(
+                    session.scalars(
+                        select(SyncOutbox)
+                        .where(SyncOutbox.batch_id == batch_id)
+                        .order_by(SyncOutbox.created_at.desc(), SyncOutbox.event_id)
+                    ).all()
                 )
-                if batch.payload_sha256() != existing.payload_sha256:
-                    raise ValueError(f"immutable batch payload changed: {batch_id}")
-                return batch
+                return self._rebuild_batch(existing, rows)
 
             def assemble(
                 items: list[PublicationItem], descriptors: list[PublicationSourceDescriptor]
