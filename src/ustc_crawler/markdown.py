@@ -1198,6 +1198,175 @@ def _strip_noise(soup: BeautifulSoup, strip_selectors: tuple[str, ...]) -> None:
                 parent.decompose()
 
 
+_TABLE_LAYOUT_WRAPPERS = {
+    "b",
+    "br",
+    "center",
+    "div",
+    "em",
+    "font",
+    "i",
+    "o:p",
+    "p",
+    "span",
+    "strong",
+    "sub",
+    "sup",
+    "table",
+    "u",
+}
+_PLAIN_TABLE_TAGS = _TABLE_LAYOUT_WRAPPERS | {
+    "col",
+    "colgroup",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "tr",
+}
+
+
+def _contains_only_tables(node: Tag) -> bool:
+    """Return whether a wrapper contains only whitespace and tables."""
+    found_table = False
+    stack = [node]
+    while stack:
+        parent = stack.pop()
+        for child in parent.contents:
+            if isinstance(child, Comment):
+                continue
+            if isinstance(child, NavigableString):
+                if child.strip():
+                    return False
+                continue
+            if not isinstance(child, Tag):
+                return False
+            if child.name == "table":
+                found_table = True
+                continue
+            if child.name not in _TABLE_LAYOUT_WRAPPERS:
+                return False
+            stack.append(child)
+
+    return found_table
+
+
+def _rectangular_table_rows(table: Tag) -> list[list[Tag]]:
+    """An inferred GFM header must never truncate a wider body row."""
+    rows = [row.find_all(["td", "th"], recursive=False) for row in table.find_all("tr")]
+    if not rows or len(rows[0]) < 2 or any(len(row) != len(rows[0]) for row in rows):
+        return []
+    if any(
+        cell.get("colspan", "1") != "1" or cell.get("rowspan", "1") != "1"
+        for row in rows
+        for cell in row
+    ):
+        return []
+    return rows
+
+
+def _has_safe_isolated_table_context(cell: Tag, tables: list[Tag]) -> bool:
+    for table in tables:
+        if table.find_parent(["a", *_VERBATIM_TAGS]):
+            return False
+    table_descendants: set[int] = set()
+    for table in tables:
+        table_descendants.add(id(table))
+        table_descendants.update(id(node) for node in table.find_all(True))
+    return not any(
+        node.name not in _TABLE_LAYOUT_WRAPPERS and id(node) not in table_descendants
+        for node in cell.find_all(True)
+    )
+
+
+def _is_plain_table_emphasis(node: Tag) -> bool:
+    if not node.attrs:
+        return True
+    if set(node.attrs) != {"style"}:
+        return False
+    properties = {
+        declaration.split(":", 1)[0].strip().lower()
+        for declaration in node.get("style", "").split(";")
+        if ":" in declaration
+    }
+    return bool(properties) and properties <= {"font-weight", "mso-bidi-font-weight"}
+
+
+def _repair_wrapped_article_tables(soup: BeautifulSoup) -> None:
+    """Expose only isolated article tables hidden by non-table wrappers."""
+    tables = list(soup.find_all("table"))
+    processed_cells: set[int] = set()
+    for table in tables:
+        if table.find_parent("table"):
+            continue
+        cell = table.find_parent("td")
+        if cell is None or cell.find_parent("table") or id(cell) in processed_cells:
+            continue
+        contained_tables = cell.find_all("table")
+        if (
+            not contained_tables
+            or any(child.find_parent("table") for child in contained_tables)
+            or any(len(_rectangular_table_rows(child)) < 2 for child in contained_tables)
+            or not _has_safe_isolated_table_context(cell, contained_tables)
+        ):
+            continue
+        processed_cells.add(id(cell))
+        # Keep attributes such as align on a block wrapper while removing the
+        # table-cell context that makes markdownify flatten its child tables.
+        cell.name = "div"
+        for child in contained_tables:
+            first_row = child.find("tr")
+            first_cell = first_row.find(["td", "th"], recursive=False) if first_row else None
+            if first_cell is not None and _could_be_title_row(first_cell):
+                for header_cell in first_row.find_all(["td", "th"], recursive=False):
+                    for emphasis in list(header_cell.find_all(_BOLD_TAGS)):
+                        if not emphasis.attrs:
+                            emphasis.unwrap()
+                    header_cell.name = "th"
+
+    for table in tables:
+        wrapper = table.find_parent(_BOLD_TAGS)
+        if (
+            wrapper is None
+            or not _is_plain_table_emphasis(wrapper)
+            or wrapper.find_parent(_BOLD_TAGS)
+            or table.find_parent(["table", "td", "th", "a", *_VERBATIM_TAGS])
+            or wrapper.find_all("table") != [table]
+            or not _contains_only_tables(wrapper)
+            or any(node.name not in _PLAIN_TABLE_TAGS for node in table.find_all(True))
+        ):
+            continue
+        row_cells = _rectangular_table_rows(table)
+        if (
+            not row_cells
+            or any(cell.name != "td" for cells in row_cells for cell in cells)
+            or any(
+                emphasis.attrs
+                for cells in row_cells
+                for cell in cells
+                for emphasis in cell.find_all(_BOLD_TAGS)
+            )
+        ):
+            continue
+        # GFM table headers preserve the wrapper's emphasis and keep the
+        # standalone table separate from an adjacent data table. The outer
+        # emphasis already covered every cell, so consolidate it into one
+        # pair per body cell instead of nesting authored emphasis.
+        for row_index, cells in enumerate(row_cells):
+            for cell in cells:
+                for emphasis in list(cell.find_all(_BOLD_TAGS)):
+                    emphasis.unwrap()
+                if row_index == 0:
+                    cell.name = "th"
+                else:
+                    bold = soup.new_tag("strong")
+                    for child in list(cell.contents):
+                        bold.append(child.extract())
+                    cell.append(bold)
+        wrapper.unwrap()
+
+
 def _flatten_news_layout(table: Tag) -> None:
     """Unwrap a prose cell, optionally followed by a single blank spacer row."""
     if table.find(["table", "caption", "th", "thead", "tfoot", "colgroup"]):
@@ -1368,6 +1537,7 @@ def html_to_markdown(
         _separate_nested_links(soup, base_url)
         if image_sources:
             _prepare_image_tables(soup)
+    _repair_wrapped_article_tables(soup)
     _join_adjacent_bold(soup)
     md = _ArticleConverter(
         heading_style="ATX", bullets="-", image_sources=image_sources or {}
