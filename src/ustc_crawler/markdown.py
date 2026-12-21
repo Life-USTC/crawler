@@ -8,7 +8,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping
 from string import punctuation
 from unicodedata import category
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from markdownify import MarkdownConverter
@@ -655,6 +655,57 @@ def _replace_videos(soup: BeautifulSoup, base_url: str) -> None:
         target = target or raw
         anchor = soup.new_tag("a", href=target)
         anchor.string = _media_label(node, "视频")
+        node.replace_with(anchor)
+
+
+def embedded_media(root: Tag, base_url: str) -> Iterator[tuple[Tag, str]]:
+    """Find the direct MP3/MP4 behind a visible plug-in, ignoring its settings."""
+    protected = _VERBATIM_TAGS | {
+        "a",
+        "aside",
+        "audio",
+        "footer",
+        "header",
+        "iframe",
+        "nav",
+        "noscript",
+        "object",
+        "source",
+        "template",
+        "video",
+    }
+    for node in root.find_all("embed", src=True):
+        if node.has_attr("style") or node.find_parent(protected):
+            continue
+        if any(is_hidden(parent) for parent in (node, *node.parents)):
+            continue
+
+        raw = str(node["src"]).strip()
+        target = normalize_url(raw, base_url)
+        if not target or raw.startswith(("#", "?")) or re.search(r"[\\<>\x00-\x1f]", raw):
+            continue
+        # Use the same URL as document discovery. Do not turn credentials,
+        # local network addresses, or player pages into download links.
+        parts = urlsplit(target)
+        host = parts.hostname or ""
+        if (
+            "@" in urlsplit(raw).netloc
+            or not re.fullmatch(r"(?:[\w-]+\.)+[a-z]{2,}", host, re.ASCII)
+            or host.endswith((".localhost", ".local", ".internal", ".lan"))
+        ):
+            continue
+        if parts.path.lower().endswith((".mp3", ".mp4")):
+            yield node, target
+
+
+def _replace_embedded_media(soup: BeautifulSoup, base_url: str) -> None:
+    # Keep playback fragments in the reader, separate from document lookup keys.
+    for node, target in embedded_media(soup, base_url):
+        href = target.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+        if fragment := urlsplit(str(node["src"]).strip()).fragment:
+            href += "#" + quote(fragment, safe="=,:&%")
+        anchor = soup.new_tag("a", href=href)
+        anchor.string = "音频" if urlsplit(target).path.lower().endswith(".mp3") else "视频"
         node.replace_with(anchor)
 
 
@@ -1537,6 +1588,7 @@ def html_to_markdown(
         _separate_nested_links(soup, base_url)
         if image_sources:
             _prepare_image_tables(soup)
+    _replace_embedded_media(soup, base_url)
     _repair_wrapped_article_tables(soup)
     _join_adjacent_bold(soup)
     md = _ArticleConverter(

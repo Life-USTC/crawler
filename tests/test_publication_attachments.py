@@ -389,14 +389,33 @@ def test_vsb_named_download_can_be_a_file_or_a_verification_page(make_store, mak
     assert asset.sha256 == hashlib.sha256(b"%PDF-calendar").hexdigest()
 
 
-def test_vsb_video_link_survives_an_attachment_refresh(make_store, make_source_config):
+@pytest.mark.parametrize(
+    "wrapper",
+    ["<div hidden>{}</div>", '<a href="/article">{}</a>', "<aside>{}</aside>", "<pre>{}</pre>"],
+)
+def test_inactive_embeds_cannot_create_a_publication_or_schedule_a_download(wrapper):
+    embed = wrapper.format('<embed src="/__local/visit.mp4?e=.mp4">')
+    html = f"""<html><head><title>校友返校活动</title></head><body>
+        <div class="v_news_content">{embed}</div></body></html>"""
+    page = extract_page(URL, html, "text/html", "news")
+    assert ROOT + "__local/visit.mp4?e=.mp4" not in page.links
+    assert page.article is None
+
+
+@pytest.mark.parametrize(
+    "player",
+    [
+        '<script name="_videourl" vurl="/__local/visit.mp4?e=.mp4">showVsbVideo()</script>',
+        '<embed class="edui-faked-video" type="application/x-shockwave-flash" '
+        'src="/__local/visit.mp4?e=.mp4">',
+    ],
+)
+def test_vsb_video_link_survives_an_attachment_refresh(make_store, make_source_config, player):
     source = make_source_config(seed_urls=[])
     store = make_store(source)
     video = ROOT + "__local/visit.mp4?e=.mp4"
-    html = """<html><head><title>校友返校活动</title></head><body>
-        <div class="v_news_content"><p>
-        <script name="_videourl" vurl="/__local/visit.mp4?e=.mp4">showVsbVideo()</script>
-        </p></div></body></html>"""
+    html = f"""<html><head><title>校友返校活动</title></head><body>
+        <div class="v_news_content"><p>{player}</p></div></body></html>"""
     page = extract_page(URL, html, "text/html", source.id)
     links = article_document_urls(page.article, set(page.links))
     assert links == {video}
