@@ -335,6 +335,57 @@ def test_vsb_video_link_survives_an_attachment_refresh(make_store, make_source_c
     assert _resume(store, source)["attachment_updates"] == 0
 
 
+@pytest.mark.parametrize(
+    ("url", "body", "label"),
+    [
+        (
+            "https://xcb.ustc.edu.cn/info/1041/20807.htm",
+            """<div class="v_news_content"><p><script>var vsb_pdf_image_data = [];
+            showVsbpdfIframe("/issue.pdf","100%","600","0","border:1px solid #DDDDDD",
+                vsb_pdf_image_data);</script></p></div>""",
+            "附件",
+        ),
+        (
+            "https://iat.ustc.edu.cn/x195/7868.jhtml",
+            """<div class="News-detail-con"><p class="News-detail-title">季度简报</p>
+            <div class="news-detail-news-con" id="newsContent"></div>
+            <div class="appendices"><div class="appendices-fl">
+                <a href="/issue.pdf"><span class="appendices-span">&gt;第一季度简报.pdf</span></a>
+            </div></div></div>""",
+            "第一季度简报.pdf",
+        ),
+    ],
+)
+def test_pdf_only_article_survives_an_attachment_refresh(
+    make_store, make_source_config, url, body, label
+):
+    host = url.split("/")[2]
+    source = make_source_config(seed_urls=[], allowed_hosts=[host])
+    store = make_store(source)
+    pdf = f"https://{host}/issue.pdf"
+    html = f"""<html><head><title>季度简报</title></head><body>{body}
+        <footer><a href="/other.pdf">其他资料</a></footer></body></html>"""
+    page = extract_page(url, html, "text/html", source.id)
+    assert page.article and not page.article.images
+    assert page.article.body_markdown == f"[{label}]({pdf})"
+    links = article_document_urls(page.article, set(page.links), page_html=html)
+    assert links == {pdf}
+    store.save_article_and_enqueue_for_sync(page.article, document_urls=links)
+    first = _batch(store, "initial").items[0]
+    assert [obj.kind for obj in first.objects] == ["body_html", "body_markdown"]
+    IngestionOutbox(store.database).mark_batch("initial", status="acked")
+    data = b"%PDF-1.4\nquarterly report"
+    store.save_asset(
+        url=pdf, source_url=url, body=data, mime_type="application/pdf", refresh_publications=True
+    )
+    assert _resume(store, source)["attachment_updates"] == 1
+    updated = _batch(store, "updated").items[0]
+    assert updated.objects[:2] == first.objects
+    (asset,) = updated.objects[2:]
+    assert asset.source_url == pdf and asset.sha256 == hashlib.sha256(data).hexdigest()
+    assert _resume(store, source)["attachment_updates"] == 0
+
+
 def test_late_document_keeps_registered_preview_after_restart(make_store, make_source_config):
     source = make_source_config(seed_urls=[])
     store = make_store(source)

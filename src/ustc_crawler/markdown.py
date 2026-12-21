@@ -6,11 +6,12 @@ import hashlib
 import html as html_module
 import re
 from collections.abc import Mapping
+from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 from markdownify import MarkdownConverter
 
-from .canonicalize import normalize_url
+from .canonicalize import normalize_url, same_origin
 
 # Site-chrome blocks that leak into extracted body HTML across the VSB/Joomla
 # CMS family: share buttons, visit counters, metadata bars, pagers, and
@@ -58,6 +59,13 @@ _COUNTER_LINE = re.compile(r"^[\s\d|｜:：/.\-]*(查看|访问次数|分享至)
 
 _VSB_PDF_IMAGE = re.compile(
     r"[\"']([^\"']+\.(?:jpe?g|png|gif|webp)(?:\?[^\"']*)?)[\"']", re.IGNORECASE
+)
+# Some viewers have only the original PDF. Accept the literal viewer call,
+# never expressions, commented examples or other URLs from the script.
+_VSB_PDF_ONLY = re.compile(
+    r"\s*var\s+vsb_pdf_image_data\s*=\s*\[\s*\]\s*;\s*showVsbpdfIframe\s*\(\s*"
+    r"""(["'])(?P<url>[^"'\\\s<>@]+)\1"""
+    r"""(?:\s*,\s*(?:"[^"\\]*"|'[^'\\]*'))*\s*,\s*vsb_pdf_image_data\s*\)\s*;?\s*"""
 )
 
 IMAGE_PROXY_PREFIX = "/api/publications/images/"
@@ -178,18 +186,32 @@ def _replace_videos(soup: BeautifulSoup, base_url: str) -> None:
         node.replace_with(anchor)
 
 
-def _inline_pdf_viewer_images(soup: BeautifulSoup, base_url: str) -> None:
-    """Expand ``vsb_pdf_image_data`` viewer scripts into plain <img> tags.
-
-    VSB renders PDF scans through JavaScript; without this the article body
-    converts to nothing at all.
-    """
+def _inline_pdf_viewers(soup: BeautifulSoup, base_url: str) -> None:
+    """Keep VSB's scan images or link a PDF-only viewer at its original position."""
     for script in soup.find_all("script"):
         value = script.string or script.get_text()
         if "vsb_pdf_image_data" not in value:
             continue
         urls = _VSB_PDF_IMAGE.findall(value)
         if not urls:
+            match = _VSB_PDF_ONLY.fullmatch(value)
+            if (
+                not match
+                or script.find_parent("a")
+                or not (
+                    script.find_parent(class_="v_news_content")
+                    or script.find_parent(id="vsb_content")
+                )
+            ):
+                continue
+            target = normalize_url(match["url"], base_url)
+            if not target or not same_origin(target, normalize_url(base_url)):
+                continue
+            if not urlsplit(target).path.lower().endswith(".pdf"):
+                continue
+            link = soup.new_tag("a", href=target)
+            link.string = "附件"
+            script.replace_with(link)
             continue
         container = soup.new_tag("p")
         for raw in urls:
@@ -430,7 +452,7 @@ def _prepare_soup(
     strip_selectors: tuple[str, ...],
 ) -> BeautifulSoup:
     soup = BeautifulSoup(_restore_escaped_tags(html), "html.parser")
-    _inline_pdf_viewer_images(soup, base_url)
+    _inline_pdf_viewers(soup, base_url)
     for node in soup.find_all(["script", "style", "noscript"]):
         node.decompose()
     _strip_forms(soup)
