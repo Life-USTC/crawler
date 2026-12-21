@@ -239,6 +239,55 @@ def _strip_wcm_image_attribute_residue(soup: BeautifulSoup) -> None:
                 node.extract()
 
 
+# A single escaped tag is normally a literal example. Legacy WCM exports
+# sometimes omit the closing ">" and repeat the upload path in OLDsrc. Stop
+# there so a caption pasted right after the quote remains ordinary text.
+_WCM_FRAGMENT = re.compile(
+    r"""<img(?=\s)(?![^<>]*>)[^<>]{1,2048}?\soldsrc\s*=\s*"""
+    r"""(?:"[^"<>]{1,512}"|'[^'<>]{1,512}'|[^\s'"<>]{1,512}(?![^\s<>]))"""
+    r"""(?:\s+_fcksavedurl=https?://[^\s<>]+\s+p=\s*$)?""",
+    re.IGNORECASE,
+)
+_WCM_UPLOAD = re.compile(
+    r"/_upload/article/images/(?:[\w-]+/)+[\w.-]+\.(?:jpe?g|png|gif|bmp)", re.IGNORECASE
+)
+
+
+def _restore_wcm_images(soup: BeautifulSoup) -> None:
+    for node in soup.find_all(string=_WCM_FRAGMENT):
+        if type(node) is not NavigableString or node.find_parent(
+            ["code", "pre", "script", "style", "textarea", "samp", "kbd"]
+        ):
+            continue
+        text = str(node)
+        start = 0
+        for match in _WCM_FRAGMENT.finditer(text):
+            fragment = BeautifulSoup(match[0] + ">", "html.parser")
+            image = fragment.find("img")
+            if not image:
+                continue
+            source = str(image.get("src") or "")
+            path = str(image.get("oldsrc") or "")
+            if not _WCM_UPLOAD.fullmatch(path):
+                continue
+            # Some migrated articles include a different campus host on src.
+            # Use it only with the same upload path and a normal campus URL.
+            if source != path and not re.fullmatch(
+                r"(?i:https?://(?:[a-z0-9-]+\.)+ustc\.edu\.cn)" + re.escape(path), source
+            ):
+                continue
+            # Rebuild just the image, never arbitrary attributes or siblings.
+            if match.start() > start:
+                node.insert_before(NavigableString(text[start : match.start()]))
+            attrs = {k: image[k] for k in ("src", "alt", "title") if k in image.attrs}
+            node.insert_before(soup.new_tag("img", attrs=attrs))
+            start = match.end()
+        if start:
+            if text[start:]:
+                node.insert_before(NavigableString(text[start:]))
+            node.extract()
+
+
 def _media_label(node, fallback: str) -> str:
     match = _SUDYFILE_TITLE.search(str(node.get("sudyfile-attr") or ""))
     title = match.group(1).strip() if match else ""
@@ -775,6 +824,8 @@ def _prepare_soup(
     soup = BeautifulSoup(_restore_escaped_tags(html), "html.parser")
     if re.search(r"(?i)(?:_fcksavedurl|oldsrc)\s*=", html):
         _strip_wcm_image_attribute_residue(soup)
+    if "&lt;" in html and "oldsrc" in html.lower():
+        _restore_wcm_images(soup)
     _inline_pdf_viewers(soup, base_url)
     for node in soup.find_all(["script", "style", "noscript"]):
         node.decompose()
