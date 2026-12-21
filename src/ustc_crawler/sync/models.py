@@ -23,7 +23,11 @@ from pydantic import (
 
 from ..markdown import IMAGE_PROXY_PREFIX, image_source_hash
 from ..models import ArticleDocument, SourceConfig, sanitize_json_value, sanitize_text
-from ..publication import CLASSIFIER_VERSION, PublicationType, classify_publication
+from ..publication import (
+    PublicationType,
+    classifier_version_for_type,
+    classify_publication,
+)
 
 INGESTION_PROTOCOL_VERSION = "1"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -584,7 +588,7 @@ def _normalized_publication_values(
     article: ArticleDocument,
     *,
     publication_type: PublicationType | None,
-    classifier_version: str,
+    classifier_version: str | None,
     objects: list[ObjectManifest] | tuple[ObjectManifest, ...],
 ) -> dict[str, Any]:
     """Return one normalized representation shared by hashing and the wire model."""
@@ -611,12 +615,22 @@ def _normalized_publication_values(
     if not isinstance(attribution, dict):
         attribution = {}
     _validate_markdown_image_sources(article.body_markdown, image_sources)
-    kind = publication_type or classify_publication(
-        url=canonical_url,
-        source_id=source_id,
-        title=title,
-        category=category or "",
-        source_page_url=source_page_url,
+    kind = (
+        publication_type
+        if publication_type is not None
+        else classify_publication(
+            url=canonical_url,
+            source_id=source_id,
+            title=title,
+            category=category or "",
+            source_page_url=source_page_url,
+        )
+    )
+    version = classifier_version_for_type(
+        kind,
+        previous_type=article.publication_type,
+        previous_version=article.classifier_version,
+        classifier_version=classifier_version,
     )
     return {
         "sourceId": source_id,
@@ -646,7 +660,7 @@ def _normalized_publication_values(
             article.extraction_method,
             MAX_PUBLICATION_EXTRACTION_METHOD_LENGTH,
         ),
-        "classifierVersion": _bounded_optional_text(classifier_version, 200),
+        "classifierVersion": _bounded_optional_text(version, 200),
         "publicationType": kind,
         "rawMetadata": _json_value(article.raw_metadata),
         "imageSources": image_sources,
@@ -685,7 +699,7 @@ def revision_hash_for_article(
     article: ArticleDocument,
     *,
     publication_type: PublicationType | None = None,
-    classifier_version: str = CLASSIFIER_VERSION,
+    classifier_version: str | None = None,
     objects: list[ObjectManifest] | tuple[ObjectManifest, ...] = (),
 ) -> str:
     """Hash every semantic field and content-addressed object reference.
@@ -708,7 +722,7 @@ def build_publication(
     *,
     objects: list[ObjectManifest] | tuple[ObjectManifest, ...] = (),
     publication_type: PublicationType | None = None,
-    classifier_version: str = CLASSIFIER_VERSION,
+    classifier_version: str | None = None,
     observed_at: str | date | datetime | None = None,
 ) -> IngestionPublication:
     values = _normalized_publication_values(

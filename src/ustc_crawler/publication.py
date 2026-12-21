@@ -10,7 +10,18 @@ from __future__ import annotations
 from typing import Literal
 
 PublicationType = Literal["news", "notice", "other"]
-CLASSIFIER_VERSION = "publication-v3"
+CLASSIFIER_VERSION = "publication-v4"
+
+_NOTICE_TITLE_PREFIXES = (
+    "【通知】",
+    "[通知]",
+    "［通知］",
+    "（通知）",
+    "(通知)",
+    "〔通知〕",
+    "「通知」",
+    "『通知』",
+)
 
 
 def _news_reportage_title(title: str) -> bool:
@@ -29,6 +40,13 @@ def _notice_signal(*values: str) -> bool:
         or "gonggao" in value
         or "tongzhi" in value
     )
+
+
+def _has_explicit_notice_title_prefix(title: str) -> bool:
+    """Recognize only paired, explicit notice labels at the title start."""
+
+    value = title.lstrip(" \t\r\n\v\f")
+    return any(value.startswith(prefix) for prefix in _NOTICE_TITLE_PREFIXES)
 
 
 def classify_publication(
@@ -68,6 +86,13 @@ def classify_publication(
         )
     ):
         return "other"
+    if (
+        _has_explicit_notice_title_prefix(title_value)
+        and "通知书" not in title_value
+        and not _news_reportage_title(title_value)
+        and page_kind not in {"course_resource", "document", "asset", "unknown"}
+    ):
+        return "notice"
     if _notice_signal(
         combined_url,
         # University CMS section ids are notices, while the article title may
@@ -126,6 +151,26 @@ def classify_publication(
     return "news"
 
 
+def classifier_version_for_type(
+    publication_type: PublicationType,
+    *,
+    previous_type: str = "",
+    previous_version: str = "",
+    classifier_version: str | None = None,
+) -> str:
+    """Keep the prior version when the resolved publication type is unchanged."""
+
+    stored_type = previous_type.strip()
+    stored_version = previous_version.strip()
+    if classifier_version is not None:
+        resolved_version = classifier_version
+    elif stored_type == publication_type and stored_version:
+        resolved_version = stored_version
+    else:
+        resolved_version = CLASSIFIER_VERSION
+    return resolved_version
+
+
 def publication_type_sql(article_alias: str = "a", page_alias: str = "p") -> str:
     """Return the SQL equivalent of :func:`classify_publication`.
 
@@ -141,6 +186,10 @@ def publication_type_sql(article_alias: str = "a", page_alias: str = "p") -> str
         f"COALESCE({page_alias}.canonical_url, '') || ' ' || COALESCE({page_alias}.discovered_from, ''))"
     )
     title = f"COALESCE({article_alias}.title, '')"
+    title_start = f"LTRIM({title}, char(9) || char(10) || char(11) || char(12) || char(13) || ' ')"
+    notice_prefixes = ", ".join(
+        "'" + prefix.replace("'", "''") + "'" for prefix in _NOTICE_TITLE_PREFIXES
+    )
     category = f"COALESCE({article_alias}.category, '')"
     fallback = f"""CASE
       WHEN {url} LIKE '%/kecheng/video/%'
@@ -152,6 +201,14 @@ def publication_type_sql(article_alias: str = "a", page_alias: str = "p") -> str
           'mathematical physics'
         ))
       THEN 'other'
+      WHEN (
+        SUBSTR({title_start}, 1, 4) IN ({notice_prefixes})
+      )
+        AND {title} NOT LIKE '%通知书%'
+        AND {title} NOT LIKE '%新闻%'
+        AND {title} NOT LIKE '%报道%'
+        AND COALESCE({page_alias}.page_kind, '') NOT IN ('course_resource', 'document', 'asset', 'unknown')
+      THEN 'notice'
       WHEN
         {url} LIKE '%/notice/%' OR {url} LIKE '%/announcement/%'
         OR {url} LIKE '%tzgg%' OR {url} LIKE '%xxgg%'
@@ -189,4 +246,10 @@ def publication_type_sql(article_alias: str = "a", page_alias: str = "p") -> str
     )
 
 
-__all__ = ["CLASSIFIER_VERSION", "PublicationType", "classify_publication", "publication_type_sql"]
+__all__ = [
+    "CLASSIFIER_VERSION",
+    "PublicationType",
+    "classify_publication",
+    "classifier_version_for_type",
+    "publication_type_sql",
+]
