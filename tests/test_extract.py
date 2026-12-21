@@ -1,8 +1,15 @@
 import unittest
+from datetime import date
 from pathlib import Path
 
 from ustc_crawler.crawl import _decode, _xml_links
-from ustc_crawler.extract import extract_page, parse_date
+from ustc_crawler.extract import (
+    ZHCRollingListingItem,
+    extract_page,
+    parse_date,
+    zhc_rolling_detail_matches,
+    zhc_rolling_listing_items,
+)
 from ustc_crawler.markdown import local_image_url
 
 SUZHOU_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_article.html"
@@ -10,6 +17,68 @@ SUZHOU_ENGLISH_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_english_ar
 
 
 class ExtractTests(unittest.TestCase):
+    def test_zhc_rolling_listing_items_only_use_the_exact_visible_notice_row(self) -> None:
+        host = "https://zhc.ustc.edu.cn"
+        listing = host + "/xxgg_23177/list.htm"
+        href = "/2023/0505/c23177a601400/page.htm"
+        row = f'<li class="cle"><a href="{href}">通知<div class="fr time">2026-12-17</div></a></li>'
+
+        def page(rows):
+            return f'<div class="fr list"><ul>{rows}</ul></div>'
+
+        self.assertEqual(
+            zhc_rolling_listing_items(page(row), listing),
+            {host + href: ZHCRollingListingItem(date(2026, 12, 17), "通知")},
+        )
+        self.assertNotIn(host + href, extract_page(listing, page(row)).link_dates)
+        for markup, url in (
+            (row, listing.replace("list.htm", "list2.htm")),
+            (row, listing.replace("zhc.ustc.edu.cn", "other.ustc.edu.cn")),
+            (row.replace(href, "https://other.ustc.edu.cn" + href), listing),
+            (row.replace(href, href + "?fileid=1"), listing),
+            (row.replace('class="fr time"', 'class="fr time" hidden'), listing),
+            (row.replace('class="fr time"', 'class="deadline"'), listing),
+            (row.replace("2026-12-17", "2026-02-30"), listing),
+            (row.replace("2026-12-17", "报名截至2026-12-17"), listing),
+            (row + row.replace("2026-12-17", "2026-12-18"), listing),
+            (row + row.replace("通知", "其他标题"), listing),
+            (f"<nav>{row}</nav>", listing),
+        ):
+            with self.subTest(markup=markup, url=url):
+                self.assertEqual(zhc_rolling_listing_items(page(markup), url), {})
+
+    def test_zhc_rolling_pdf_only_detail_requires_a_visible_in_body_upload_player(self) -> None:
+        url = "https://zhc.ustc.edu.cn/2025/0414/c22536a680263/page.htm"
+        item = ZHCRollingListingItem(date(2026, 9, 23), "现行公告")
+        path = "/_upload/article/files/01/23/abcd/current.pdf"
+        player = (
+            '<span class="wp_pdf_player" sudyplayer="wp_pdf_player" '
+            f'pdfsrc="{path}" sudyfile-attr="现行公告.pdf"></span>'
+        )
+
+        def matches(body, outside):
+            html = (
+                f"<html><head><title>{item.title}</title></head><body>{outside}<div class='cont'>"
+                f"<div class='title'><span>{item.title}</span><p class='time'>发布时间：{item.day}</p></div>"
+                f"<div class='text'><div class='wp_articlecontent'>{body}</div></div></div></body></html>"
+            )
+            article = extract_page(url, html, source_id="supplemental-zhc").article
+            return bool(article and zhc_rolling_detail_matches(html, article, item))
+
+        self.assertTrue(matches(f"<p>{player}</p>", ""))
+        for body, outside in (
+            ("", ""),
+            ("", f"<nav>{player}</nav>"),
+            (f"<nav>{player}</nav>", ""),
+            (f"<p hidden>{player}</p>", ""),
+            (f'<a href="{path}"></a>', f"<aside>{player}</aside>"),
+            (player.replace(path, "https://other.ustc.edu.cn" + path), ""),
+            (player.replace(path, "/news/unrelated.pdf"), ""),
+            (player.replace("current.pdf", "current.docx"), ""),
+        ):
+            with self.subTest(body=body, outside=outside):
+                self.assertFalse(matches(body, outside))
+
     def test_decode_prefers_real_chinese_encoding_over_bad_header(self) -> None:
         body = "<html><meta charset='gbk'><p>中国科大</p></html>".encode("gbk")
         self.assertIn("中国科大", _decode(body, {"content-type": "text/html; charset=iso-8859-1"}))

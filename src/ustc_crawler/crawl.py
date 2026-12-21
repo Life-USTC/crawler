@@ -8,11 +8,12 @@ import time
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
+from .archive_paths import archive_file
 from .canonicalize import (
     archive_suffix,
     document_download_error,
@@ -25,7 +26,14 @@ from .canonicalize import (
 from .config import load_config
 from .crawl_diagnostics import CrawlFailureDiagnostics
 from .discover import discover_units, unit_sources
-from .extract import article_document_urls, extract_page
+from .extract import (
+    ZHC_SOURCE_ID,
+    ZHCRollingListingItem,
+    article_document_urls,
+    extract_page,
+    zhc_rolling_detail_matches,
+    zhc_rolling_listing_items,
+)
 from .http import Fetcher
 from .models import PageDocument, SourceConfig
 from .routing import source_id_for_url
@@ -39,8 +47,8 @@ from .scoring import (
     score_page,
     url_priority,
 )
-from .store import Store
-from .sync.models import MAX_OBJECT_SIZE
+from .store import Store, zhc_frontier_refresh_day
+from .sync.models import MAX_OBJECT_SIZE, SHANGHAI
 from .sync.outbox import IngestionOutbox
 
 HTML_TYPES = {"text/html", "application/xhtml+xml", ""}
@@ -150,6 +158,15 @@ def _decode(body: bytes, headers: dict[str, str]) -> str:
     return body.decode("utf-8", errors="replace")
 
 
+def _decode_zhc_rolling(body: bytes, headers: dict[str, str]) -> str:
+    # Match the UTF-8 title in the archived list and the detail. On short text,
+    # the generic decoder's character count can prefer mojibake over valid UTF-8.
+    try:
+        return body.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return _decode(body, headers)
+
+
 def _is_html(content_type: str, url: str, body: bytes) -> bool:
     if looks_like_binary(body):
         return False
@@ -219,6 +236,8 @@ class AsyncCrawler:
         self.errors = 0
         self._counter_lock = asyncio.Lock()
         self.source_since: dict[str, datetime] = {}
+        self._zhc_listing_items: dict[str, tuple[str, dict[str, ZHCRollingListingItem]]] = {}
+        self._queued_zhc_refreshes: dict[str, ZHCRollingListingItem] = {}
         self.sync_run_id = uuid.uuid4().hex
         self.failure_diagnostics = CrawlFailureDiagnostics(self.sync_run_id, options.failure_report)
         self.sync_run_started = False
@@ -442,6 +461,7 @@ class AsyncCrawler:
         published_at: str,
         *,
         linked_document: bool,
+        rolling_refresh: bool = False,
     ) -> tuple[bool, str]:
         """Decide whether a dated URL should be excluded from this run."""
 
@@ -450,7 +470,7 @@ class AsyncCrawler:
             return True, f"published {published_at} is before --since {self.options.since}"
         # A date beside a file can describe a regulation issued years before
         # the article that links it. The article already passed discovery.
-        if linked_document:
+        if linked_document or rolling_refresh:
             return False, ""
         incremental_since = self.source_since.get(source_id)
         if incremental_since and not _is_after_since(published_at, incremental_since):
@@ -460,6 +480,80 @@ class AsyncCrawler:
             if depth > 4 or self.store.article_exists(url) or self.store.article_alias_exists(url):
                 return True, f"published {published_at} is before incremental cutoff"
         return False, ""
+
+    def _zhc_refresh_item(
+        self, url: str, source: SourceConfig, depth: int, parent: str
+    ) -> ZHCRollingListingItem | None:
+        """Recheck the archived listing and article before refreshing a reused URL."""
+        if (
+            not self.options.incremental
+            or source.id != ZHC_SOURCE_ID
+            or source.discovery_only
+            or not (parent and 0 < depth <= 4)
+        ):
+            return None
+        listing = self.store.public_refresh_snapshot(parent, source.id)
+        if (
+            not listing
+            or listing["page_kind"] != "news_listing"
+            or listing["depth"] > 3
+            or normalize_url(listing["final_url"]) != normalize_url(parent)
+        ):
+            return None
+        captured = _published_datetime(listing["fetched_at"])
+        if captured is None:
+            return None
+        today = datetime.now(SHANGHAI).date()
+        captured_day = captured.astimezone(SHANGHAI).date()
+        if not today - timedelta(days=30) <= captured_day <= today:
+            return None
+        cached = self._zhc_listing_items.get(parent)
+        if cached is None or cached[0] != listing["sha256"]:
+            raw = archive_file(self.store.data_dir, listing["raw_path"], "pages")
+            try:
+                body = raw.read_bytes() if raw else b""
+            except OSError:
+                return None
+            if not body or hashlib.sha256(body).hexdigest() != listing["sha256"]:
+                return None
+            items = zhc_rolling_listing_items(
+                _decode_zhc_rolling(body, {"content-type": listing["content_type"]}), parent
+            )
+            cached = (listing["sha256"], items)
+            self._zhc_listing_items[parent] = cached
+        item = cached[1].get(url)
+        if item is None or item.day > captured_day:
+            return None
+        day = item.day
+        saved = self.store.public_refresh_snapshot(url, source.id)
+        if (
+            not saved
+            or saved["page_kind"] not in {"article", "news_article"}
+            or not saved["published_at"]
+            or normalize_url(saved["final_url"]) != url
+        ):
+            return None
+        if (address := _published_datetime(_date_from_url(url))) and day <= address.date():
+            return None
+        published = _published_datetime(saved["published_at"])
+        updated = _published_datetime(saved["updated_at"])
+        if any(previous and day <= previous.date() for previous in (published, updated)):
+            archived = _published_datetime(saved["page_published_at"])
+            # Article and outbox may already be committed when the raw page save fails.
+            if not (
+                published
+                and day == published.date()
+                and archived
+                and archived.date() < day
+                and self.store.zhc_refresh_day(url) == day
+            ):
+                return None
+        for timestamp in (saved["fetched_at"], saved["completed_at"]):
+            if (previous := _published_datetime(timestamp)) and day <= previous.astimezone(
+                SHANGHAI
+            ).date():
+                return None
+        return item
 
     async def _enqueue(
         self,
@@ -496,13 +590,27 @@ class AsyncCrawler:
         # A date encoded in a USTC article URL is more reliable than a hint
         # parsed from surrounding listing text, which may belong to a nearby
         # link or banner.
-        published_at = _date_from_url(url) or published_at or self.store.article_hint(url)
+        refresh = self._zhc_refresh_item(url, source, depth, parent) if not is_document else None
+        refresh_day = refresh.day if refresh else None
+        if source.id == ZHC_SOURCE_ID and (pinned_day := self.store.zhc_refresh_day(url)):
+            if refresh_day is None or refresh_day < pinned_day:
+                return
+        published_at = (
+            refresh_day.isoformat()
+            if refresh_day
+            else _date_from_url(url) or published_at or self.store.article_hint(url)
+        )
         if self.options.incremental and not published_at and depth > 4 and not fresh_attachment:
             self.store.mark_filtered(url, "incremental skip: undated deep link")
             return
         linked_document = fresh_attachment and is_document
         before_cutoff, cutoff_reason = self._before_cutoff(
-            url, source.id, depth, published_at, linked_document=linked_document
+            url,
+            source.id,
+            depth,
+            published_at,
+            linked_document=linked_document,
+            rolling_refresh=refresh_day is not None,
         )
         if before_cutoff:
             self.store.mark_filtered(url, cutoff_reason)
@@ -517,7 +625,7 @@ class AsyncCrawler:
         priority = (
             url_priority(url, source.id, parent, published_at) if self.options.news_first else 0
         )
-        revive_current = bool(
+        revive_current = refresh_day is not None or bool(
             self.source_since.get(source.id)
             and depth <= 4
             and self.store.needs_current_article_repair(url)
@@ -529,9 +637,12 @@ class AsyncCrawler:
             parent,
             priority,
             revive_current=revive_current,
+            zhc_refresh_day=refresh_day,
         ):
             self.enqueued.add(url)
             if source.id in self.sources:
+                if refresh:
+                    self._queued_zhc_refreshes[url] = refresh
                 await self._queue_url(
                     url,
                     source,
@@ -644,8 +755,27 @@ class AsyncCrawler:
                     f"previous score {saved['value_score']} below crawl threshold ({saved['page_kind']})",
                 )
                 continue
-            published_at = _date_from_url(row["url"]) or self.store.article_hint(row["url"])
             linked_document = row["linked_document"] and document_asset_url(row["url"])
+            refresh = self._zhc_refresh_item(
+                row["url"], owner, row["depth"], row["discovered_from"]
+            )
+            refresh_day = refresh.day if refresh else None
+            pinned_day = (
+                zhc_frontier_refresh_day(row["last_error"]) if source_id == ZHC_SOURCE_ID else None
+            )
+            if pinned_day and (refresh_day is None or refresh_day < pinned_day):
+                self.store.mark_filtered(
+                    row["url"], "incremental cutoff: verified ZHC listing date changed"
+                )
+                self.enqueued.discard(row["url"])
+                continue
+            if refresh_day and refresh_day != pinned_day:
+                self.store.pin_pending_zhc_refresh(row["url"], row["discovered_from"], refresh_day)
+            published_at = (
+                refresh_day.isoformat()
+                if refresh_day
+                else _date_from_url(row["url"]) or self.store.article_hint(row["url"])
+            )
             if archive_suffix(row["url"]) and (not linked_document or owner.discovery_only):
                 self.store.mark_filtered(row["url"], "archive without a public article owner")
                 continue
@@ -663,9 +793,13 @@ class AsyncCrawler:
                 int(row["depth"] or 0),
                 published_at,
                 linked_document=linked_document and not owner.discovery_only,
+                rolling_refresh=refresh_day is not None,
             )
             if before_cutoff:
                 self.store.mark_filtered(row["url"], cutoff_reason)
+                if source_id == ZHC_SOURCE_ID:
+                    # A newer listing may still supply qualified evidence later this run.
+                    self.enqueued.discard(row["url"])
                 continue
             priority = int(row["priority"] or 0)
             if self.options.news_first:
@@ -680,6 +814,8 @@ class AsyncCrawler:
                 if row["depth"] == 0 and not row["discovered_from"]:
                     priority = max(500, priority)
                 self.store.set_frontier_priority(row["url"], priority)
+            if refresh:
+                self._queued_zhc_refreshes[row["url"]] = refresh
             await self._queue_url(
                 row["url"],
                 owner,
@@ -691,6 +827,15 @@ class AsyncCrawler:
 
     async def _process(self, url: str, source_id: str, depth: int, parent: str) -> None:
         source = self.sources[source_id]
+        refresh = self._zhc_refresh_item(url, source, depth, parent)
+        refresh_day = refresh.day if refresh else None
+        queued = self._queued_zhc_refreshes.pop(url, None)
+        pinned_day = self.store.zhc_refresh_day(url) if source_id == ZHC_SOURCE_ID else None
+        if (queued and refresh != queued) or (pinned_day and refresh_day != pinned_day):
+            self.store.mark_filtered(url, "incremental cutoff: verified ZHC listing date changed")
+            return
+        if refresh_day and pinned_day is None:
+            self.store.pin_pending_zhc_refresh(url, parent, refresh_day)
         async with self._counter_lock:
             if self.options.max_pages and self.processed >= self.options.max_pages:
                 return
@@ -758,7 +903,8 @@ class AsyncCrawler:
             page.value_tier = result.value_tier
             page.score_reasons = result.score_reasons
             page.published_at = result.published_at
-            self.store.save_page(page, source_id, depth, parent)
+            if refresh_day is None:
+                self.store.save_page(page, source_id, depth, parent)
             self.store.mark_done(url, page.error)
             self.store.failure(url, source_id, page.error, response.status)
             self.errors += 1
@@ -776,6 +922,14 @@ class AsyncCrawler:
                 ),
                 status=response.status,
             )
+            return
+        if refresh_day and (
+            response.status != 200
+            or response.blocked_by_robots
+            or normalize_url(response.final_url) != url
+            or not _is_html(response.content_type, response.final_url, response.body)
+        ):
+            self.store.mark_done(url)
             return
         if _is_xml(response.content_type, response.final_url) and not looks_like_binary(
             response.body
@@ -859,7 +1013,11 @@ class AsyncCrawler:
                 return
             self.store.mark_done(url)
             return
-        html = _decode(response.body, response.headers)
+        html = (
+            _decode_zhc_rolling(response.body, response.headers)
+            if refresh
+            else _decode(response.body, response.headers)
+        )
         page = extract_page(response.final_url, html, response.content_type, source_id)
         page.requested_url = url
         page.final_url = response.final_url
@@ -884,7 +1042,7 @@ class AsyncCrawler:
             else:
                 page.article.source_id = owner.id
         requested_published_at = _date_from_url(url)
-        if page.article and requested_published_at:
+        if page.article and requested_published_at and refresh_day is None:
             page.article.published_at = requested_published_at
         documents = {target for target in page.links if document_asset_url(target)}
         body_digest = hashlib.sha256(response.body).hexdigest()
@@ -933,12 +1091,28 @@ class AsyncCrawler:
         page.published_at = result.published_at
         page.duplicate_of = duplicate_of
         article = page.article
+        if refresh:
+            actual_date = _published_datetime(article.published_at) if article else None
+            if (
+                not article
+                or article.url != url
+                or " ".join(article.title.split()) != refresh.title
+                or actual_date is None
+                or actual_date.date() != refresh.day
+                or result.access_mode != "public"
+                or result.value_score < self.options.min_value_score
+                or duplicate_of
+                or not zhc_rolling_detail_matches(html, article, refresh)
+            ):
+                # The listing permits one check. Only a corroborating detail page can replace the article.
+                self.store.mark_done(url)
+                return
         if article and (result.value_score < self.options.min_value_score or duplicate_of):
             # Keep the raw HTML and score, but do not leave a low-value or
             # duplicate article in the searchable article table.
             page.article = None
         suppressed_by_cutoff = False
-        refresh_existing_before_cutoff = False
+        refresh_existing_before_cutoff = refresh_day is not None
         explicit_since = _parse_since(self.options.since)
         if article and explicit_since and not _is_after_since(article.published_at, explicit_since):
             # Keep page.article attached so save_page does not interpret a
@@ -956,9 +1130,10 @@ class AsyncCrawler:
             # existing record so its fields and bundle remain an exact view of
             # the archived raw HTML, but do not redownload historical media.
             refresh_existing_before_cutoff = True
-        self.store.save_page(
-            page, source_id, depth, parent, digest=body_digest, duplicate_resolved=True
-        )
+        if refresh_day is None:
+            self.store.save_page(
+                page, source_id, depth, parent, digest=body_digest, duplicate_resolved=True
+            )
         links = [(target, "asset" if looks_like_asset(target) else "page") for target in page.links]
         self.store.save_links(url, source_id, links)
         for target, published_at in page.link_dates.items():
@@ -977,6 +1152,11 @@ class AsyncCrawler:
                 run_id=self.sync_run_id if self.sync_run_started else None,
                 document_urls=documents,
             )
+            if refresh_day:
+                # A failed article/outbox transaction must leave the previous capture eligible for retry.
+                self.store.save_page(
+                    page, source_id, depth, parent, digest=body_digest, duplicate_resolved=True
+                )
             self.articles += 1
             if (
                 documents

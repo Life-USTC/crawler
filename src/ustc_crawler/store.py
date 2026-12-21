@@ -7,7 +7,7 @@ import os
 import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import cache
 from itertools import batched
 from pathlib import Path
@@ -184,6 +184,17 @@ def utc_now() -> str:
 # bounded number of times before switching to a weekly retry on shallow rediscovery.
 MAX_FRONTIER_ATTEMPTS = 5
 EXHAUSTED_RETRY_DELAY = timedelta(days=7)
+_ZHC_REFRESH_NOTE = "ZHC rolling refresh "
+
+
+def zhc_frontier_refresh_day(note: str | None) -> date | None:
+    """Read the pinned date kept with a pending ZHC frontier entry."""
+    if not note or not note.startswith(_ZHC_REFRESH_NOTE):
+        return None
+    try:
+        return date.fromisoformat(note.removeprefix(_ZHC_REFRESH_NOTE).partition("\n")[0])
+    except ValueError:
+        return None
 
 
 @dataclass(slots=True)
@@ -286,11 +297,13 @@ class Store:
         priority: int = 0,
         *,
         revive_current: bool = False,
+        zhc_refresh_day: date | None = None,
     ) -> bool:
+        refresh_note = _ZHC_REFRESH_NOTE + zhc_refresh_day.isoformat() if zhc_refresh_day else None
         cursor = self._core.execute(
-            """INSERT OR IGNORE INTO frontier(url,source_id,depth,discovered_from,status,discovered_at,priority)
-               VALUES(?,?,?,?, 'pending', ?, ?)""",
-            (url, source_id, depth, discovered_from, utc_now(), priority),
+            """INSERT OR IGNORE INTO frontier(url,source_id,depth,discovered_from,status,discovered_at,priority,last_error)
+               VALUES(?,?,?,?, 'pending', ?, ?, ?)""",
+            (url, source_id, depth, discovered_from, utc_now(), priority, refresh_note),
         )
         inserted = cursor.rowcount > 0
         if not inserted:
@@ -299,8 +312,8 @@ class Store:
             shallow = bool(discovered_from and 0 < depth <= 4)
             revived = self._core.execute(
                 """UPDATE frontier SET source_id=?,depth=?,discovered_from=?,status='pending',
-                   last_error='',priority=MAX(priority, ?)
-                   WHERE url=? AND (
+                   last_error=?,priority=MAX(priority, ?)
+                   WHERE url=? AND (? OR COALESCE(last_error, '') NOT LIKE ?) AND (
                        (status='error' AND (attempts < ? OR
                            (? AND unixepoch(fetched_at) <= unixepoch(?))))
                        OR (? AND status='filtered'
@@ -309,18 +322,24 @@ class Store:
                            status='done'
                            OR (status='filtered' AND last_error LIKE '%incremental cutoff%')
                        ))
+                       OR (? AND status='filtered' AND last_error LIKE ?)
                    )""",
                 (
                     source_id,
                     depth,
                     discovered_from,
+                    refresh_note or "",
                     priority,
                     url,
+                    zhc_refresh_day is not None,
+                    _ZHC_REFRESH_NOTE + "%",
                     MAX_FRONTIER_ATTEMPTS,
                     shallow,
                     (datetime.now().astimezone() - EXHAUSTED_RETRY_DELAY).isoformat(),
                     shallow,
                     revive_current,
+                    zhc_refresh_day is not None,
+                    _ZHC_REFRESH_NOTE + "%",
                 ),
             )
             inserted = revived.rowcount > 0
@@ -334,6 +353,31 @@ class Store:
             )
         self._core.commit()
         return inserted
+
+    def pin_pending_zhc_refresh(self, url: str, parent: str, day: date) -> None:
+        """Persist newly verified evidence on an existing pending listing link."""
+        note = _ZHC_REFRESH_NOTE + day.isoformat()
+        self._core.execute(
+            """UPDATE frontier SET last_error=?
+               WHERE url=? AND source_id='supplemental-zhc' AND discovered_from=?
+                 AND status='pending' AND (COALESCE(last_error, '') NOT LIKE ? OR last_error < ?)""",
+            (note, url, parent, _ZHC_REFRESH_NOTE + "%", note),
+        )
+        self._core.commit()
+
+    def zhc_refresh_day(self, url: str) -> date | None:
+        if not url.startswith("https://zhc.ustc.edu.cn/"):
+            return None
+        row = self._core.execute(
+            "SELECT last_error FROM frontier WHERE url=? AND source_id='supplemental-zhc'", (url,)
+        ).fetchone()
+        return zhc_frontier_refresh_day(row[0]) if row else None
+
+    def _frontier_reason(self, url: str, reason: str) -> str:
+        """Keep a rolling refresh pinned through filtering and retryable errors."""
+        if day := self.zhc_refresh_day(url):
+            return f"{_ZHC_REFRESH_NOTE}{day.isoformat()}\n{reason}"
+        return reason
 
     def enqueue_many(self, urls: Iterable[tuple[str, str, int, str]]) -> int:
         count = 0
@@ -368,6 +412,20 @@ class Store:
                 "page_kind": row.page_kind,
                 "access_mode": row.access_mode,
             }
+
+    def public_refresh_snapshot(self, url: str, source_id: str) -> RowMapping | None:
+        """Read an exact, public capture and its existing article and frontier dates."""
+        return self._core.execute(
+            """SELECT p.final_url,p.page_kind,p.depth,p.fetched_at,p.raw_path,p.sha256,p.content_type,
+                      a.published_at,a.updated_at,p.published_at AS page_published_at,
+                      CASE WHEN f.status='done' THEN f.fetched_at END AS completed_at
+               FROM pages p
+               LEFT JOIN articles a ON a.url=p.url AND a.source_id=p.source_id
+               LEFT JOIN frontier f ON f.url=p.url AND f.source_id=p.source_id
+               WHERE p.url=? AND p.source_id=? AND p.status=200
+                 AND p.access_mode='public' AND NOT p.blocked_by_robots""",
+            (url, source_id),
+        ).fetchone()
 
     def article_media_records(self, source_ids: set[str] | None = None) -> list[dict[str, Any]]:
         with self.database.session_factory() as session:
@@ -681,7 +739,7 @@ class Store:
     def mark_filtered(self, url: str, reason: str) -> None:
         self._core.execute(
             "UPDATE frontier SET status='filtered', last_error=?, fetched_at=? WHERE url=? AND status='pending'",
-            (reason, utc_now(), url),
+            (self._frontier_reason(url, reason), utc_now(), url),
         )
         self._core.commit()
 
@@ -733,7 +791,7 @@ class Store:
         if filtered:
             self._core.executemany(
                 "UPDATE frontier SET status='filtered',last_error=?,fetched_at=? WHERE url=?",
-                [(reason, utc_now(), url) for reason, url in filtered],
+                [(self._frontier_reason(url, reason), utc_now(), url) for reason, url in filtered],
             )
         if priority_updates:
             self._core.executemany("UPDATE frontier SET priority=? WHERE url=?", priority_updates)
@@ -753,7 +811,12 @@ class Store:
     def mark_done(self, url: str, error: str = "") -> None:
         self._core.execute(
             "UPDATE frontier SET status=?, last_error=?, fetched_at=? WHERE url=?",
-            ("error" if error else "done", error, utc_now(), url),
+            (
+                "error" if error else "done",
+                self._frontier_reason(url, error) if error else "",
+                utc_now(),
+                url,
+            ),
         )
         self._core.commit()
 
