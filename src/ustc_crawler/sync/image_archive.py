@@ -45,14 +45,14 @@ class LocalImage:
     root: Path
 
     @contextmanager
-    def open_verified(self):
+    def open_verified(self, *, max_bytes: int = MAX_BYTES):
         """Keep the verified file open for the upload, including for large local images."""
         with ExitStack() as handles:
             stream = None
             try:
                 resolved = self.path.resolve()
                 if (
-                    0 < self.size <= MAX_BYTES
+                    0 < self.size <= max_bytes
                     and resolved.is_relative_to(self.root)
                     and resolved.is_file()
                     and resolved.stat().st_size == self.size

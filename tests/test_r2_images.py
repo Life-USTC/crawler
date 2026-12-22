@@ -8,13 +8,34 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
+from botocore.awsrequest import AWSResponse
+from botocore.config import Config
 from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.session import Session
 
+from ustc_crawler.sync import image_archive
 from ustc_crawler.sync import r2_images as images
 
 URL = "https://news.example.org/Article/Image.png?x=1"
 DIGEST = hashlib.sha256(URL.encode()).hexdigest()
 PNG = b"\x89PNG\r\n\x1a\nexample"
+
+
+def _mock_download_http(monkeypatch, handler):
+    monkeypatch.setattr(
+        images.socket,
+        "getaddrinfo",
+        lambda *args, **kwargs: [(None,) * 4 + (("1.1.1.1", 443),)],
+    )
+    sleeps = []
+    monkeypatch.setattr(images.time, "sleep", lambda delay: sleeps.append(delay))
+    client = httpx.Client
+    monkeypatch.setattr(
+        images.httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    return sleeps
 
 
 def test_revisit_pending_and_skip_unregistered_images():
@@ -539,44 +560,389 @@ def test_process_does_not_sleep_then_start_after_budget_expired(tmp_path, monkey
     sleep.assert_not_called()
 
 
-def test_large_raster_at_limit_streams_to_one_conditional_upload(tmp_path):
+def test_large_raster_at_limit_streams_to_one_conditional_upload(tmp_path, monkeypatch):
     # Minimal marker bytes at either end of a sparse file exercise the full scan.
-    assert images.MAX_BYTES == 64 * 1024**2
+    assert images.MAX_BYTES == 128 * 1024**2
     path = tmp_path / DIGEST
     with path.open("wb") as f:
         f.write(JPEG[:-2])
         f.seek(images.MAX_BYTES - 2)
         f.write(JPEG[-2:])
-    bucket = object.__new__(images.ImageBucket)
-    bucket.s3 = Mock()
+    requests = []
 
-    def upload(**kwargs):
-        stream = kwargs["Body"]
+    def upload(request):
+        requests.append(request.method)
+        assert request.method == "PUT" and request.url.endswith(images.PREFIX + DIGEST)
+        stream = request.body
         assert not isinstance(stream, bytes)
         assert stream.tell() == 0
         checksum = hashlib.md5(usedforsecurity=False)
         for block in iter(lambda: stream.read(65536), b""):
             checksum.update(block)
-        assert stream.tell() == kwargs["ContentLength"] == images.MAX_BYTES
-        assert base64.b64encode(checksum.digest()).decode() == kwargs["ContentMD5"]
-        assert kwargs["IfNoneMatch"] == "*" and kwargs["ContentType"] == "image/jpeg"
+        assert stream.tell() == int(request.headers["Content-Length"]) == images.MAX_BYTES
+        assert base64.b64encode(checksum.digest()) == request.headers["Content-MD5"]
+        assert request.headers["If-None-Match"] == b"*"
+        assert request.headers["Content-Type"] == b"image/jpeg"
+        raw = Mock()
+        raw.stream.return_value = iter(())
+        return AWSResponse(request.url, 200, {"ETag": '"test"'}, raw)
 
-    bucket.s3.put_object.side_effect = upload
-    assert images.put_spool(bucket, path, DIGEST) == "archived"
-    with path.open("r+b") as f:
-        f.truncate(images.MAX_BYTES - 1)
-    with pytest.raises(images.OriginError, match="invalid_image"):
-        images.put_spool(bucket, path, DIGEST)
-    with path.open("r+b") as f:
-        f.truncate(images.MAX_BYTES + 1)
-    with pytest.raises(images.OriginError, match="too_large"):
-        images.put_spool(bucket, path, DIGEST)
-    bucket.s3.put_object.assert_called_once()
+    session = Session()
+    session.set_config_variable("config_file", str(tmp_path / "aws-config"))
+    session.set_config_variable("credentials_file", str(tmp_path / "aws-credentials"))
+    with closing(
+        session.create_client(
+            "s3",
+            endpoint_url="https://r2.example.org",
+            region_name="auto",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+            config=Config(request_checksum_calculation="when_required"),
+        )
+    ) as client:
+        monkeypatch.setattr(client._endpoint.http_session, "send", upload)
+        bucket = object.__new__(images.ImageBucket)
+        bucket.s3 = client
+        assert images.put_spool(bucket, path, DIGEST) == "archived"
+        with path.open("r+b") as f:
+            f.truncate(images.MAX_BYTES - 1)
+        with pytest.raises(images.OriginError, match="invalid_image"):
+            images.put_spool(bucket, path, DIGEST)
+        with path.open("r+b") as f:
+            f.truncate(images.MAX_BYTES + 1)
+        with pytest.raises(images.OriginError, match="too_large"):
+            images.put_spool(bucket, path, DIGEST)
+    assert requests == ["PUT"]
+
+
+def test_direct_can_reuse_verified_local_image_above_worker_limit(tmp_path):
+    assert image_archive.MAX_BYTES == 64 * 1024**2
+    path = tmp_path / "large.png"
+    size = image_archive.MAX_BYTES + 1
+    with path.open("wb") as file:
+        file.write(PNG)
+        file.truncate(size)
+    with path.open("rb") as file:
+        sha256 = hashlib.file_digest(file, "sha256").hexdigest()
+
+    local = image_archive.LocalImage(path, size, sha256, "image/png", tmp_path)
+    with local.open_verified() as body:
+        assert body is None
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        db.execute("INSERT INTO media VALUES (?,?,?,?,'ok')", (URL, str(path), size, sha256))
+        with images.cached(db, tmp_path, URL) as body:
+            assert body.tell() == 0 and body.read(len(PNG)) == PNG
+        with path.open("r+b") as file:
+            file.seek(-1, 2)
+            file.write(b"x")
+        with images.cached(db, tmp_path, URL) as body:
+            assert body is None
+
+
+@pytest.mark.parametrize("declared_length", [None, "0000000000000000065536"])
+def test_complete_origin_spools_the_inclusive_limit(tmp_path, monkeypatch, declared_length):
+    monkeypatch.setattr(images, "MAX_BYTES", 65536)
+    monkeypatch.setattr(
+        images.socket, "getaddrinfo", lambda *args, **kwargs: [(None,) * 4 + (("1.1.1.1", 443),)]
+    )
+    requested = []
+
+    class Chunks(httpx.SyncByteStream):
+        def __iter__(self):
+            yield PNG
+            yield b"\0" * (65536 - len(PNG))
+
+    def handle(request):
+        requested.append(request)
+        headers = {"Content-Length": declared_length} if declared_length else {}
+        return httpx.Response(200, headers=headers, stream=Chunks())
+
+    client = httpx.Client
+    monkeypatch.setattr(
+        images.httpx,
+        "Client",
+        lambda **kwargs: client(transport=httpx.MockTransport(handle), **kwargs),
+    )
+    spool = tmp_path / DIGEST
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        images.prepare_spool(db, tmp_path, URL, "news.example.org", spool)
+    assert spool.stat().st_size == images.MAX_BYTES
+    with spool.open("rb") as body:
+        assert body.read(len(PNG)) == PNG
+    assert len(requested) == 1
+    assert requested[0].headers["Host"] == "news.example.org"
+    assert requested[0].headers["Accept-Encoding"] == "identity"
+    assert not spool.with_suffix(".tmp").exists()
+
+
+def test_interrupted_large_identity_download_resumes_contiguously_with_if_range(
+    monkeypatch,
+):
+    payload = PNG + b"\0" * (200_000 - len(PNG))
+    monkeypatch.setattr(images, "MAX_BYTES", len(payload))
+    split = 65536
+    requests = []
+
+    class Interrupted(httpx.SyncByteStream):
+        def __init__(self, prefix):
+            self.prefix = prefix
+
+        def __iter__(self):
+            yield self.prefix
+            raise httpx.ReadError("mock interrupted body")
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200,
+                headers={
+                    "Content-Length": str(len(payload)),
+                    "Accept-Ranges": "bytes",
+                    "ETag": '"stable"',
+                },
+                stream=Interrupted(payload[:split]),
+            )
+        assert request.url.host == "1.1.1.1"
+        assert request.headers["Host"] == "news.example.org"
+        assert request.headers["If-Range"] == '"stable"'
+        start = split if len(requests) == 2 else split + 65536
+        end = len(payload) - 1
+        assert request.headers["Range"] == f"bytes={start}-{end}"
+        response_headers = {
+            "Content-Length": str(end - start + 1),
+            "Content-Range": f"bytes {start}-{end}/{len(payload)}",
+            "ETag": '"stable"',
+        }
+        if len(requests) == 2:
+            return httpx.Response(
+                206,
+                headers=response_headers,
+                stream=Interrupted(payload[split : split + 65536]),
+            )
+        return httpx.Response(
+            206,
+            headers=response_headers,
+            stream=httpx.ByteStream(payload[start:]),
+        )
+
+    sleeps = _mock_download_http(monkeypatch, handle)
+    assert b"".join(images.download(URL, "news.example.org")) == payload
+    assert len(requests) == 3
+    assert all(request.headers["Accept-Encoding"] == "identity" for request in requests)
+    assert sleeps == [2, 2]
+
+
+def test_interrupted_range_requests_stop_at_the_configured_bound(tmp_path, monkeypatch):
+    payload = PNG + b"\0" * (200_000 - len(PNG))
+    monkeypatch.setattr(images, "MAX_BYTES", len(payload))
+    split = 65536
+    requests = []
+
+    class Interrupted(httpx.SyncByteStream):
+        def __init__(self, prefix):
+            self.prefix = prefix
+
+        def __iter__(self):
+            if self.prefix:
+                yield self.prefix
+            raise httpx.ReadError("mock interrupted body")
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200,
+                headers={
+                    "Content-Length": str(len(payload)),
+                    "Accept-Ranges": "bytes",
+                    "ETag": '"stable"',
+                },
+                stream=Interrupted(payload[:split]),
+            )
+        start, end = (int(value) for value in request.headers["Range"][6:].split("-"))
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Length": str(end - start + 1),
+                "Content-Range": f"bytes {start}-{end}/{len(payload)}",
+                "ETag": '"stable"',
+            },
+            stream=Interrupted(b""),
+        )
+
+    sleeps = _mock_download_http(monkeypatch, handle)
+    root = tmp_path / "data"
+    (root / "r2-spool").mkdir(parents=True)
+    spool = root / "r2-spool" / DIGEST
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        with pytest.raises(images.OriginError, match="range_attempt_limit"):
+            images.prepare_spool(db, root, URL, "news.example.org", spool)
+    assert len(requests) == 1 + images.MAX_RANGE_REQUESTS
+    assert sleeps == [2] * images.MAX_RANGE_REQUESTS
+    assert not spool.exists()
+    assert not spool.with_suffix(".tmp").exists()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "missing-etag",
+        "weak-etag",
+        "missing-ranges",
+        "http-origin",
+        "range-ignored",
+        "range-redirect",
+        "changed-etag",
+        "wrong-content-range",
+        "encoded-range",
+    ],
+)
+def test_invalid_or_unverifiable_resume_discards_partial_spool(tmp_path, monkeypatch, scenario):
+    payload = PNG + b"\0" * (200_000 - len(PNG))
+    monkeypatch.setattr(images, "MAX_BYTES", len(payload))
+    split = 65536
+    requests = []
+
+    class Interrupted(httpx.SyncByteStream):
+        def __init__(self, prefix):
+            self.prefix = prefix
+
+        def __iter__(self):
+            yield self.prefix
+            raise httpx.ReadError("mock interrupted body")
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            headers = {
+                "Content-Length": str(len(payload)),
+                "Accept-Ranges": "bytes",
+                "ETag": '"stable"',
+            }
+            if scenario == "missing-etag":
+                del headers["ETag"]
+            elif scenario == "weak-etag":
+                headers["ETag"] = 'W/"stable"'
+            elif scenario == "missing-ranges":
+                del headers["Accept-Ranges"]
+            return httpx.Response(200, headers=headers, stream=Interrupted(payload[:split]))
+
+        if scenario == "range-ignored":
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(len(payload))},
+                stream=httpx.ByteStream(payload),
+            )
+        if scenario == "range-redirect":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://other.example.org/image.png"},
+            )
+        headers = {
+            "Content-Length": str(len(payload) - split),
+            "Content-Range": f"bytes {split}-{len(payload) - 1}/{len(payload)}",
+            "ETag": '"stable"',
+        }
+        if scenario == "changed-etag":
+            headers["ETag"] = '"changed"'
+        elif scenario == "wrong-content-range":
+            headers["Content-Range"] = f"bytes {split + 1}-{len(payload) - 1}/{len(payload)}"
+        elif scenario == "encoded-range":
+            headers["Content-Encoding"] = "gzip"
+            return httpx.Response(
+                206,
+                headers=headers,
+                stream=httpx.ByteStream(payload[split:]),
+            )
+        return httpx.Response(
+            206,
+            headers=headers,
+            stream=httpx.ByteStream(payload[split:]),
+        )
+
+    sleeps = _mock_download_http(monkeypatch, handle)
+    root = tmp_path / "data"
+    spool_dir = root / "r2-spool"
+    spool_dir.mkdir(parents=True)
+    spool = spool_dir / DIGEST
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        url = URL.replace("https://", "http://") if scenario == "http-origin" else URL
+        with pytest.raises(images.OriginError):
+            images.prepare_spool(db, root, url, "news.example.org", spool)
+    assert not spool.exists()
+    assert not spool.with_suffix(".tmp").exists()
+    assert len(requests) == (
+        1 if scenario in {"missing-etag", "weak-etag", "missing-ranges", "http-origin"} else 2
+    )
+    assert sleeps == (
+        [] if scenario in {"missing-etag", "weak-etag", "missing-ranges", "http-origin"} else [2]
+    )
+
+
+def test_range_429_preserves_retry_after_and_discards_partial_spool(tmp_path, monkeypatch):
+    payload = PNG + b"\0" * (200_000 - len(PNG))
+    monkeypatch.setattr(images, "MAX_BYTES", len(payload))
+    monkeypatch.setattr(images.time, "time", lambda: 1_000)
+    split = 65536
+    requests = []
+
+    class Interrupted(httpx.SyncByteStream):
+        def __init__(self, prefix):
+            self.prefix = prefix
+
+        def __iter__(self):
+            yield self.prefix
+            raise httpx.ReadError("mock interrupted body")
+
+    def handle(request):
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                200,
+                headers={
+                    "Content-Length": str(len(payload)),
+                    "Accept-Ranges": "bytes",
+                    "ETag": '"stable"',
+                },
+                stream=Interrupted(payload[:split]),
+            )
+        return httpx.Response(429, headers={"Retry-After": "120"})
+
+    sleeps = _mock_download_http(monkeypatch, handle)
+    root = tmp_path / "data"
+    (root / "r2-spool").mkdir(parents=True)
+    bucket = Mock()
+    bucket.exists.return_value = False
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        result = images.archive_one(bucket, db, db, root, (DIGEST, URL, "news.example.org", 0))
+        assert result == "origin_http_429"
+        assert db.execute("SELECT retry_at FROM origin_cooldown").fetchone() == (1120,)
+    assert len(requests) == 2
+    assert sleeps == [2]
+    bucket.put.assert_not_called()
+    assert not (root / "r2-spool" / DIGEST).exists()
+    assert not (root / "r2-spool" / DIGEST).with_suffix(".tmp").exists()
 
 
 @pytest.mark.parametrize(
     ("length", "reason"),
-    [(None, "too_large"), ("65537", "too_large"), ("18", "length_mismatch")],
+    [
+        (None, "too_large"),
+        ("65537", "too_large"),
+        ("9999999999999999999999", "too_large"),
+        ("missing", "invalid_length"),
+        ("65536, 65536", "invalid_length"),
+        ("18", "length_mismatch"),
+        ("1", "length_mismatch"),
+    ],
 )
 def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypatch, length, reason):
     monkeypatch.setattr(images, "MAX_BYTES", 65536)
@@ -590,8 +956,8 @@ def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypat
 
     class Chunks(httpx.SyncByteStream):
         def __iter__(self):
-            if length == "65537":
-                pytest.fail("the oversized declared length should be rejected before reading")
+            if length not in (None, "18", "1"):
+                pytest.fail("invalid or oversized headers should be rejected before reading")
             yield PNG
             if length is None:
                 yield b"A" * 65536
@@ -609,6 +975,8 @@ def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypat
             images.archive_one(bucket, db, db, tmp_path, (DIGEST, URL, "news.example.org", 0))
             == reason
         )
+        expected_status = "retry" if reason == "length_mismatch" else reason
+        assert db.execute("SELECT status FROM result").fetchone() == (expected_status,)
     bucket.put.assert_not_called()
     assert not list((tmp_path / "r2-spool").iterdir())
 
@@ -616,7 +984,7 @@ def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypat
 def test_size_retry_is_once_scoped_and_honors_cooldown():
     with closing(sqlite3.connect(":memory:")) as db:
         images.initialize(db)
-        db.execute("UPDATE r2_cursor SET last_row=? WHERE id=3", (10 * 1024**2,))
+        db.execute("UPDATE r2_cursor SET last_row=? WHERE id=3", (image_archive.MAX_BYTES,))
         host = "news.example.org"
         db.execute("INSERT INTO r2_sources VALUES(?,?,?,?,?)", (DIGEST, URL, host, "2025", 1))
         db.execute(
@@ -625,6 +993,9 @@ def test_size_retry_is_once_scoped_and_honors_cooldown():
         for server, key, status in [
             (images.SERVER, DIGEST, "too_large"),
             (images.SERVER, "other", "origin_http_403"),
+            (images.SERVER, "bad-length", "invalid_length"),
+            (images.SERVER, "transient", "retry"),
+            (images.SERVER, "archived", "archived"),
             ("other-server", DIGEST, "too_large"),
         ]:
             db.execute("INSERT INTO result VALUES(?,?,?,9999999999,?)", (server, key, status, host))

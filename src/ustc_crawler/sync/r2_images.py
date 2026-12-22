@@ -27,9 +27,10 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 from ..archive_paths import archive_path
-from ..http import USER_AGENT
-from .image_archive import HASH, MAX_BYTES, RASTER_TYPES, LocalImage, _origin_retry_at
+from ..http import USER_AGENT, _bounded_content_length
+from .image_archive import HASH, RASTER_TYPES, LocalImage, _origin_retry_at
 
+MAX_BYTES = 128 * 1024**2
 PREFIX = "publications/images/url-sha256/"
 BUCKET = "life-ustc-publications"
 HOST = re.compile(r"[a-z0-9.-]{1,253}\Z")
@@ -37,6 +38,9 @@ NUMERIC_HOST = re.compile(
     r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+)){0,3}\Z",
     re.IGNORECASE,
 )
+RANGE_BYTES = 16 * 1024**2
+MAX_RANGE_REQUESTS = (MAX_BYTES + RANGE_BYTES - 1) // RANGE_BYTES
+STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"\Z')
 
 
 class ImageBucket:
@@ -404,9 +408,79 @@ def raster_type(body: bytes | mmap.mmap) -> str:
     raise OriginError("invalid_image")
 
 
+def _raise_origin_status(response):
+    if response.status_code == 429:
+        raise OriginError(
+            "origin_http_429",
+            _origin_retry_at(response.headers.get("Retry-After"), time.time()),
+        )
+    raise OriginError(f"origin_http_{response.status_code}")
+
+
+def _range_supported(response):
+    return any(
+        token.strip().lower() == "bytes"
+        for token in response.headers.get("Accept-Ranges", "").split(",")
+    )
+
+
+def _resume_download(client, target, request_host, address, etag, total, offset):
+    requests = 0
+    pinned = target.copy_with(host=str(address))
+    while offset < total:
+        if requests >= MAX_RANGE_REQUESTS:
+            raise OriginError("range_attempt_limit")
+        time.sleep(2)
+        end = min(total - 1, offset + RANGE_BYTES - 1)
+        range_size = end - offset + 1
+        requests += 1
+        headers = {
+            "Host": request_host,
+            "Range": f"bytes={offset}-{end}",
+            "If-Range": etag,
+        }
+        try:
+            with client.stream(
+                "GET",
+                pinned,
+                headers=headers,
+                extensions={"sni_hostname": request_host},
+            ) as response:
+                if response.status_code == 429 or response.status_code in (403, 404, 410):
+                    _raise_origin_status(response)
+                if response.status_code != 206:
+                    raise OriginError("range_response_invalid")
+                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raise OriginError("unexpected_encoding")
+                if response.headers.get("ETag") != etag:
+                    raise OriginError("range_validator_changed")
+                expected_range = f"bytes {offset}-{end}/{total}"
+                if response.headers.get("Content-Range") != expected_range:
+                    raise OriginError("range_response_invalid")
+                if response.headers.get("Content-Length") != str(range_size):
+                    raise OriginError("range_response_invalid")
+
+                received = 0
+                try:
+                    for piece in response.iter_raw(chunk_size=65536):
+                        if received + len(piece) > range_size:
+                            raise OriginError("length_mismatch")
+                        received += len(piece)
+                        offset += len(piece)
+                        yield piece
+                except httpx.TransportError:
+                    # Re-request only the missing suffix using the same strong
+                    # validator. A failed range never turns into a full GET.
+                    pass
+        except httpx.TransportError:
+            # A connection failure before response headers is bounded by the
+            # same request count and pinned target as a body interruption.
+            continue
+    return
+
+
 def download(url, host):
-    # One isolated client per source. Pin the validated address for connection,
-    # preserving the registered hostname for Host and TLS certificate checks.
+    # Pin each validated target to a public address while retaining Host and SNI.
     with httpx.Client(
         trust_env=False,
         timeout=10,
@@ -433,39 +507,66 @@ def download(url, host):
             if not ips or not all(ip.is_global and not ip.is_multicast for ip in ips):
                 raise OriginError("origin_redirect_disallowed")
             address = min(ips, key=lambda ip: ip.version)
+            pinned = target.copy_with(host=str(address))
             with client.stream(
                 "GET",
-                target.copy_with(host=str(address)),
+                pinned,
                 headers={"Host": request_host},
                 extensions={"sni_hostname": request_host},
             ) as response:
                 if response.is_redirect and response.has_redirect_location:
                     url = str(target.join(response.headers["location"]))
                     continue
-                if response.status_code == 429:
-                    raise OriginError(
-                        "origin_http_429",
-                        _origin_retry_at(response.headers.get("Retry-After"), time.time()),
-                    )
+                if response.status_code == 429 or response.status_code in (403, 404, 410):
+                    _raise_origin_status(response)
                 if response.status_code != 200:
                     raise OriginError(f"origin_http_{response.status_code}")
-                length = response.headers.get("Content-Length")
-                if length is not None and (
-                    not length.isdecimal() or len(length) > 16 or int(length) > MAX_BYTES
-                ):
-                    raise OriginError("too_large")
-                size = 0
                 if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                     raise OriginError("unexpected_encoding")
-                for piece in response.iter_raw(chunk_size=65536):
-                    size += len(piece)
-                    if size > MAX_BYTES:
+                length = response.headers.get("Content-Length")
+                expected_size = None
+                if length is not None:
+                    expected_size = _bounded_content_length(length, MAX_BYTES)
+                    if expected_size is None:
+                        raise OriginError("invalid_length")
+                    if expected_size > MAX_BYTES:
                         raise OriginError("too_large")
-                    yield piece
-                if length is not None and int(length) != size:
-                    raise OriginError("length_mismatch")
-                return
-    raise OriginError("origin_redirect_limit")
+
+                etag = response.headers.get("ETag")
+                resumable = (
+                    target.scheme == "https"
+                    and expected_size is not None
+                    and expected_size > 0
+                    and bool(etag and STRONG_ETAG.fullmatch(etag))
+                    and _range_supported(response)
+                )
+                size = 0
+                interrupted = False
+                try:
+                    for piece in response.iter_raw(chunk_size=65536):
+                        size += len(piece)
+                        if size > MAX_BYTES:
+                            raise OriginError("too_large")
+                        if expected_size is not None and size > expected_size:
+                            raise OriginError("length_mismatch")
+                        yield piece
+                except httpx.TransportError:
+                    interrupted = True
+
+                if expected_size is not None and size == expected_size:
+                    return
+                if expected_size is None and not interrupted:
+                    return
+                if not resumable or size >= expected_size:
+                    if expected_size is not None and size != expected_size:
+                        raise OriginError("length_mismatch")
+                    raise OriginError("fetch_failed")
+                resume = (target, request_host, address, etag, expected_size, size)
+                break
+        else:
+            raise OriginError("origin_redirect_limit")
+
+        yield from _resume_download(client, *resume)
 
 
 def cached(crawler, root, url):
@@ -473,7 +574,8 @@ def cached(crawler, root, url):
         "SELECT local_path,size,sha256 FROM media WHERE url=? AND status='ok'", (url,)
     ).fetchone()
     if row and row[0] and row[1] and 0 < row[1] <= MAX_BYTES and row[2]:
-        return LocalImage(archive_path(root, row[0]), row[1], row[2], "", root).open_verified()
+        local = LocalImage(archive_path(root, row[0]), row[1], row[2], "", root)
+        return local.open_verified(max_bytes=MAX_BYTES)
     return nullcontext()
 
 
@@ -551,6 +653,7 @@ def archive_one(bucket, db, crawler, root, job):
         if reason in {
             "existing_invalid",
             "invalid_image",
+            "invalid_length",
             "too_large",
             "origin_http_403",
             "origin_http_404",
