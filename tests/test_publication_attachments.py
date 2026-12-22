@@ -1459,6 +1459,95 @@ def test_secondary_document_backlogs_rotate_without_rediscovering_articles(
         }
 
 
+def test_one_secondary_slot_rotates_overdue_listing_and_document_recovery(
+    make_store, make_source_config, tmp_path
+):
+    documents = make_source_config(id="documents", seed_urls=[ROOT])
+    channel_seed = "https://science.example.test/"
+    channel = make_source_config(
+        id="channel", allowed_hosts=["science.example.test"], seed_urls=[channel_seed]
+    )
+    store = make_store([documents, channel])
+    units = tmp_path / "units.json"
+    units.write_text('{"units":[]}', encoding="utf-8")
+    now = datetime.fromisoformat("2026-12-23T00:00:00+08:00")
+    queued = now - timedelta(days=3)
+    listing = channel_seed + "2635/list.htm"
+    store.enqueue(listing, channel.id, 2, channel_seed)
+    store.save_page(
+        PageDocument(
+            listing,
+            listing,
+            200,
+            "text/html",
+            queued.isoformat(),
+            "",
+            listing,
+            "",
+            [],
+            [],
+            page_kind="news_listing",
+            access_mode="public",
+        ),
+        channel.id,
+        2,
+        channel_seed,
+    )
+    article = extract_page(URL, _html(), "text/html", documents.id).article
+    store.save_article_and_enqueue_for_sync(article, document_urls=set(DOCUMENTS))
+    assert _batch(store, "body")
+    IngestionOutbox(store.database).mark_batch("body", status="acked")
+    with patch("ustc_crawler.store.utc_now", return_value=queued.isoformat()):
+        for url in DOCUMENTS:
+            store.enqueue(url, documents.id, 3, URL)
+    with patch("ustc_crawler.store.utc_now", return_value=now.isoformat()):
+        for config in (documents, channel):
+            store.enqueue(config.seed_urls[0], config.id)
+            store.mark_done(config.seed_urls[0])
+
+    options = CrawlOptions(
+        db_path=str(store.db_path),
+        data_dir=str(store.data_dir),
+        units_path=str(units),
+        incremental=True,
+        secondary_sources=1,
+        max_pages=1,
+        max_pages_per_source=1,
+        concurrency=1,
+        news_first=False,
+    )
+    requests = []
+
+    async def fetch(url, **kwargs):
+        requests.append(url)
+        if url in DOCUMENTS:
+            return FetchResponse(url, url, 200, "application/pdf", {}, DOCUMENTS[url])
+        return FetchResponse(url, url, 200, "application/xml", {}, b"<urlset/>")
+
+    with (
+        patch("ustc_crawler.crawl.load_config") as load_config,
+        patch("ustc_crawler.crawl.Fetcher.fetch", side_effect=fetch),
+    ):
+        load_config.side_effect = lambda path, include_supplemental=False: (
+            [documents, channel] if include_supplemental else [],
+            "",
+        )
+        for minute, expected in enumerate((documents, channel, documents), start=1):
+            observed = now + timedelta(minutes=minute)
+            with (
+                patch("ustc_crawler.crawl.time.time", return_value=observed.timestamp()),
+                patch("ustc_crawler.crawl.datetime") as clock,
+                patch("ustc_crawler.store.utc_now", return_value=observed.isoformat()),
+            ):
+                clock.now.return_value = observed
+                result = run_crawl(options)
+            assert result["secondary_sources"] == [expected.id]
+            assert result["processed"] == 1
+            assert result["attachment_updates"] == int(expected == documents)
+    assert set(requests[::2]) == DOCUMENTS.keys()
+    assert requests[1].startswith(channel_seed) and requests[1].endswith("sitemap.xml")
+
+
 def test_secondary_document_recovery_ignores_ineligible_frontier(
     make_store, make_source_config, tmp_path
 ):
