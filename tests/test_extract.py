@@ -1045,9 +1045,15 @@ class ExtractTests(unittest.TestCase):
         <table><tr><td><img src="/__local/poster.jpg" orisrc="/__local/original.jpg"
         vurl="/_vsl/abcdef/01234567/12345" vsbhref="vurl"
         alt="undefined" title="undefined"></td><td>图片说明</td></tr></table>
+        <figure><img src="/_upload/article/images/ab/cd/news.png" orisrc="/__local/old-news.png"
+        vurl="/_vsl/abcdef/01234567/13333?e=.png" vsbhref="vurl" alt="undefined">
+        <figcaption>原图说明</figcaption></figure>
         <p><img src="/__local/real.jpg" orisrc="/__local/real-original.jpg"
         vurl="/_vsl/abcdef/01234567/23456" vsbhref="vurl"
         alt="校园现场" title="现场照片"></p>
+        <p><img src="/_upload/article/images/ab/cd/lazy.jpg" data-src="/__local/actual.jpg"
+        orisrc="/__local/old-lazy.jpg" vurl="/_vsl/abcdef/01234567/14444?e=.jpg"
+        vsbhref="vurl" alt="undefined"></p>
         <p><img src="/__local/ordinary.jpg" alt="undefined" title="undefined"></p>
         <p><script name="_videourl" vurl="/__local/clip.mp4?e=.mp4">showVsbVideo()</script></p>
         </div></body></html>"""
@@ -1058,6 +1064,9 @@ class ExtractTests(unittest.TestCase):
         images = {image.url.rsplit("/", 1)[-1]: image for image in page.article.images}
         poster = images["poster.jpg"]
         self.assertEqual((poster.alt, poster.title), ("", ""))
+        news = images["news.png"]
+        self.assertEqual((news.alt, news.title, news.caption), ("", "", "原图说明"))
+        self.assertEqual((images["actual.jpg"].alt, images["actual.jpg"].title), ("undefined", ""))
         self.assertEqual(
             (images["real.jpg"].alt, images["real.jpg"].title), ("校园现场", "现场照片")
         )
@@ -1070,6 +1079,7 @@ class ExtractTests(unittest.TestCase):
         poster_url = local_image_url(root + "/__local/poster.jpg")
         ordinary_url = local_image_url(root + "/__local/ordinary.jpg")
         self.assertIn(f"![]({poster_url})", page.article.body_markdown)
+        self.assertIn(f"![]({local_image_url(news.url)})", page.article.body_markdown)
         self.assertNotIn(f"![undefined]({poster_url})", page.article.body_markdown)
         self.assertIn(f'![undefined]({ordinary_url} "undefined")', page.article.body_markdown)
         self.assertIn("普通文字 undefined", page.article.body_markdown)
