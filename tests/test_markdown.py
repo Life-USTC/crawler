@@ -1855,6 +1855,110 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertIn("文字", md)
         self.assertIn(f"![活动照片]({local_image_url(image)})", md)
 
+    def test_blocked_ueditor_attachment_icon_is_omitted_but_file_link_remains(self) -> None:
+        base = "https://hsss.ustc.edu.cn/2022/0602/c20043a557332/page.htm"
+        icon = "http://203.0.113.10:8081/UEditor/dialogs/attachment/fileTypeImages/icon_rar.gif"
+        target = "https://gradschool.ustc.edu.cn/static/upload/article/ueditor/a.rar"
+        html = f'<p>附件：<img src="{icon}"> <a href="{target}">B类项目招生资料-2022.rar</a></p>'
+        sources = {image_source_hash(icon): icon}
+
+        self.assertFalse(image_source_urls(html, base_url=base))
+        md = html_to_markdown(
+            html,
+            base_url=base,
+            image_sources=sources,
+            strict_image_sources=True,
+        )
+
+        self.assertNotIn(local_image_url(icon), md)
+        self.assertIn("附件：", md)
+        self.assertIn(f"[B类项目招生资料-2022.rar]({target})", md)
+
+    def test_ueditor_attachment_icon_requires_the_exact_blocked_icon_shape(self) -> None:
+        base = "https://hsss.ustc.edu.cn/2022/0602/c20043a557332/page.htm"
+        blocked_icon = (
+            "http://203.0.113.10:8081/UEditor/dialogs/attachment/fileTypeImages/icon_rar.gif"
+        )
+        cases = {
+            "ordinary_image": (
+                '<img src="/images/icon_rar.gif"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "numeric_host_body_photo": (
+                '<img src="http://203.0.113.10:8081/images/article-photo.jpg"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "dns_host": (
+                '<img src="https://images.example.edu:8081/UEditor/dialogs/attachment/fileTypeImages/icon_rar.gif"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "default_port": (
+                '<img src="http://203.0.113.10:80/UEditor/dialogs/attachment/fileTypeImages/icon_rar.gif"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "mismatched_suffix": (
+                f'<img src="{blocked_icon}"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.pdf">A.pdf</a>'
+            ),
+            "nonadjacent_link": (
+                f'<img src="{blocked_icon}"> 图注 '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "caption_before_icon": (
+                f'说明：<img src="{blocked_icon}"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "figure_caption": (
+                f'<figure><p><img src="{blocked_icon}"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+                "</p><figcaption>图注</figcaption></figure>"
+            ),
+            "authored_alt": (
+                f'<img src="{blocked_icon}" alt="文件图标"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "linked_icon": (
+                f'<a href="https://gradschool.ustc.edu.cn/forms/a.rar"><img src="{blocked_icon}"></a>'
+            ),
+            "download_button": (
+                f'<img src="{blocked_icon}"> '
+                '<a download="a.rar" href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+        }
+
+        for name, fragment in cases.items():
+            with self.subTest(name=name):
+                html = f"<p>{fragment}</p>"
+                expected = image_source_urls(html, base_url=base)
+                self.assertEqual(len(expected), 1)
+                md = html_to_markdown(
+                    html,
+                    base_url=base,
+                    image_sources={image_source_hash(expected[0]): expected[0]},
+                    strict_image_sources=True,
+                )
+                self.assertIn(local_image_url(expected[0]), md)
+
+    def test_ueditor_icon_type_matches_its_document_extension_family(self) -> None:
+        base = "https://careers.ustc.edu.cn/info/1/2.htm"
+        for icon_type, suffix in (("doc", ".docx"), ("pdf", ".pdf"), ("xls", ".xlsx")):
+            with self.subTest(icon_type=icon_type, suffix=suffix):
+                icon = (
+                    "http://203.0.113.10:8081/UEditor/dialogs/attachment/fileTypeImages/"
+                    f"icon_{icon_type}.gif"
+                )
+                target = f"https://careers.ustc.edu.cn/files/form{suffix}"
+                html = f'<p><img src="{icon}"> <a href="{target}">申请表{suffix}</a></p>'
+                self.assertFalse(image_source_urls(html, base_url=base))
+                md = html_to_markdown(
+                    html,
+                    base_url=base,
+                    image_sources={image_source_hash(icon): icon},
+                    strict_image_sources=True,
+                )
+                self.assertNotIn(local_image_url(icon), md)
+                self.assertIn(f"[申请表{suffix}]({target})", md)
+
     def test_only_verified_vsb_poster_placeholder_pair_is_removed_in_tables(self) -> None:
         base = "https://www.ustc.edu.cn/info/1364/21951.htm"
         sources = [
