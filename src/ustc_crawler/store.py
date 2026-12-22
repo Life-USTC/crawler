@@ -342,6 +342,18 @@ def utc_now() -> str:
 # bounded number of times before switching to a weekly retry on shallow rediscovery.
 MAX_FRONTIER_ATTEMPTS = 5
 EXHAUSTED_RETRY_DELAY = timedelta(days=7)
+_CURRENT_LISTING_KINDS = {"news_listing", "feed"}
+_TRANSIENT_FETCH_ERRORS = {
+    "ConnectError",
+    "ConnectTimeout",
+    "PoolTimeout",
+    "ProxyError",
+    "ReadError",
+    "ReadTimeout",
+    "RemoteProtocolError",
+    "WriteError",
+    "WriteTimeout",
+}
 _ZHC_REFRESH_NOTE = "ZHC rolling refresh "
 
 
@@ -353,6 +365,11 @@ def zhc_frontier_refresh_day(note: str | None) -> date | None:
         return date.fromisoformat(note.removeprefix(_ZHC_REFRESH_NOTE).partition("\n")[0])
     except ValueError:
         return None
+
+
+def _is_transient_fetch_error(error: str) -> bool:
+    error_type, separator, _ = error.partition(":")
+    return bool(separator and error_type in _TRANSIENT_FETCH_ERRORS)
 
 
 @dataclass(slots=True)
@@ -1078,6 +1095,32 @@ class Store:
         digest: str | None = None,
         duplicate_resolved: bool = False,
     ) -> Path | None:
+        saved_page_kind = page.page_kind
+        if (
+            page.status == 0
+            and not page.blocked_by_robots
+            and _is_transient_fetch_error(page.error)
+            and depth <= 3
+        ):
+            previous = self._core.execute(
+                """SELECT source_id,status,access_mode,blocked_by_robots,page_kind,depth
+                   FROM pages WHERE url=?""",
+                (page.requested_url,),
+            ).fetchone()
+            if (
+                previous
+                and previous["source_id"] == source_id
+                and previous["status"] == 200
+                and previous["access_mode"] == "public"
+                and not previous["blocked_by_robots"]
+                and previous["depth"] <= 3
+                and previous["page_kind"] in _CURRENT_LISTING_KINDS
+            ):
+                # Keep the last verified kind so the shallow listing reset can
+                # grant this known listing one retry after a transport failure.
+                # The current status, access mode, timestamp, and error below
+                # still describe the failed fetch.
+                saved_page_kind = previous["page_kind"]
         raw_path: Path | None = None
         if page.html:
             content = page.raw_body or page.html.encode("utf-8", errors="replace")
@@ -1134,7 +1177,7 @@ class Store:
                 page.canonical_url,
                 page.error,
                 int(page.blocked_by_robots),
-                page.page_kind,
+                saved_page_kind,
                 page.access_mode,
                 page.value_score,
                 page.value_tier,
