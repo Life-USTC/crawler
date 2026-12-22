@@ -3,10 +3,11 @@ from __future__ import annotations
 import posixpath
 import re
 from io import BytesIO
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from zipfile import BadZipFile, ZipFile
 
-from .rar import valid_rar
+from .rar import valid_rar, valid_rar_file
 
 TRACKING_QUERY_KEYS = {
     "fbclid",
@@ -264,7 +265,118 @@ def document_download_error(url: str, body: bytes) -> str:
         return "document download returned an invalid or empty ZIP package"
     if archive == ".rar" and not valid_rar(body):
         return "document download returned an invalid or empty RAR archive"
+    if _media_download_error(url, body):
+        return "media download returned an invalid or unsupported payload"
     return ""
+
+
+def _package_members_file(path: str | Path) -> set[str]:
+    target = Path(path)
+    try:
+        size = target.stat().st_size
+        with target.open("rb") as handle:
+            tail_size = min(size, 65_557)
+            handle.seek(size - tail_size)
+            tail = handle.read(tail_size)
+        end = tail.rfind(b"PK\x05\x06")
+        if end < 0 or end + 22 > len(tail):
+            return set()
+        end_offset = size - tail_size + end
+        entries_on_disk = int.from_bytes(tail[end + 8 : end + 10], "little")
+        entries = int.from_bytes(tail[end + 10 : end + 12], "little")
+        directory_size = int.from_bytes(tail[end + 12 : end + 16], "little")
+        directory_offset = int.from_bytes(tail[end + 16 : end + 20], "little")
+        comment_size = int.from_bytes(tail[end + 20 : end + 22], "little")
+        zip64_locator = False
+        if end_offset >= 20:
+            with target.open("rb") as handle:
+                handle.seek(end_offset - 20)
+                zip64_locator = handle.read(4) == b"PK\x06\x07"
+        if (
+            zip64_locator
+            or entries_on_disk == 0xFFFF
+            or entries == 0xFFFF
+            or directory_size == 0xFFFFFFFF
+            or directory_offset == 0xFFFFFFFF
+            or entries > 8192
+            or entries_on_disk != entries
+            or directory_size > 8 * 1024 * 1024
+            or directory_offset + directory_size > end_offset
+            or end + 22 + comment_size > len(tail)
+        ):
+            return set()
+        with ZipFile(target) as package, target.open("rb") as handle:
+            entries = package.infolist()
+            if len(entries) > 8192:
+                return set()
+            members: set[str] = set()
+            for entry in entries:
+                offset = entry.header_offset
+                if offset < 0 or offset + 30 > size:
+                    return set()
+                handle.seek(offset)
+                header = handle.read(30)
+                if len(header) != 30 or header[:4] != b"PK\x03\x04":
+                    return set()
+                name_size = int.from_bytes(header[26:28], "little")
+                extra_size = int.from_bytes(header[28:30], "little")
+                end = offset + 30 + name_size + extra_size + entry.compress_size
+                if not name_size or end > size:
+                    return set()
+                if entry.file_size and not entry.is_dir():
+                    members.add(entry.filename)
+            return members
+    except (BadZipFile, ValueError, NotImplementedError, OSError):
+        return set()
+
+
+def document_download_file_error(url: str, path: str | Path, head: bytes) -> str:
+    """Validate large local document bytes without loading the object in memory."""
+
+    if looks_like_document_error(head):
+        return "document download returned an HTML error page"
+    archive = archive_suffix(url)
+    if archive == ".zip" and not _package_members_file(path):
+        return "document download returned an invalid or empty ZIP package"
+    if archive == ".rar" and not valid_rar_file(path):
+        return "document download returned an invalid or empty RAR archive"
+    if _media_download_error(url, head):
+        return "media download returned an invalid or unsupported payload"
+    return ""
+
+
+def _media_download_error(url: str, head: bytes) -> bool:
+    suffix = posixpath.splitext(asset_path_for_suffix(urlsplit(url).path))[1].lower()
+    if suffix in {".mp4", ".m4a", ".mov"}:
+        offset = 0
+        for _ in range(8):
+            if offset + 8 > len(head):
+                break
+            box_size = int.from_bytes(head[offset : offset + 4], "big")
+            box_type = head[offset + 4 : offset + 8]
+            if box_type == b"ftyp":
+                return box_size < 16 or offset + 16 > len(head)
+            if box_size == 1:
+                if offset + 16 > len(head):
+                    break
+                box_size = int.from_bytes(head[offset + 8 : offset + 16], "big")
+            if box_size < 8 or offset + box_size > len(head):
+                break
+            offset += box_size
+        return True
+    if suffix in {".webm", ".mkv"}:
+        return not head.startswith(b"\x1aE\xdf\xa3")
+    if suffix == ".avi":
+        return len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"AVI "
+    if suffix == ".wav":
+        return len(head) < 12 or head[:4] != b"RIFF" or head[8:12] != b"WAVE"
+    if suffix == ".ogg":
+        return not head.startswith(b"OggS")
+    if suffix == ".mp3":
+        return not head.startswith(b"ID3") and not (
+            len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0
+        )
+    return False
 
 
 def download_media_type(url: str, declared: str, body: bytes) -> str:
@@ -284,6 +396,30 @@ def download_media_type(url: str, declared: str, body: bytes) -> str:
     if suffix not in _OFFICE_DOCUMENTS:
         return declared
     members = _package_members(body)
+    return _office_media_type(suffix, declared, members)
+
+
+def download_media_type_file(url: str, declared: str, path: str | Path, head: bytes) -> str:
+    """Normalize an Office label using bounded central-directory reads from disk."""
+    if archive := archive_suffix(url):
+        return _ARCHIVES[archive]
+    declared_type = declared.partition(";")[0].strip().lower()
+    if not head.startswith(b"PK\x03\x04") or declared_type not in {
+        "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.ms-powerpoint",
+        "application/octet-stream",
+        "application/zip",
+        "text/plain",
+    }:
+        return declared
+    suffix = posixpath.splitext(asset_path_for_suffix(urlsplit(url).path))[1].lower()
+    if suffix not in _OFFICE_DOCUMENTS:
+        return declared
+    return _office_media_type(suffix, declared, _package_members_file(path))
+
+
+def _office_media_type(suffix: str, declared: str, members: set[str]) -> str:
     main, subtype = _OFFICE_DOCUMENTS[suffix]
     parts = {part for part, _ in _OFFICE_DOCUMENTS.values() if part in members}
     if "[Content_Types].xml" not in members or parts != {main}:

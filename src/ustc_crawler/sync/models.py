@@ -35,7 +35,9 @@ MAX_PUBLICATION_OBJECTS = 200
 MAX_PUBLICATION_BATCH_ITEMS = 100
 MAX_PUBLICATION_BATCH_SOURCES = 500
 MAX_OBJECT_PLAN_OBJECTS = 100
-MAX_OBJECT_SIZE = 32 * 1024 * 1024
+MAX_INLINE_OBJECT_SIZE = 32 * 1024 * 1024
+MAX_OBJECT_SIZE = 2**31 - 1
+UPLOAD_CHUNK_SIZE = 16 * 1024 * 1024
 MAX_PUBLICATION_TITLE_LENGTH = 1_000
 MAX_PUBLICATION_AUTHOR_LENGTH = 500
 MAX_PUBLICATION_CATEGORY_LENGTH = 500
@@ -258,6 +260,15 @@ class ObjectManifest(ProtocolModel):
 
     _validate_source_url = field_validator("source_url")(_validate_optional_url)
 
+    @model_validator(mode="after")
+    def validate_size_for_kind(self) -> ObjectManifest:
+        if (
+            self.kind in {"body_html", "body_markdown", "raw_page"}
+            and self.size > MAX_INLINE_OBJECT_SIZE
+        ):
+            raise ValueError("publication text objects exceed the 32 MiB limit")
+        return self
+
 
 class LocalObjectManifest(ObjectManifest):
     """An object manifest plus the immutable local spool path.
@@ -384,7 +395,23 @@ class PublicationObjectUploadResponse(ProtocolModel):
     batch_id: str = Field(alias="batchId", min_length=1)
     kind: ObjectKind
     sha256: Sha256
-    status: Literal["linked"]
+    status: Literal["linked", "partial"]
+    next_offset: int | None = Field(
+        default=None,
+        alias="nextOffset",
+        ge=UPLOAD_CHUNK_SIZE,
+        lt=MAX_OBJECT_SIZE,
+        multiple_of=UPLOAD_CHUNK_SIZE,
+    )
+
+    @model_validator(mode="after")
+    def validate_upload_result(self) -> PublicationObjectUploadResponse:
+        if self.status == "partial":
+            if self.kind not in {"asset", "media"} or self.next_offset is None:
+                raise ValueError("only file parts can acknowledge a nextOffset")
+        elif "next_offset" in self.model_fields_set:
+            raise ValueError("complete uploads cannot include a nextOffset")
+        return self
 
 
 class PublicationImageMetadata(ProtocolModel):

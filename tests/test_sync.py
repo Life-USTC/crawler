@@ -23,10 +23,13 @@ from ustc_crawler.markdown import html_to_markdown, image_source_hash, local_ima
 from ustc_crawler.models import ArticleDocument, ImageRef, SourceConfig, sanitize_text
 from ustc_crawler.store import Store, article_bundle_path
 from ustc_crawler.sync.models import (
+    MAX_INLINE_OBJECT_SIZE,
+    MAX_OBJECT_SIZE,
     IngestionBatch,
     IngestionPublication,
     ObjectManifest,
     PublicationObjectPlanRequest,
+    PublicationObjectUploadResponse,
     PublicationSourceDescriptor,
     TombstonePublication,
     build_ingestion_batch,
@@ -45,6 +48,57 @@ FIXTURE = Path(__file__).parent / "fixtures" / "ingestion_batch.json"
 
 
 class IngestionProtocolTests(unittest.TestCase):
+    def test_large_asset_limit_does_not_expand_text_objects(self) -> None:
+        digest = hashlib.sha256(b"x").hexdigest()
+        self.assertEqual(
+            ObjectManifest(
+                kind="asset", sha256=digest, size=MAX_OBJECT_SIZE, contentType="video/mp4"
+            ).size,
+            MAX_OBJECT_SIZE,
+        )
+        with self.assertRaises(ValidationError):
+            ObjectManifest(
+                kind="body_html",
+                sha256=digest,
+                size=MAX_INLINE_OBJECT_SIZE + 1,
+                contentType="text/html",
+            )
+        with self.assertRaises(ValidationError):
+            ObjectManifest(
+                kind="asset",
+                sha256=digest,
+                size=MAX_OBJECT_SIZE + 1,
+                contentType="video/mp4",
+            )
+
+    def test_partial_upload_response_is_strict_and_requires_a_byte_offset(self) -> None:
+        value = {
+            "batchId": "batch",
+            "kind": "asset",
+            "sha256": hashlib.sha256(b"x").hexdigest(),
+            "status": "partial",
+            "nextOffset": 16 * 1024 * 1024,
+        }
+        self.assertEqual(
+            PublicationObjectUploadResponse.model_validate(value).next_offset, value["nextOffset"]
+        )
+        with self.assertRaises(ValidationError):
+            PublicationObjectUploadResponse.model_validate({**value, "extra": True})
+        with self.assertRaises(ValidationError):
+            PublicationObjectUploadResponse.model_validate(
+                {key: val for key, val in value.items() if key != "nextOffset"}
+            )
+        for invalid in (
+            {"kind": "body_html"},
+            {"nextOffset": 1},
+            {"nextOffset": 2**31},
+            {"nextOffset": 16 * 1024 * 1024 + 1},
+            {"status": "linked"},
+            {"status": "linked", "nextOffset": None},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                PublicationObjectUploadResponse.model_validate({**value, **invalid})
+
     @staticmethod
     def _classifier_article(
         url: str,

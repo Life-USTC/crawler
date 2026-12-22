@@ -12,7 +12,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,8 +28,10 @@ from ..archive_paths import archive_path
 from ..db.models import Article, SyncBatch, SyncBatchItem, SyncRun
 from .backfill import sync_backfill
 from .models import (
+    MAX_INLINE_OBJECT_SIZE,
     MAX_OBJECT_PLAN_OBJECTS,
     MAX_PUBLICATION_BATCH_ITEMS,
+    UPLOAD_CHUNK_SIZE,
     IngestionBatch,
     IngestionBatchResponse,
     PublicationObjectPlanItem,
@@ -49,6 +51,8 @@ from .outbox import (
 BATCH_ENDPOINT = "/api/ingestion/publications/batches"
 OBJECT_PLAN_ENDPOINT = "/api/ingestion/publications/objects/plan"
 OBJECT_UPLOAD_PREFIX = "/api/ingestion/publications/objects"
+UPLOAD_CHUNK_TIMEOUT = 300.0
+MAX_LARGE_OBJECT_UPLOADS = 2
 INGESTION_SECRET_ENV = "USTC_CRAWLER_INGESTION_SECRET"
 INGESTION_SECRET_HEADER = "X-Publication-Ingestion-Secret"
 RETRY_STATUS_CODES = frozenset({408, 429})
@@ -85,6 +89,23 @@ SAFE_SERVER_ERROR_CODES = frozenset(
         "unauthorized",
     }
 )
+
+
+def _upload_blocks(data: bytes) -> Iterator[bytes]:
+    """Drop the reference to the part when HTTPX exhausts this request body."""
+    for start in range(0, len(data), 64 * 1024):
+        yield data[start : start + 64 * 1024]
+
+
+def _object_chunk_ranges(size: int) -> tuple[tuple[int, int], ...]:
+    """Return inclusive byte ranges for sequential 16 MiB object chunks."""
+
+    if size < 0:
+        raise ValueError("object size cannot be negative")
+    return tuple(
+        (offset, min(offset + UPLOAD_CHUNK_SIZE, size) - 1)
+        for offset in range(0, size, UPLOAD_CHUNK_SIZE)
+    )
 
 
 def _server_base(server: str) -> str:
@@ -716,9 +737,14 @@ class IngestionSyncClient:
             missing = sorted(
                 (key, item) for key, item in planned.items() if item.status == "upload_required"
             )
-            for window_start in range(0, len(missing), options.object_concurrency):
+            window_size = options.object_concurrency
+            if any(
+                manifest_groups[key][0].manifest.size > MAX_INLINE_OBJECT_SIZE for key, _ in missing
+            ):
+                window_size = min(window_size, MAX_LARGE_OBJECT_UPLOADS)
+            for window_start in range(0, len(missing), window_size):
                 self._raise_if_stopping()
-                window = missing[window_start : window_start + options.object_concurrency]
+                window = missing[window_start : window_start + window_size]
                 pending = [
                     executor.submit(
                         self._upload_object, batch_id, item, manifest_groups[key], options
@@ -792,29 +818,99 @@ class IngestionSyncClient:
         expected_upload_url = f"{self.server}{upload_path}"
         if item.upload_url != expected_upload_url:
             raise SyncProtocolError("object_upload_url_mismatch")
-        # Read only after a slot in the run-level executor is available. All
-        # local aliases must match the immutable digest before uploading bytes.
-        body = self._object_bytes(entries[0], batch_id=batch_id)
-        for entry in entries[1:]:
-            self._object_bytes(entry, batch_id=batch_id)
-        upload = self._api_request(
-            "PUT",
-            upload_path,
-            options=options,
-            headers=item.required_headers.model_dump(by_alias=True, mode="json"),
-            content=body,
-        )
-        self._require_success(upload)
+        if entries[0].manifest.size <= MAX_INLINE_OBJECT_SIZE:
+            # Preserve the established one-request upload for ordinary objects.
+            body = self._object_bytes(entries[0], batch_id=batch_id)
+            for entry in entries[1:]:
+                self._object_bytes(entry, batch_id=batch_id)
+            upload = self._api_request(
+                "PUT",
+                upload_path,
+                options=options,
+                headers=item.required_headers.model_dump(by_alias=True, mode="json"),
+                content=body,
+            )
+            upload_response = self._parse_upload_response(upload, batch_id, item)
+            if upload_response.status != "linked":
+                raise SyncProtocolError("unexpected_partial_small_object")
+            return
+
+        manifest = entries[0].manifest
+        paths = [self._verified_object_path(entry) for entry in entries]
+        for path in paths:
+            self._verify_object_path(path, manifest.sha256, manifest.size)
         try:
-            upload_response = PublicationObjectUploadResponse.model_validate(upload.json())
+            handle = paths[0].open("rb")
+        except OSError as exc:
+            raise ImmutableObjectChangedError("immutable_object_changed") from exc
+        with handle:
+            for offset, end in _object_chunk_ranges(manifest.size):
+                self._raise_if_stopping()
+                try:
+                    chunk = handle.read(end - offset + 1)
+                except OSError as exc:
+                    raise ImmutableObjectChangedError("immutable_object_changed") from exc
+                if len(chunk) != end - offset + 1:
+                    raise ImmutableObjectChangedError("immutable_object_changed")
+                headers = {
+                    "Content-Type": item.required_headers.content_type,
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {offset}-{end}/{manifest.size}",
+                    "X-Publication-Chunk-Sha256": hashlib.sha256(chunk).hexdigest(),
+                }
+                upload = self._api_request(
+                    "PUT",
+                    upload_path,
+                    options=options,
+                    headers=headers,
+                    content=chunk,
+                    timeout=UPLOAD_CHUNK_TIMEOUT,
+                )
+                upload_response = self._parse_upload_response(upload, batch_id, item)
+                if upload_response.status == "linked":
+                    if end + 1 != manifest.size:
+                        raise SyncProtocolError("premature_object_upload_ack")
+                    return
+                if end + 1 == manifest.size or upload_response.next_offset != end + 1:
+                    raise SyncProtocolError("object_upload_offset_mismatch")
+
+    def _parse_upload_response(
+        self,
+        response: httpx.Response,
+        batch_id: str,
+        item: PublicationObjectPlanItem,
+    ) -> PublicationObjectUploadResponse:
+        self._require_success(response)
+        try:
+            parsed = PublicationObjectUploadResponse.model_validate(response.json())
         except (ValueError, TypeError) as exc:
             raise SyncProtocolError("invalid_object_upload_response") from exc
-        if (
-            upload_response.batch_id != batch_id
-            or upload_response.kind != item.kind
-            or upload_response.sha256 != item.sha256
-        ):
+        if parsed.batch_id != batch_id or parsed.kind != item.kind or parsed.sha256 != item.sha256:
             raise SyncProtocolError("object_upload_identity_mismatch")
+        if response.status_code != (202 if parsed.status == "partial" else 200):
+            raise SyncProtocolError("object_upload_status_mismatch")
+        return parsed
+
+    def _verified_object_path(self, entry: BatchObject) -> Path:
+        self._raise_if_stopping()
+        path = archive_path(self.data_dir, entry.manifest.local_path)
+        if not path.is_file():
+            raise ImmutableObjectChangedError("immutable_object_changed")
+        return path
+
+    def _verify_object_path(self, path: Path, expected_sha: str, expected_size: int) -> None:
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with path.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    self._raise_if_stopping()
+                    size += len(chunk)
+                    digest.update(chunk)
+        except OSError as exc:
+            raise ImmutableObjectChangedError("immutable_object_changed") from exc
+        if size != expected_size or digest.hexdigest() != expected_sha:
+            raise ImmutableObjectChangedError("immutable_object_changed")
 
     def _object_bytes(self, entry: BatchObject, *, batch_id: str) -> bytes:
         self._raise_if_stopping()
@@ -925,8 +1021,19 @@ class IngestionSyncClient:
         headers: dict[str, str],
         **kwargs: Any,
     ) -> httpx.Response:
+        content = kwargs.get("content")
+        stream_upload = (
+            method == "PUT" and isinstance(content, bytes) and len(content) >= 1024 * 1024
+        )
+        if stream_upload:
+            headers = {**headers, "Content-Length": str(len(content))}
         for attempt in range(options.max_retries + 1):
             self._raise_if_stopping()
+            if stream_upload:
+                # Responses can keep their request alive until cyclic GC. A
+                # fresh generator releases its buffer at EOF, while still
+                # replaying identical bytes on a retry of this part.
+                kwargs["content"] = _upload_blocks(content)
             try:
                 response = self.http.request(method, url, headers=headers, **kwargs)
             except RETRYABLE_HTTP_ERRORS as exc:

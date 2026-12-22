@@ -19,6 +19,7 @@ from .archive_paths import archive_file
 from .canonicalize import (
     archive_suffix,
     document_download_error,
+    document_download_file_error,
     download_media_type,
     host_matches,
     is_xml_media_type,
@@ -53,6 +54,16 @@ from .scoring import (
 from .store import Store, zhc_frontier_refresh_day
 from .sync.models import MAX_OBJECT_SIZE, SHANGHAI
 from .sync.outbox import IngestionOutbox
+
+
+async def _remove_download(path: Path) -> None:
+    task = asyncio.create_task(asyncio.to_thread(path.unlink, missing_ok=True))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
 
 HTML_TYPES = {"text/html", "application/xhtml+xml", ""}
 INCREMENTAL_PAGE_KINDS = {"news_listing", "feed", "news_article", "article"}
@@ -239,7 +250,10 @@ class AsyncCrawler:
         self.store = Store(options.db_path, options.data_dir)
         self.configured_sources: dict[str, SourceConfig] = {}
         self.sources: dict[str, SourceConfig] = {}
-        self.fetcher = Fetcher(delay=options.delay)
+        self.fetcher = Fetcher(
+            delay=options.delay,
+            spill_directory=Path(options.data_dir) / ".downloads",
+        )
         self.queue: asyncio.PriorityQueue[tuple[int, int, str, str, int, str]] = (
             asyncio.PriorityQueue()
         )
@@ -902,62 +916,272 @@ class AsyncCrawler:
         response = await self.fetcher.fetch(
             url, max_bytes=MAX_OBJECT_SIZE if document_asset_url(url) else None
         )
-        invalid_document = ""
-        if (
-            not response.error
-            and response.status == 200
-            and (document_asset_url(url) or document_asset_url(response.final_url))
-        ):
-            response_source = self._source_for_document_url(
-                response.final_url, source.id, requested_url=url
-            )
-            linked_document = (
-                self.store.linked_public_document(url, source.id)
-                if is_shared_campus_upload_document(url)
-                else self.store.linked_document(url)
-            )
-            requested_archive = archive_suffix(url)
-            redirected_archive = archive_suffix(response.final_url)
-            if (requested_archive or redirected_archive) and (
-                source.discovery_only or not linked_document or response_source != source
+        try:
+            body_sample = response.body
+            if response.body_path:
+                with Path(response.body_path).open("rb") as handle:
+                    body_sample = handle.read(65_536)
+            invalid_document = ""
+            if (
+                not response.error
+                and response.status == 200
+                and (document_asset_url(url) or document_asset_url(response.final_url))
             ):
-                invalid_document = "archive download outside the article's configured source"
-            elif is_shared_campus_upload_document(url) and (
-                not linked_document or response_source != source
-            ):
-                invalid_document = "shared campus upload is not linked from this source article"
-            elif requested_archive and redirected_archive not in ("", requested_archive):
-                invalid_document = "archive format changed on redirect"
-            else:
-                target = response.final_url if redirected_archive else url
-                invalid_document = document_download_error(target, response.body)
-                if redirected_archive and not requested_archive and not invalid_document:
-                    response.content_type = download_media_type(
-                        target, response.content_type, response.body
+                response_source = self._source_for_document_url(
+                    response.final_url, source.id, requested_url=url
+                )
+                linked_document = (
+                    self.store.linked_public_document(url, source.id)
+                    if is_shared_campus_upload_document(url)
+                    else self.store.linked_document(url)
+                )
+                requested_archive = archive_suffix(url)
+                redirected_archive = archive_suffix(response.final_url)
+                if (requested_archive or redirected_archive) and (
+                    source.discovery_only or not linked_document or response_source != source
+                ):
+                    invalid_document = "archive download outside the article's configured source"
+                elif is_shared_campus_upload_document(url) and (
+                    not linked_document or response_source != source
+                ):
+                    invalid_document = "shared campus upload is not linked from this source article"
+                elif requested_archive and redirected_archive not in ("", requested_archive):
+                    invalid_document = "archive format changed on redirect"
+                else:
+                    target = response.final_url if redirected_archive else url
+                    invalid_document = (
+                        document_download_file_error(target, response.body_path, body_sample)
+                        if response.body_path
+                        else document_download_error(target, response.body)
                     )
-            if invalid_document:
-                response.error = invalid_document
-        if response.error or response.status >= 400 or response.status == 0:
-            page = PageDocument(
-                requested_url=url,
-                final_url=response.final_url,
-                status=response.status,
-                content_type=response.content_type,
-                fetched_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                title="",
-                canonical_url=url,
-                html="",
-                links=[],
-                images=[],
-                error=response.error or f"http {response.status}",
-                blocked_by_robots=response.blocked_by_robots,
+                    if redirected_archive and not requested_archive and not invalid_document:
+                        response.content_type = download_media_type(
+                            target, response.content_type, body_sample
+                        )
+                if invalid_document:
+                    response.error = invalid_document
+            if response.error or response.status >= 400 or response.status == 0:
+                page = PageDocument(
+                    requested_url=url,
+                    final_url=response.final_url,
+                    status=response.status,
+                    content_type=response.content_type,
+                    fetched_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    title="",
+                    canonical_url=url,
+                    html="",
+                    links=[],
+                    images=[],
+                    error=response.error or f"http {response.status}",
+                    blocked_by_robots=response.blocked_by_robots,
+                )
+                result = score_page(
+                    url=url,
+                    final_url=response.final_url,
+                    status=response.status,
+                    content_type=response.content_type,
+                    blocked_by_robots=response.blocked_by_robots,
+                )
+                page.page_kind = result.page_kind
+                page.access_mode = result.access_mode
+                page.value_score = result.value_score
+                page.value_tier = result.value_tier
+                page.score_reasons = result.score_reasons
+                page.published_at = result.published_at
+                if refresh_day is None:
+                    self.store.save_page(page, source_id, depth, parent)
+                self.store.mark_done(url, page.error)
+                self.store.failure(url, source_id, page.error, response.status)
+                self.errors += 1
+                self.failure_diagnostics.record(
+                    url,
+                    source_id,
+                    kind=(
+                        "document_error_page"
+                        if invalid_document
+                        else "http_status"
+                        if response.status >= 400
+                        else "body_size_limit"
+                        if response.error.startswith("body exceeds ")
+                        else "transport_error"
+                    ),
+                    status=response.status,
+                )
+                return
+            if refresh_day and (
+                response.status != 200
+                or response.blocked_by_robots
+                or normalize_url(response.final_url) != url
+                or not _is_html(response.content_type, response.final_url, response.body)
+            ):
+                self.store.mark_done(url)
+                return
+            if _is_xml(response.content_type, response.final_url) and not looks_like_binary(
+                response.body
+            ):
+                xml_text = _decode(response.body, response.headers)
+                page = PageDocument(
+                    requested_url=url,
+                    final_url=response.final_url,
+                    status=response.status,
+                    content_type=response.content_type,
+                    fetched_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                    title="sitemap/feed",
+                    canonical_url=response.final_url,
+                    html=xml_text,
+                    links=_xml_links(response.body, response.headers, response.final_url),
+                    images=[],
+                    raw_body=response.body,
+                )
+                page.page_kind = "sitemap" if "sitemap" in url.lower() else "feed"
+                page.access_mode = "public"
+                page.value_score = 18
+                page.value_tier = "audit_only"
+                page.score_reasons = ["discovery feed; useful for URL coverage, not article index"]
+                self.store.save_page(page, source_id, depth, parent)
+                self.store.save_links(url, source_id, [(target, "page") for target in page.links])
+                for target in page.links:
+                    await self._enqueue(target, source, depth + 1, url)
+                self.store.mark_done(url)
+                return
+            if not _is_html(response.content_type, response.final_url, response.body):
+                # Some download handlers redirect to an opaque path. Keep the
+                # requested URL as the key used by the article's document link.
+                if response.status == 200 and (
+                    document_asset_url(response.final_url or url)
+                    or (
+                        document_asset_url(url)
+                        and looks_like_binary(body_sample)
+                        and not response.content_type.startswith("image/")
+                        and self._source_for_document_url(
+                            response.final_url, source.id, requested_url=url
+                        )
+                        is not None
+                    )
+                ):
+                    asset_result = score_page(
+                        url=url,
+                        final_url=response.final_url,
+                        title=response.final_url.rsplit("/", 1)[-1],
+                        body_text="",
+                        status=response.status,
+                        content_type=response.content_type,
+                        document_link_count=1,
+                    )
+                    document_page = PageDocument(
+                        requested_url=url,
+                        final_url=response.final_url,
+                        status=response.status,
+                        content_type=response.content_type,
+                        fetched_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+                        title=response.final_url.rsplit("/", 1)[-1],
+                        canonical_url=response.final_url,
+                        html="",
+                        links=[],
+                        images=[],
+                        page_kind=asset_result.page_kind,
+                        access_mode=asset_result.access_mode,
+                        value_score=asset_result.value_score,
+                        value_tier=asset_result.value_tier,
+                        score_reasons=asset_result.score_reasons,
+                        published_at=asset_result.published_at,
+                    )
+                    self.store.save_page(document_page, source_id, depth, parent)
+                    if response.body_path:
+                        await self.store.save_asset_file_async(
+                            url=url,
+                            source_url=parent,
+                            body_path=response.body_path,
+                            mime_type=response.content_type,
+                            access_mode=asset_result.access_mode,
+                            value_score=asset_result.value_score,
+                            score_reasons=asset_result.score_reasons,
+                            refresh_publications=True,
+                        )
+                    else:
+                        self.store.save_asset(
+                            url=url,
+                            source_url=parent,
+                            body=response.body,
+                            mime_type=response.content_type,
+                            access_mode=asset_result.access_mode,
+                            value_score=asset_result.value_score,
+                            score_reasons=asset_result.score_reasons,
+                            refresh_publications=True,
+                        )
+                    self.store.mark_done(url)
+                    return
+                self.store.mark_done(url)
+                return
+            html = (
+                _decode_zhc_rolling(response.body, response.headers)
+                if refresh
+                else _decode(response.body, response.headers)
             )
+            page = extract_page(response.final_url, html, response.content_type, source_id)
+            page.requested_url = url
+            page.final_url = response.final_url
+            page.status = response.status
+            page.fetched_at = datetime.now().astimezone().isoformat(timespec="seconds")
+            page.raw_body = response.body
+            owner = None
+            if page.article:
+                # The page source records where the response was fetched, while
+                # the article belongs to the configured source that owns its
+                # canonical URL.  A discovery page can therefore publish an
+                # article whose canonical URL is hosted by another USTC source;
+                # preserve the fetched page's source_id and route the article,
+                # media, and sync event through the canonical owner.
+                owner = self._source_for_url(page.article.url)
+                if owner is None:
+                    # An external canonical URL is not a publication owned by
+                    # this crawler.  Keep the raw fetched page for audit, but do
+                    # not turn an escaped canonical page into a searchable or
+                    # publishable article.
+                    page.article = None
+                else:
+                    page.article.source_id = owner.id
+            requested_published_at = _date_from_url(url)
+            if page.article and requested_published_at and refresh_day is None:
+                page.article.published_at = requested_published_at
+            documents = {target for target in page.links if document_asset_url(target)}
+            body_digest = hashlib.sha256(response.body).hexdigest()
+            duplicate_of = (
+                self.store.duplicate_page_url(
+                    body_digest,
+                    url,
+                    prefer_article=page.article is not None,
+                )
+                if len(response.body) >= MIN_DUPLICATE_BODY_BYTES
+                else ""
+            )
+            if (
+                not duplicate_of
+                and page.article is not None
+                and len(page.article.body_text.strip()) >= MIN_DEDUP_BODY_TEXT_CHARS
+            ):
+                content_hash = hashlib.sha256(
+                    page.article.body_text.encode("utf-8", errors="replace")
+                ).hexdigest()
+                duplicate_of = self.store.article_content_duplicate(
+                    page.article.source_id,
+                    content_hash,
+                    page.article.url,
+                )
             result = score_page(
                 url=url,
                 final_url=response.final_url,
+                title=page.title,
+                body_text=page.article.body_text if page.article else "",
+                html=html,
                 status=response.status,
                 content_type=response.content_type,
-                blocked_by_robots=response.blocked_by_robots,
+                has_article=page.article is not None,
+                published_at=page.article.published_at if page.article else "",
+                link_count=len(page.links),
+                article_links=page.links,
+                document_link_count=len(documents),
+                duplicate=bool(duplicate_of),
             )
             page.page_kind = result.page_kind
             page.access_mode = result.access_mode
@@ -965,326 +1189,150 @@ class AsyncCrawler:
             page.value_tier = result.value_tier
             page.score_reasons = result.score_reasons
             page.published_at = result.published_at
-            if refresh_day is None:
-                self.store.save_page(page, source_id, depth, parent)
-            self.store.mark_done(url, page.error)
-            self.store.failure(url, source_id, page.error, response.status)
-            self.errors += 1
-            self.failure_diagnostics.record(
-                url,
-                source_id,
-                kind=(
-                    "document_error_page"
-                    if invalid_document
-                    else "http_status"
-                    if response.status >= 400
-                    else "body_size_limit"
-                    if response.error.startswith("body exceeds ")
-                    else "transport_error"
-                ),
-                status=response.status,
-            )
-            return
-        if refresh_day and (
-            response.status != 200
-            or response.blocked_by_robots
-            or normalize_url(response.final_url) != url
-            or not _is_html(response.content_type, response.final_url, response.body)
-        ):
-            self.store.mark_done(url)
-            return
-        if _is_xml(response.content_type, response.final_url) and not looks_like_binary(
-            response.body
-        ):
-            xml_text = _decode(response.body, response.headers)
-            page = PageDocument(
-                requested_url=url,
-                final_url=response.final_url,
-                status=response.status,
-                content_type=response.content_type,
-                fetched_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                title="sitemap/feed",
-                canonical_url=response.final_url,
-                html=xml_text,
-                links=_xml_links(response.body, response.headers, response.final_url),
-                images=[],
-                raw_body=response.body,
-            )
-            page.page_kind = "sitemap" if "sitemap" in url.lower() else "feed"
-            page.access_mode = "public"
-            page.value_score = 18
-            page.value_tier = "audit_only"
-            page.score_reasons = ["discovery feed; useful for URL coverage, not article index"]
-            self.store.save_page(page, source_id, depth, parent)
-            self.store.save_links(url, source_id, [(target, "page") for target in page.links])
-            for target in page.links:
-                await self._enqueue(target, source, depth + 1, url)
-            self.store.mark_done(url)
-            return
-        if not _is_html(response.content_type, response.final_url, response.body):
-            # Some download handlers redirect to an opaque path. Keep the
-            # requested URL as the key used by the article's document link.
-            if response.status == 200 and (
-                document_asset_url(response.final_url or url)
-                or (
-                    document_asset_url(url)
-                    and looks_like_binary(response.body)
-                    and not response.content_type.startswith("image/")
-                    and self._source_for_document_url(
-                        response.final_url, source.id, requested_url=url
-                    )
-                    is not None
-                )
-            ):
-                asset_result = score_page(
-                    url=url,
-                    final_url=response.final_url,
-                    title=response.final_url.rsplit("/", 1)[-1],
-                    body_text="",
-                    status=response.status,
-                    content_type=response.content_type,
-                    document_link_count=1,
-                )
-                document_page = PageDocument(
-                    requested_url=url,
-                    final_url=response.final_url,
-                    status=response.status,
-                    content_type=response.content_type,
-                    fetched_at=datetime.now().astimezone().isoformat(timespec="seconds"),
-                    title=response.final_url.rsplit("/", 1)[-1],
-                    canonical_url=response.final_url,
-                    html="",
-                    links=[],
-                    images=[],
-                    page_kind=asset_result.page_kind,
-                    access_mode=asset_result.access_mode,
-                    value_score=asset_result.value_score,
-                    value_tier=asset_result.value_tier,
-                    score_reasons=asset_result.score_reasons,
-                    published_at=asset_result.published_at,
-                )
-                self.store.save_page(document_page, source_id, depth, parent)
-                self.store.save_asset(
-                    url=url,
-                    source_url=parent,
-                    body=response.body,
-                    mime_type=response.content_type,
-                    access_mode=asset_result.access_mode,
-                    value_score=asset_result.value_score,
-                    score_reasons=asset_result.score_reasons,
-                    refresh_publications=True,
-                )
-                self.store.mark_done(url)
-                return
-            self.store.mark_done(url)
-            return
-        html = (
-            _decode_zhc_rolling(response.body, response.headers)
-            if refresh
-            else _decode(response.body, response.headers)
-        )
-        page = extract_page(response.final_url, html, response.content_type, source_id)
-        page.requested_url = url
-        page.final_url = response.final_url
-        page.status = response.status
-        page.fetched_at = datetime.now().astimezone().isoformat(timespec="seconds")
-        page.raw_body = response.body
-        owner = None
-        if page.article:
-            # The page source records where the response was fetched, while
-            # the article belongs to the configured source that owns its
-            # canonical URL.  A discovery page can therefore publish an
-            # article whose canonical URL is hosted by another USTC source;
-            # preserve the fetched page's source_id and route the article,
-            # media, and sync event through the canonical owner.
-            owner = self._source_for_url(page.article.url)
-            if owner is None:
-                # An external canonical URL is not a publication owned by
-                # this crawler.  Keep the raw fetched page for audit, but do
-                # not turn an escaped canonical page into a searchable or
-                # publishable article.
+            page.duplicate_of = duplicate_of
+            article = page.article
+            if refresh:
+                actual_date = _published_datetime(article.published_at) if article else None
+                if (
+                    not article
+                    or article.url != url
+                    or " ".join(article.title.split()) != refresh.title
+                    or actual_date is None
+                    or actual_date.date() != refresh.day
+                    or result.access_mode != "public"
+                    or result.value_score < self.options.min_value_score
+                    or duplicate_of
+                    or not zhc_rolling_detail_matches(html, article, refresh)
+                ):
+                    # The listing permits one check. Only a corroborating detail page can replace the article.
+                    self.store.mark_done(url)
+                    return
+            if article and (result.value_score < self.options.min_value_score or duplicate_of):
+                # Keep the raw HTML and score, but do not leave a low-value or
+                # duplicate article in the searchable article table.
                 page.article = None
-            else:
-                page.article.source_id = owner.id
-        requested_published_at = _date_from_url(url)
-        if page.article and requested_published_at and refresh_day is None:
-            page.article.published_at = requested_published_at
-        documents = {target for target in page.links if document_asset_url(target)}
-        body_digest = hashlib.sha256(response.body).hexdigest()
-        duplicate_of = (
-            self.store.duplicate_page_url(
-                body_digest,
-                url,
-                prefer_article=page.article is not None,
-            )
-            if len(response.body) >= MIN_DUPLICATE_BODY_BYTES
-            else ""
-        )
-        if (
-            not duplicate_of
-            and page.article is not None
-            and len(page.article.body_text.strip()) >= MIN_DEDUP_BODY_TEXT_CHARS
-        ):
-            content_hash = hashlib.sha256(
-                page.article.body_text.encode("utf-8", errors="replace")
-            ).hexdigest()
-            duplicate_of = self.store.article_content_duplicate(
-                page.article.source_id,
-                content_hash,
-                page.article.url,
-            )
-        result = score_page(
-            url=url,
-            final_url=response.final_url,
-            title=page.title,
-            body_text=page.article.body_text if page.article else "",
-            html=html,
-            status=response.status,
-            content_type=response.content_type,
-            has_article=page.article is not None,
-            published_at=page.article.published_at if page.article else "",
-            link_count=len(page.links),
-            article_links=page.links,
-            document_link_count=len(documents),
-            duplicate=bool(duplicate_of),
-        )
-        page.page_kind = result.page_kind
-        page.access_mode = result.access_mode
-        page.value_score = result.value_score
-        page.value_tier = result.value_tier
-        page.score_reasons = result.score_reasons
-        page.published_at = result.published_at
-        page.duplicate_of = duplicate_of
-        article = page.article
-        if refresh:
-            actual_date = _published_datetime(article.published_at) if article else None
+            suppressed_by_cutoff = False
+            refresh_existing_before_cutoff = refresh_day is not None
+            explicit_since = _parse_since(self.options.since)
             if (
-                not article
-                or article.url != url
-                or " ".join(article.title.split()) != refresh.title
-                or actual_date is None
-                or actual_date.date() != refresh.day
-                or result.access_mode != "public"
-                or result.value_score < self.options.min_value_score
-                or duplicate_of
-                or not zhc_rolling_detail_matches(html, article, refresh)
+                article
+                and explicit_since
+                and not _is_after_since(article.published_at, explicit_since)
             ):
-                # The listing permits one check. Only a corroborating detail page can replace the article.
-                self.store.mark_done(url)
-                return
-        if article and (result.value_score < self.options.min_value_score or duplicate_of):
-            # Keep the raw HTML and score, but do not leave a low-value or
-            # duplicate article in the searchable article table.
-            page.article = None
-        suppressed_by_cutoff = False
-        refresh_existing_before_cutoff = refresh_day is not None
-        explicit_since = _parse_since(self.options.since)
-        if article and explicit_since and not _is_after_since(article.published_at, explicit_since):
-            # Keep page.article attached so save_page does not interpret a
-            # caller-selected cutoff as the article disappearing from the site.
-            article = None
-            suppressed_by_cutoff = True
-        incremental_since = self.source_since.get(source_id)
-        if (
-            article
-            and incremental_since
-            and not _is_after_since(article.published_at, incremental_since)
-            and (self.store.article_exists(article.url) or self.store.article_exists(url))
-        ):
-            # The network page was fetched and parsed already. Refresh the
-            # existing record so its fields and bundle remain an exact view of
-            # the archived raw HTML, but do not redownload historical media.
-            refresh_existing_before_cutoff = True
-        if refresh_day is None:
-            self.store.save_page(
-                page, source_id, depth, parent, digest=body_digest, duplicate_resolved=True
-            )
-        links = [(target, "asset" if looks_like_asset(target) else "page") for target in page.links]
-        self.store.save_links(url, source_id, links)
-        if refresh_day:
-            # An old record inside a rolling notice can link back to the notice
-            # itself. Its date must not replace the corroborated publication date.
-            page.link_dates[url] = refresh_day.isoformat()
-        for target, published_at in page.link_dates.items():
-            self.store.save_article_hint(target, published_at, url)
-        fresh_attachment_links: set[str] = set()
-        linked_article_documents: set[str] = set()
-        if article and result.value_score >= self.options.min_value_score and not duplicate_of:
-            hint = self.store.article_hint(article.url) or self.store.article_hint(url)
-            if hint and not article.published_at:
-                article.published_at = hint
-            # Persist the source HTML/Markdown snapshot and enqueue it. Image
-            # bytes are fetched lazily by the publication server or by the
-            # explicit archival ``download-images`` command.
-            documents = article_document_urls(article, documents, page_html=html)
-            documents = _strict_shared_upload_candidates(article.body_html, documents)
-            self.store.save_article_and_enqueue_for_sync(
-                article,
-                run_id=self.sync_run_id if self.sync_run_started else None,
-                document_urls=documents,
-            )
-            if refresh_day:
-                # A failed article/outbox transaction must leave the previous capture eligible for retry.
+                # Keep page.article attached so save_page does not interpret a
+                # caller-selected cutoff as the article disappearing from the site.
+                article = None
+                suppressed_by_cutoff = True
+            incremental_since = self.source_since.get(source_id)
+            if (
+                article
+                and incremental_since
+                and not _is_after_since(article.published_at, incremental_since)
+                and (self.store.article_exists(article.url) or self.store.article_exists(url))
+            ):
+                # The network page was fetched and parsed already. Refresh the
+                # existing record so its fields and bundle remain an exact view of
+                # the archived raw HTML, but do not redownload historical media.
+                refresh_existing_before_cutoff = True
+            if refresh_day is None:
                 self.store.save_page(
                     page, source_id, depth, parent, digest=body_digest, duplicate_resolved=True
                 )
-            self.articles += 1
-            if (
-                documents
-                and owner is not None
-                and not owner.discovery_only
-                and result.access_mode == "public"
-            ):
-                linked_article_documents = documents
-                # An old article can gain its first documents on a real refetch.
-                # Keep previous downloads and retry decisions intact.
-                if self.options.incremental:
-                    fresh_attachment_links = (
-                        self.store.unseen_document_urls(documents)
-                        if refresh_existing_before_cutoff
-                        else documents
+            links = [
+                (target, "asset" if looks_like_asset(target) else "page") for target in page.links
+            ]
+            self.store.save_links(url, source_id, links)
+            if refresh_day:
+                # An old record inside a rolling notice can link back to the notice
+                # itself. Its date must not replace the corroborated publication date.
+                page.link_dates[url] = refresh_day.isoformat()
+            for target, published_at in page.link_dates.items():
+                self.store.save_article_hint(target, published_at, url)
+            fresh_attachment_links: set[str] = set()
+            linked_article_documents: set[str] = set()
+            if article and result.value_score >= self.options.min_value_score and not duplicate_of:
+                hint = self.store.article_hint(article.url) or self.store.article_hint(url)
+                if hint and not article.published_at:
+                    article.published_at = hint
+                # Persist the source HTML/Markdown snapshot and enqueue it. Image
+                # bytes are fetched lazily by the publication server or by the
+                # explicit archival ``download-images`` command.
+                documents = article_document_urls(article, documents, page_html=html)
+                documents = _strict_shared_upload_candidates(article.body_html, documents)
+                self.store.save_article_and_enqueue_for_sync(
+                    article,
+                    run_id=self.sync_run_id if self.sync_run_started else None,
+                    document_urls=documents,
+                )
+                if refresh_day:
+                    # A failed article/outbox transaction must leave the previous capture eligible for retry.
+                    self.store.save_page(
+                        page, source_id, depth, parent, digest=body_digest, duplicate_resolved=True
                     )
+                self.articles += 1
+                if (
+                    documents
+                    and owner is not None
+                    and not owner.discovery_only
+                    and result.access_mode == "public"
+                ):
+                    linked_article_documents = documents
+                    # An old article can gain its first documents on a real refetch.
+                    # Keep previous downloads and retry decisions intact.
+                    if self.options.incremental:
+                        fresh_attachment_links = (
+                            self.store.unseen_document_urls(documents)
+                            if refresh_existing_before_cutoff
+                            else documents
+                        )
+                    else:
+                        fresh_attachment_links = {u for u in documents if archive_suffix(u)}
+            should_follow = (
+                depth == 0
+                or result.value_score >= self.options.min_value_score
+                or result.page_kind in {"news_listing", "course_resource"}
+                or url_priority(url, source_id, parent) >= 400
+                or article_link_count(response.final_url or url, page.links)
+                >= MIN_ARTICLE_LINK_SIGNAL
+            )
+            if (self.options.incremental and page.article is not None) or suppressed_by_cutoff:
+                # Incremental discovery starts from refreshed listings. Article
+                # pages contain archive navigation and related-content links that
+                # otherwise expand back through the full historical site.
+                should_follow = False
+            if should_follow:
+                # A duplicate page is kept out of the article index, but its
+                # outlinks are still discovery evidence (e.g. a mirrored listing
+                # whose copy is the only copy ever fetched).
+                # A date hint must not turn a rejected article into a document source.
+                if self.options.incremental and article:
+                    follow_targets = [target for target in page.links if target not in documents]
                 else:
-                    fresh_attachment_links = {u for u in documents if archive_suffix(u)}
-        should_follow = (
-            depth == 0
-            or result.value_score >= self.options.min_value_score
-            or result.page_kind in {"news_listing", "course_resource"}
-            or url_priority(url, source_id, parent) >= 400
-            or article_link_count(response.final_url or url, page.links) >= MIN_ARTICLE_LINK_SIGNAL
-        )
-        if (self.options.incremental and page.article is not None) or suppressed_by_cutoff:
-            # Incremental discovery starts from refreshed listings. Article
-            # pages contain archive navigation and related-content links that
-            # otherwise expand back through the full historical site.
-            should_follow = False
-        if should_follow:
-            # A duplicate page is kept out of the article index, but its
-            # outlinks are still discovery evidence (e.g. a mirrored listing
-            # whose copy is the only copy ever fetched).
-            # A date hint must not turn a rejected article into a document source.
-            if self.options.incremental and article:
-                follow_targets = [target for target in page.links if target not in documents]
+                    follow_targets = list(page.links)
+            elif fresh_attachment_links:
+                follow_targets = [
+                    target for target in page.links if target in fresh_attachment_links
+                ]
             else:
-                follow_targets = list(page.links)
-        elif fresh_attachment_links:
-            follow_targets = [target for target in page.links if target in fresh_attachment_links]
-        else:
-            follow_targets = []
-        for target in follow_targets:
-            target_source = (
-                owner if target in linked_article_documents and owner is not None else source
-            )
-            await self._enqueue(
-                target,
-                target_source,
-                depth + 1,
-                url,
-                page.link_dates.get(target, ""),
-                fresh_attachment=target in fresh_attachment_links,
-                linked_article_document=target in linked_article_documents,
-            )
-        self.store.mark_done(url)
+                follow_targets = []
+            for target in follow_targets:
+                target_source = (
+                    owner if target in linked_article_documents and owner is not None else source
+                )
+                await self._enqueue(
+                    target,
+                    target_source,
+                    depth + 1,
+                    url,
+                    page.link_dates.get(target, ""),
+                    fresh_attachment=target in fresh_attachment_links,
+                    linked_article_document=target in linked_article_documents,
+                )
+            self.store.mark_done(url)
+
+        finally:
+            if response.body_path:
+                await _remove_download(Path(response.body_path))
 
     def _refresh_attachments(self) -> int:
         """Drain each changed owner once, including work left by an interrupted crawl."""
