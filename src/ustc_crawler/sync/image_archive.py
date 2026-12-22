@@ -10,7 +10,7 @@ import sqlite3
 import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
@@ -27,7 +27,7 @@ from .client import _server_base
 
 ARCHIVE_PATH = "/api/ingestion/publications/images"
 MAX_INVENTORY_PAGE_SIZE = 60
-MAX_BYTES = 10 * 1024**2
+MAX_BYTES = 64 * 1024**2
 RASTER_TYPES = frozenset(
     {"image/avif", "image/bmp", "image/gif", "image/jpeg", "image/png", "image/tiff", "image/webp"}
 )
@@ -44,18 +44,26 @@ class LocalImage:
     content_type: str
     root: Path
 
-    def verified_body(self) -> bytes | None:
-        try:
-            resolved = self.path.resolve()
-            if not resolved.is_relative_to(self.root) or not resolved.is_file():
-                return None
-            with resolved.open("rb") as image:
-                data = image.read(self.size + 1)
-        except OSError:
-            return None
-        if len(data) != self.size or hashlib.sha256(data).hexdigest() != self.sha256:
-            return None
-        return data
+    @contextmanager
+    def open_verified(self):
+        """Keep the verified file open for the upload, including for large local images."""
+        with ExitStack() as handles:
+            stream = None
+            try:
+                resolved = self.path.resolve()
+                if (
+                    0 < self.size <= MAX_BYTES
+                    and resolved.is_relative_to(self.root)
+                    and resolved.is_file()
+                    and resolved.stat().st_size == self.size
+                ):
+                    image = handles.enter_context(resolved.open("rb"))
+                    if hashlib.file_digest(image, "sha256").hexdigest() == self.sha256:
+                        image.seek(0)
+                        stream = image
+            except OSError:
+                pass
+            yield stream
 
 
 def local_images(
@@ -455,31 +463,33 @@ def archive_images(
             if dry_run:
                 counts["local" if local else "needs_origin"] += 1
                 return
-            body = local.verified_body() if local else None
-            if body is None and not (fetch_missing and host):
-                if not inventory:
+            with local.open_verified() if local else nullcontext() as body:
+                if body is None:
+                    if not (fetch_missing and host):
+                        if not inventory:
+                            remember(digest, "retry", host)
+                        counts["needs_origin"] += 1
+                        return
+                    if in_cooldown(digest, host):
+                        return
+                try:
+                    if body is not None and local is not None:
+                        response = http.put(
+                            f"{ARCHIVE_PATH}/{digest}",
+                            content=body,
+                            headers={
+                                "Content-Type": local.content_type,
+                                "Content-Length": str(local.size),
+                                "X-Content-SHA256": local.sha256,
+                            },
+                        )
+                    else:
+                        response = origin_post(digest)
+                except httpx.TransportError:
                     remember(digest, "retry", host)
-                counts["needs_origin"] += 1
-                return
-            if body is None and in_cooldown(digest, host):
-                return
-            try:
-                if body is not None and local is not None:
-                    response = http.put(
-                        f"{ARCHIVE_PATH}/{digest}",
-                        content=body,
-                        headers={
-                            "Content-Type": local.content_type,
-                            "X-Content-SHA256": local.sha256,
-                        },
-                    )
-                else:
-                    response = origin_post(digest)
-            except httpx.TransportError:
-                remember(digest, "retry", host)
-                counts["retry"] += 1
-                return
-            record_response(digest, host, response, local_upload=body is not None)
+                    counts["retry"] += 1
+                    return
+                record_response(digest, host, response, local_upload=body is not None)
 
         def upload_inventory_jobs(jobs: list[tuple[str, str]]) -> None:
             if not overlap_origins or dry_run or len(jobs) < 2:

@@ -810,3 +810,21 @@ def test_recent_registration_includes_images_without_local_files(tmp_path):
         "a" * 64: "news.example.test",
         "b" * 64: "second.example.test",
     }
+
+
+def test_large_local_images_are_hashed_and_rewound_without_opening_another_file(tmp_path):
+    path = tmp_path / "big.png"
+    with path.open("wb") as output:
+        output.write(b"\x89PNG\r\n\x1a\n")
+        output.truncate(image_archive.MAX_BYTES)
+    with path.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    photo = image_archive.LocalImage(path, path.stat().st_size, digest, "image/png", tmp_path)
+    with photo.open_verified() as body:
+        assert body.tell() == 0 and body.read(8) == b"\x89PNG\r\n\x1a\n"
+    assert body.closed
+    with path.open("r+b") as source:
+        source.seek(-1, 2)
+        source.write(b"x")
+    with photo.open_verified() as changed:
+        assert changed is None
