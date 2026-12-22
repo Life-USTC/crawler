@@ -20,6 +20,7 @@ from .markdown import (
     image_source_candidate,
     image_source_hash,
     image_source_urls,
+    is_bwc_ueditor_spacer,
     is_legacy_ueditor_attachment_icon,
     is_vsb_undefined_image,
 )
@@ -1606,7 +1607,9 @@ def _image_refs(root: Tag, page_url: str) -> list[ImageRef]:
     result: list[ImageRef] = []
     seen: set[str] = set()
     for image in root.find_all("img"):
-        if is_legacy_ueditor_attachment_icon(image, page_url):
+        if is_legacy_ueditor_attachment_icon(image, page_url) or is_bwc_ueditor_spacer(
+            image, page_url
+        ):
             continue
         url = normalize_url(image_source_candidate(image), page_url)
         if not url or url in seen:

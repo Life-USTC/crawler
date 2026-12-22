@@ -1614,6 +1614,40 @@ class HtmlToMarkdownTests(unittest.TestCase):
         md = html_to_markdown(html, base_url="https://www.ustc.edu.cn/info/1/2.htm")
         self.assertIn("![图](https://www.ustc.edu.cn/__local/a.jpg)", md)
 
+    def test_bwc_ueditor_upload_spacer_is_omitted_but_real_and_linked_images_survive(self) -> None:
+        base = "https://bwc.ustc.edu.cn/2026/0921/c5670a754089/page.htm"
+        spacer = (
+            "https://bwc.ustc.edu.cn/2026/0921/c5670a754089/"
+            "ueditor/themes/default/images/spacer.gif"
+        )
+        html = (
+            '<p>材料如下：<img src="' + spacer + '" title="正在上传...">正文继续</p>'
+            '<p><img src="https://maps.ustc.edu.cn/embed/map.png" alt="校园地图"></p>'
+            '<p><a href="/files/map-guide.pdf"><img src="'
+            + spacer
+            + '" title="正在上传...">地图附件</a></p>'
+            '<p><img src="https://other.ustc.edu.cn/ueditor/themes/default/images/spacer.gif" '
+            'title="正在上传..."></p>'
+        )
+
+        self.assertEqual(
+            image_source_urls(html, base_url=base),
+            (
+                "https://maps.ustc.edu.cn/embed/map.png",
+                spacer,
+                "https://other.ustc.edu.cn/ueditor/themes/default/images/spacer.gif",
+            ),
+        )
+        markdown = html_to_markdown(html, base_url=base)
+        self.assertIn("材料如下：正文继续", markdown)
+        self.assertIn("![校园地图](https://maps.ustc.edu.cn/embed/map.png)", markdown)
+        self.assertIn("地图附件", markdown)
+        self.assertIn("https://bwc.ustc.edu.cn/files/map-guide.pdf", markdown)
+        self.assertIn(
+            "https://other.ustc.edu.cn/ueditor/themes/default/images/spacer.gif", markdown
+        )
+        self.assertEqual(markdown.count("正在上传..."), 2)
+
     def test_lazy_data_src_is_absolutized_with_base_url(self) -> None:
         html = "<div><p><img data-src='/__local/b.jpg' alt='懒加载'></p></div>"
         md = html_to_markdown(html, base_url="https://www.ustc.edu.cn/info/1/2.htm")

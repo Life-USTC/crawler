@@ -289,6 +289,35 @@ def is_legacy_ueditor_attachment_icon(image: Tag, base_url: str) -> bool:
     return suffix in _UEDITOR_ICON_SUFFIXES[kind] and label_suffix == suffix
 
 
+def is_bwc_ueditor_spacer(image: Tag, base_url: str) -> bool:
+    """Match the unlinked BWC UEditor upload spacer, not content images."""
+    if (
+        image.name != "img"
+        or image.find_parent("a") is not None
+        or str(image.get("title") or "").strip() != "正在上传..."
+        or any(str(image.get(name) or "").strip() for name in ("alt", "aria-label", "data-caption"))
+        or any(
+            image.has_attr(name)
+            for name in ("data-src", "data-original", "data-lazy-src", "srcset")
+        )
+    ):
+        return False
+    source = normalize_url(str(image.get("src") or ""), base_url)
+    if not source:
+        return False
+    try:
+        parts = urlsplit(source)
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.netloc == "bwc.ustc.edu.cn"
+        and not parts.query
+        and not parts.fragment
+        and parts.path.casefold().endswith("/ueditor/themes/default/images/spacer.gif")
+    )
+
+
 def is_vsb_undefined_image(image: Tag) -> bool:
     """Match VSB images whose raw attributes identify JavaScript placeholders."""
 
@@ -2316,6 +2345,10 @@ def _prepare_soup(
     if "filetypeimages/icon_" in html.casefold():
         for image in soup.find_all("img"):
             if is_legacy_ueditor_attachment_icon(image, base_url):
+                image.decompose()
+    if "ueditor/themes/default/images/spacer.gif" in html.casefold() and "正在上传..." in html:
+        for image in soup.find_all("img"):
+            if is_bwc_ueditor_spacer(image, base_url):
                 image.decompose()
     if "undefined" in html:
         for image in soup.find_all("img"):
