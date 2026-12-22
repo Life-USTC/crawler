@@ -146,8 +146,14 @@ def host_matches(url: str, allowed_hosts: list[str] | set[str]) -> bool:
     return False
 
 
+_OFFICE_VIEWER_DOCUMENT_SUFFIXES = {
+    "yz.ustc.edu.cn": r"\.doc",
+    "gradschool.ustc.edu.cn": r"\.docx?",
+}
+
+
 def office_viewer_document_url(url: str) -> str:
-    """Unwrap the exact Office web viewer form used for campus DOC files."""
+    """Unwrap the exact Office web viewer form used for campus Word files."""
     # Inspect the original link before normalizing away credentials, ports,
     # tracking parameters or fragments.
     if not url[:64].lower().startswith("https://view.officeapps.live.com/op/view.aspx?"):
@@ -172,11 +178,13 @@ def office_viewer_document_url(url: str) -> str:
         ):
             return ""
         target = urlsplit(values["src"])
+        target_host = target.netloc.lower()
+        suffix = _OFFICE_VIEWER_DOCUMENT_SUFFIXES.get(target_host)
         if (
             target.scheme.lower() != "https"
-            or target.netloc.lower() != "yz.ustc.edu.cn"
+            or suffix is None
             or not re.fullmatch(
-                r"/{1,2}static/upload/article/(?:file|ueditor)/[A-Za-z0-9._/-]+\.doc",
+                r"/{1,2}static/upload/article/(?:file|ueditor)/[A-Za-z0-9._/-]+" + suffix,
                 target.path,
                 re.IGNORECASE,
             )
@@ -185,7 +193,7 @@ def office_viewer_document_url(url: str) -> str:
             return ""
     except (ValueError, UnicodeError):
         return ""
-    return urlunsplit(("https", "yz.ustc.edu.cn", "/" + target.path.lstrip("/"), "", ""))
+    return urlunsplit(("https", target_host, "/" + target.path.lstrip("/"), "", ""))
 
 
 def looks_like_uploaded_html_attachment(url: str) -> bool:

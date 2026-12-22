@@ -5,6 +5,7 @@ from urllib.parse import quote, urlencode
 
 from bs4 import BeautifulSoup
 
+from ustc_crawler.canonicalize import office_viewer_document_url
 from ustc_crawler.crawl import _decode, _xml_links
 from ustc_crawler.extract import (
     ZHCRollingListingItem,
@@ -32,6 +33,8 @@ class ExtractTests(unittest.TestCase):
         targets = (
             "https://yz.ustc.edu.cn/static/upload/article/file/1652409501921/first.doc",
             "https://yz.ustc.edu.cn//static/upload/article/ueditor/second.doc",
+            "https://gradschool.ustc.edu.cn/static/upload/article/file/2022/form.doc",
+            "https://gradschool.ustc.edu.cn/static/upload/article/ueditor/permissions.docx",
         )
         html = (
             "<html><head><title>Campus files</title></head><body>"
@@ -53,13 +56,15 @@ class ExtractTests(unittest.TestCase):
         self.assertTrue(
             all(self._office_viewer(target) in page.article.body_markdown for target in targets)
         )
-        candidates = {url for url in page.links if url.lower().endswith(".doc")}
+        candidates = {url for url in page.links if url.lower().endswith((".doc", ".docx"))}
         selected = article_document_urls(page.article, candidates, page_html=html)
         self.assertEqual(
             selected,
             {
                 "https://yz.ustc.edu.cn/static/upload/article/file/1652409501921/first.doc",
                 "https://yz.ustc.edu.cn/static/upload/article/ueditor/second.doc",
+                "https://gradschool.ustc.edu.cn/static/upload/article/file/2022/form.doc",
+                "https://gradschool.ustc.edu.cn/static/upload/article/ueditor/permissions.docx",
             },
         )
 
@@ -74,6 +79,7 @@ class ExtractTests(unittest.TestCase):
                 "https://yz.ustc.edu.cn/static/upload/article/file/a.doc?download=1"
             ),
             self._office_viewer("https://yz.ustc.edu.cn/static/upload/article/files/a.pdf"),
+            self._office_viewer("https://yz.ustc.edu.cn/static/upload/article/file/a.docx"),
             self._office_viewer(target, viewer="https://office.example.invalid/op/view.aspx"),
             viewer.replace("https://view.", "https://user@view."),
             viewer.replace(".com/op/", ".com:443/op/"),
@@ -96,6 +102,29 @@ class ExtractTests(unittest.TestCase):
                 self.assertEqual(
                     article_document_urls(page.article, candidates, page_html=html), set()
                 )
+
+    def test_office_viewer_keeps_graduate_upload_validation_strict(self) -> None:
+        origin = "https://gradschool.ustc.edu.cn"
+        upload = "/static/upload/article/ueditor"
+        for target in (
+            f"{origin}/page.htm",
+            f"{origin}/static/upload/article/files/form.docx",
+            f"{origin}{upload}/../form.docx",
+            f"{origin}{upload}/%2e%2e/form.docx",
+            f"{origin}{upload}//form.docx",
+            f"{origin}{upload}/form.pdf",
+            f"{origin}{upload}/form.docm",
+            f"{origin}{upload}/form.docx.html",
+            f"{origin}{upload}/form.docx?download=1",
+            f"{origin}{upload}/form.docx#anchor",
+            f"http://gradschool.ustc.edu.cn{upload}/form.docx",
+            f"https://gradschool.ustc.edu.cn:443{upload}/form.docx",
+            f"https://user@gradschool.ustc.edu.cn{upload}/form.docx",
+            f"https://gradschool.ustc.edu.cn.example.invalid{upload}/form.docx",
+            f"https://yz1.ustc.edu.cn{upload}/form.docx",
+        ):
+            with self.subTest(target=target):
+                self.assertEqual(office_viewer_document_url(self._office_viewer(target)), "")
 
     def test_office_viewer_outside_article_body_is_not_an_attachment(self) -> None:
         target = "https://yz.ustc.edu.cn/static/upload/article/file/1234/document.doc"
