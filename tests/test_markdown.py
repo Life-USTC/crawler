@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
@@ -25,6 +26,66 @@ class HtmlToMarkdownTests(unittest.TestCase):
             "**202603** · **Postdoctoral** · **报告已发布。报名说明** · "
             "**王志刚 理学博士** · **甲\xa0乙** · **编号AB123\\*\\*\\*\\*456CD**",
         )
+
+    def test_join_editor_wrapped_bold_numbered_and_dated_labels(self) -> None:
+        for parts in [
+            ("1.", "报名方式"),
+            ("2", "）现场说明"),
+            ("2026", "年度公告"),
+            ("3", "、报名时间：", "5-7.5", "天"),
+        ]:
+            with self.subTest(parts=parts):
+                text = "".join(
+                    '<span style="font-family: serif"><strong>'
+                    f'<span lang="zh" style="color: black">{part}</span></strong></span>'
+                    for part in parts
+                )
+                md = html_to_markdown(f"<p>{text}</p>")
+                rendered = BeautifulSoup(MarkdownIt().render(md), "html.parser")
+                self.assertEqual(rendered.p.get_text(), "".join(parts))
+                self.assertEqual(
+                    [node.get_text() for node in rendered.p.find_all("strong")], ["".join(parts)]
+                )
+
+    def test_keep_bold_editor_table_labels_separate_at_a_slash(self) -> None:
+        md = html_to_markdown(
+            "<table><tr><td><p><span><strong>线上</strong></span>"
+            "<span><strong>/</strong></span><span><strong>线下</strong></span></p></td>"
+            "<td><strong>类别</strong></td></tr><tr><td>甲</td><td>乙</td></tr></table>"
+        )
+        cell = BeautifulSoup(MarkdownIt().enable("table").render(md), "html.parser").select_one(
+            "tbody td"
+        )
+        self.assertEqual(cell.get_text(), "线上/线下")
+        self.assertEqual([node.get_text() for node in cell.find_all("strong")], ["线上", "线下"])
+        self.assertIn("**线上**/**线下**", md)
+
+    def test_keep_authored_boundaries_in_other_editor_bold_runs(self) -> None:
+        lead = "<span><strong>1.</strong></span>"
+        body = "<span><strong>报名方式</strong></span>"
+        cases = (
+            f"<p>前言{lead}{body}</p>",
+            f"<p>{lead}　{body}</p>",
+            f"<p>{lead}<br>{body}</p>",
+            f"<p>{lead}<span><strong>报名***方式</strong></span></p>",
+            f'<p>{lead}<span><strong><a href="/detail">报名方式</a></strong></span></p>',
+            f"<p>{lead}<span><strong><em>报名方式</em></strong></span></p>",
+            f"<p>{lead}<span><strong><code>报名方式</code></strong></span></p>",
+            f'<p>{lead}<span style="font-weight: normal"><strong>报名方式</strong></span></p>',
+            f'<p>{lead}<span style="visibility: hidden"><strong>报名方式</strong></span></p>',
+            f'<p>{lead}<span data-latex="x"><strong>报名方式</strong></span></p>',
+            f"<p>{lead}<span><strong>报名方式 https://example.org/</strong></span></p>",
+            f"<p><span><strong>申请资料</strong></span>{body}</p>",
+            "<p><span><strong>报名资料（</strong></span><span><strong>2026</strong></span>"
+            "<span><strong>年度）</strong></span></p>",
+            "<p><span><strong>1234</strong></span><span><strong>5678</strong></span></p>",
+            f"<table><tr><td><p>{lead}{body}</p></td><td>说明</td></tr></table>",
+        )
+        for html in cases:
+            with self.subTest(html=html):
+                with patch("ustc_crawler.markdown._join_editor_bold_spans"):
+                    before = html_to_markdown(html, base_url="https://example.org/")
+                self.assertEqual(html_to_markdown(html, base_url="https://example.org/"), before)
 
     def test_leave_bare_link_blocks_code_line_breaks_and_different_styles_alone(self) -> None:
         md = html_to_markdown(

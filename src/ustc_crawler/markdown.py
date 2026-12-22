@@ -86,6 +86,7 @@ _TRANSPARENT_INLINE = {"font", "span", "st1:chsdate"}
 _TEXT_BLOCKS = {"blockquote", "div", "li", "p", "td", "th"} | {f"h{i}" for i in range(1, 7)}
 _BARE_LINK = re.compile(r"https?\s*[:：]|(?<![a-z\d])www\s*[.。]|@\s*[a-z\d.-]+", re.I)
 _HAN_CHARACTER = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U000323af]")
+_EDITOR_BOLD_NUMBER = re.compile(r"[0-9]{1,4}(?:[.-][0-9]{1,4})*[.、）]?")
 _BOLD_LAYOUT_STYLE = re.compile(
     r"\b(?:content|direction|display|line-break|visibility|white-space)\s*:", re.I
 )
@@ -1324,6 +1325,90 @@ def _join_adjacent_bold(soup: BeautifulSoup) -> None:
             node.extract()
 
 
+def _editor_typography_span(node: Tag) -> bool:
+    return (
+        node.name == "span"
+        and set(node.attrs) <= {"lang", "xml:lang", "style"}
+        and all(
+            ":" in declaration
+            and declaration.partition(":")[0].strip().lower()
+            in {"color", "font-family", "font-size"}
+            for declaration in node.get("style", "").split(";")
+            if declaration.strip()
+        )
+    )
+
+
+def _join_editor_bold_spans(soup: BeautifulSoup) -> None:
+    """Consolidate complete bold labels split across typographic editor spans."""
+    for paragraph in soup.find_all("p"):
+        if (
+            paragraph.find_parent(_BOLD_TAGS | _VERBATIM_TAGS | {"a"})
+            or is_hidden(paragraph)
+            or _BOLD_LAYOUT_STYLE.search(paragraph.get("style", ""))
+        ):
+            continue
+
+        inline = list(_inline_content(paragraph.children, before=False))
+        marks = [
+            mark
+            for mark in inline
+            if isinstance(mark, Tag)
+            and mark.name in _BOLD_TAGS
+            and not mark.attrs
+            and mark.parent is not None
+            and mark.parent.name == "span"
+            and (_plain_bold(mark) or (mark.get_text() == "/" and not mark.find(True)))
+        ]
+        if (
+            len(marks) < 2
+            or len(marks) != len(inline)
+            or len({id(mark.parent) for mark in marks}) < 2
+            or any(
+                node.name not in _BOLD_TAGS and not _editor_typography_span(node)
+                for node in paragraph.find_all(True)
+            )
+        ):
+            continue
+
+        parts = [mark.get_text() for mark in marks]
+        text = "".join(parts)
+        if (
+            "*" in text
+            or _BARE_LINK.search(text)
+            or not _HAN_CHARACTER.search(text)
+            or any(part != part.strip() for part in parts)
+            or any(
+                left[-1].isalpha() and right[0].isalpha() for left, right in zip(parts, parts[1:])
+            )
+        ):
+            continue
+
+        cell = paragraph.find_parent(["td", "th"])
+        if cell is not None:
+            # Keep the separator between the labels outside the bold runs.
+            # A single strong node can make the reader infer a header here.
+            if (
+                cell.name == "td"
+                and _could_be_title_row(paragraph)
+                and len(parts) == 3
+                and parts[1] == "/"
+                and all(
+                    _HAN_CHARACTER.fullmatch(char) for part in (parts[0], parts[2]) for char in part
+                )
+            ):
+                marks[1].unwrap()
+            continue
+        if "/" in parts or not _EDITOR_BOLD_NUMBER.fullmatch(parts[0]):
+            continue
+
+        for mark in marks:
+            mark.unwrap()
+        strong = soup.new_tag("strong")
+        strong.extend([child.extract() for child in list(paragraph.contents)])
+        paragraph.append(strong)
+
+
 def _strip_noise(soup: BeautifulSoup, strip_selectors: tuple[str, ...]) -> None:
     for selector in [*_NOISE_SELECTORS, *strip_selectors]:
         for node in soup.select(selector):
@@ -1815,6 +1900,7 @@ def html_to_markdown(
     _repair_wrapped_article_tables(soup)
     _unwrap_definition_table_layouts(soup)
     _join_adjacent_bold(soup)
+    _join_editor_bold_spans(soup)
     md = _ArticleConverter(
         heading_style="ATX", bullets="-", image_sources=image_sources or {}
     ).convert_soup(soup)
