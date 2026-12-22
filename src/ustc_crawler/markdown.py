@@ -1452,6 +1452,34 @@ def _merged_definition_table_fits_gfm(table: Tag) -> bool:
     return True
 
 
+def _join_numbered_table_headings(table: Tag) -> None:
+    """Keep a separately styled column number inside the same bold heading."""
+    cell = table.find("td")
+    if cell is None or not _could_be_title_row(cell):
+        return
+    for cell in table.tr.find_all("td", recursive=False):
+        # An Office export can put the label and its number in two font
+        # spans. Two adjacent emphasis runs would leave four literal stars.
+        paragraph = cell.find("p", recursive=False)
+        block = paragraph if len(cell.contents) == 1 and paragraph else cell
+        if len(block.contents) != 2 or not all(
+            isinstance(part, Tag)
+            and part.name == "span"
+            and set(part.attrs) <= {"class", "style"}
+            and not _BOLD_LAYOUT_STYLE.search(part.get("style", ""))
+            and len(part.contents) == 1
+            and isinstance(part.contents[0], Tag)
+            and part.contents[0].name in _BOLD_TAGS
+            and _plain_bold(part.contents[0])
+            for part in block.contents
+        ):
+            continue
+        label, number = block.find_all(_BOLD_TAGS)
+        if _HAN_CHARACTER.search(label.get_text()) and number.get_text().isdecimal():
+            label.extend([child.extract() for child in list(number.contents)])
+            number.parent.extract()
+
+
 def _unwrap_definition_table_layouts(soup: BeautifulSoup) -> None:
     """Keep standalone data tables out of markdownify's definition indentation."""
     for layout in soup.find_all("dl"):
@@ -1483,6 +1511,7 @@ def _unwrap_definition_table_layouts(soup: BeautifulSoup) -> None:
                 if row.name != "tr":
                     break
                 tbody.append(row)
+        _join_numbered_table_headings(table)
         dd.name = "div"
         layout.unwrap()
 

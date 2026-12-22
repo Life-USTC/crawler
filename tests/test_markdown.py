@@ -117,6 +117,21 @@ class HtmlToMarkdownTests(unittest.TestCase):
                 )
                 self.assertNotIn(":   ", md)
 
+    def test_numbered_data_headings_split_across_office_font_spans(self) -> None:
+        table = (
+            "<table><tr><td><strong>学科名称</strong></td><td><p>"
+            '<span style="font-size:16px"><strong><span>考试科目</span></strong></span>'
+            '<span style="font-family:Calibri"><strong><span>1</span></strong></span>'
+            "</p></td></tr><tr><td>甲</td><td>基础课</td></tr></table>"
+        )
+        md = html_to_markdown(f"<dl><dd>{table}</dd></dl>")
+        self.assertIn("**考试科目1**", md)
+        self.assertNotIn("****", md)
+        # Preserve real definitions and headings containing authored punctuation.
+        self.assertIn("****", html_to_markdown(f"<dl><dt>科目</dt><dd>{table}</dd></dl>"))
+        literal = table.replace(">1<", ">*1<")
+        self.assertIn("*1", html_to_markdown(f"<dl><dd>{literal}</dd></dl>"))
+
     def test_definition_table_with_complete_spans_keeps_every_cell_in_gfm(self) -> None:
         html = (
             "<dl><dd><table><tbody>"
