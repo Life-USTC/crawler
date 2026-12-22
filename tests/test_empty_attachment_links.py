@@ -91,6 +91,19 @@ class EmptyAttachmentLinkTests(unittest.TestCase):
             "(https://careers.ustc.edu.cn/files/icon.pdf)",
         )
 
+    def test_rejects_hidden_anchor_itself_and_important_hidden_styles(self) -> None:
+        html = (
+            '<a class="ke-insertfile" hidden href="/files/hidden.pdf"></a>'
+            '<a class="ke-insertfile" aria-hidden="true" href="/files/aria.pdf"></a>'
+            '<a class="ke-insertfile" style="display: none" href="/files/display.pdf"></a>'
+            '<a class="ke-insertfile" style="visibility: hidden !important" '
+            'href="/files/visibility.pdf"></a>'
+            '<p style="display: none !important">'
+            '<a class="ke-insertfile" href="/files/ancestor.pdf"></a></p>'
+        )
+
+        self.assertEqual(html_to_markdown(html, base_url=BASE), "")
+
     def test_does_not_label_direct_media(self) -> None:
         markdown = html_to_markdown(
             '<a class="ke-insertfile" href="/files/recording.mp4"></a>',

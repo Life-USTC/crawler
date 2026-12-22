@@ -2406,8 +2406,21 @@ def _restore_empty_attachment_links(soup: BeautifulSoup, base_url: str) -> None:
     if not base:
         return
 
+    def hidden(node: Tag) -> bool:
+        if is_hidden(node):
+            return True
+        style = re.sub(r"\s+", "", str(node.get("style") or "")).casefold()
+        return bool(
+            re.search(
+                r"(?:^|;)(?:display:none|visibility:hidden)(?:!important)?(?:;|$)",
+                style,
+            )
+        )
+
     def visible(node: Tag) -> bool:
-        return not any(isinstance(parent, Tag) and is_hidden(parent) for parent in node.parents)
+        return not hidden(node) and not any(
+            isinstance(parent, Tag) and hidden(parent) for parent in node.parents
+        )
 
     def target(anchor: Tag) -> str:
         raw = str(anchor.get("href") or "").strip()
