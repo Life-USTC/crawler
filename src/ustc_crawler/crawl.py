@@ -17,15 +17,19 @@ from bs4 import BeautifulSoup
 
 from .archive_paths import archive_file
 from .canonicalize import (
+    LARGE_VIDEO_SOURCE_ONLY,
+    MAX_ARCHIVED_VIDEO_BYTES,
     archive_suffix,
     document_download_error,
     document_download_file_error,
     download_media_type,
     host_matches,
+    is_video_asset,
     is_xml_media_type,
     looks_like_asset,
     looks_like_binary,
     normalize_url,
+    video_file,
 )
 from .config import load_config
 from .crawl_diagnostics import CrawlFailureDiagnostics
@@ -253,6 +257,7 @@ class AsyncCrawler:
         self.fetcher = Fetcher(
             delay=options.delay,
             spill_directory=Path(options.data_dir) / ".downloads",
+            retain_large_videos=True,
         )
         self.queue: asyncio.PriorityQueue[tuple[int, int, str, str, int, str]] = (
             asyncio.PriorityQueue()
@@ -917,10 +922,26 @@ class AsyncCrawler:
             url, max_bytes=MAX_OBJECT_SIZE if document_asset_url(url) else None
         )
         try:
+            if response.error == LARGE_VIDEO_SOURCE_ONLY:
+                self.store.mark_filtered(url, LARGE_VIDEO_SOURCE_ONLY, processing=True)
+                return
             body_sample = response.body
             if response.body_path:
-                with Path(response.body_path).open("rb") as handle:
+                body_path = Path(response.body_path)
+                with body_path.open("rb") as handle:
                     body_sample = handle.read(65_536)
+                if (
+                    not response.error
+                    and response.status == 200
+                    and body_path.stat().st_size > MAX_ARCHIVED_VIDEO_BYTES
+                    and (
+                        is_video_asset(url, response.content_type)
+                        or is_video_asset(response.final_url, response.content_type)
+                        or video_file(body_path, body_sample)
+                    )
+                ):
+                    self.store.mark_filtered(url, LARGE_VIDEO_SOURCE_ONLY, processing=True)
+                    return
             invalid_document = ""
             if (
                 not response.error

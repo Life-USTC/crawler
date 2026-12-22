@@ -14,6 +14,13 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .canonicalize import (
+    LARGE_VIDEO_SOURCE_ONLY,
+    MAX_ARCHIVED_VIDEO_BYTES,
+    VIDEO_HEADER_BYTES,
+    is_video_asset,
+    video_payload,
+)
 from .models import FetchResponse
 
 USER_AGENT = (
@@ -101,6 +108,7 @@ class Fetcher:
         max_connections: int = 64,
         transport: httpx.AsyncBaseTransport | None = None,
         spill_directory: str | Path | None = None,
+        retain_large_videos: bool = False,
     ) -> None:
         connection_limit = max(1, max_connections)
         limits = httpx.Limits(
@@ -122,6 +130,7 @@ class Fetcher:
         self.retries = max(0, retries)
         self.max_body_bytes = max_body_bytes
         self.spill_directory = Path(spill_directory) if spill_directory else None
+        self.retain_large_videos = retain_large_videos
         self._large_downloads = asyncio.Semaphore(MAX_LARGE_DOWNLOADS)
 
     async def close(self) -> None:
@@ -136,7 +145,6 @@ class Fetcher:
 
     async def _fetch(self, url: str, *, max_bytes: int) -> FetchResponse:
         host = (urlsplit(url).hostname or "").lower()
-        limit = max_bytes
         last_error = ""
         for attempt in range(self.retries + 1):
             await self.rate_limiter.wait(host)
@@ -160,6 +168,14 @@ class Fetcher:
                         continue
                     chunks: list[bytes] = []
                     size = 0
+                    limit = max_bytes
+                    video_policy = self.retain_large_videos and response.status_code == 200
+                    video = video_policy and (
+                        is_video_asset(url, content_type)
+                        or is_video_asset(str(response.url), content_type)
+                    )
+                    if video:
+                        limit = min(limit, MAX_ARCHIVED_VIDEO_BYTES)
                     content_length = response.headers.get("content-length", "")
                     content_encoded = response.headers.get("content-encoding", "identity").lower()
                     expected_size = (
@@ -167,31 +183,47 @@ class Fetcher:
                         if content_encoded in {"", "identity"}
                         else None
                     )
-                    if expected_size is not None and expected_size > limit:
+
+                    def exceeded_limit() -> FetchResponse:
                         return FetchResponse(
                             requested_url=url,
                             final_url=str(response.url),
                             status=response.status_code,
                             content_type=content_type,
                             headers=dict(response.headers),
-                            body=b"",
-                            error=f"body exceeds {limit} bytes",
+                            body=b"" if video or temporary else b"".join(chunks),
+                            error=(
+                                LARGE_VIDEO_SOURCE_ONLY
+                                if video and limit == MAX_ARCHIVED_VIDEO_BYTES
+                                else f"body exceeds {limit} bytes"
+                            ),
                         )
+
+                    if expected_size is not None and expected_size > limit:
+                        return exceeded_limit()
+                    probe_video = (
+                        video_policy
+                        and not video
+                        and max_bytes >= MAX_ARCHIVED_VIDEO_BYTES
+                        and (expected_size is None or expected_size > MAX_ARCHIVED_VIDEO_BYTES)
+                    )
                     recovery = self._range_recovery_candidate(
                         response, content_type, expected_size, limit
                     )
-                    async for chunk in response.aiter_bytes():
+                    async for chunk in response.aiter_bytes(
+                        chunk_size=VIDEO_HEADER_BYTES if probe_video else None
+                    ):
+                        if probe_video:
+                            probe_video = False
+                            if video_payload(chunk):
+                                video = True
+                                limit = min(limit, MAX_ARCHIVED_VIDEO_BYTES)
+                                recovery = None
                         size += len(chunk)
-                        if size > limit:
-                            return FetchResponse(
-                                requested_url=url,
-                                final_url=str(response.url),
-                                status=response.status_code,
-                                content_type=content_type,
-                                headers=dict(response.headers),
-                                body=b"" if temporary else b"".join(chunks),
-                                error=f"body exceeds {limit} bytes",
-                            )
+                        if size > limit or (
+                            video and expected_size is not None and expected_size > limit
+                        ):
+                            return exceeded_limit()
                         if stream is None and self.spill_directory and size > INLINE_BODY_LIMIT:
                             self.spill_directory.mkdir(parents=True, exist_ok=True)
                             fd, name = tempfile.mkstemp(
@@ -361,6 +393,11 @@ class Fetcher:
                     "Accept-Encoding": "identity",
                 }
                 received = False
+                probe_video = (
+                    self.retain_large_videos
+                    and start == 0
+                    and recovery.total > MAX_ARCHIVED_VIDEO_BYTES
+                )
                 for part_attempt in range(RANGE_PART_RETRIES + 1):
                     await self.rate_limiter.wait(host)
                     payload = bytearray()
@@ -392,11 +429,20 @@ class Fetcher:
                                 return self._range_failure(
                                     requested_url, recovery, failure_status, failure
                                 )
-                            async for chunk in response.aiter_bytes():
+                            async for chunk in response.aiter_bytes(
+                                chunk_size=VIDEO_HEADER_BYTES if probe_video else None
+                            ):
                                 if len(payload) + len(chunk) > part_size:
                                     failure = "range recovery part exceeded its declared length"
                                     return self._range_failure(
                                         requested_url, recovery, failure_status, failure
+                                    )
+                                if probe_video and not payload and video_payload(chunk):
+                                    return self._range_failure(
+                                        requested_url,
+                                        recovery,
+                                        failure_status,
+                                        LARGE_VIDEO_SOURCE_ONLY,
                                     )
                                 payload.extend(chunk)
                         if len(payload) != part_size:

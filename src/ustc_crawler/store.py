@@ -63,7 +63,7 @@ from .publication import (
 from .routing import source_id_for_url
 from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_listing, url_priority
 from .sync.models import MAX_OBJECT_SIZE, TombstonePublication
-from .sync.outbox import IngestionOutbox, spool_publication
+from .sync.outbox import IngestionOutbox
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -816,10 +816,15 @@ class Store:
             params,
         ).fetchall()
 
-    def mark_filtered(self, url: str, reason: str) -> None:
+    def mark_filtered(self, url: str, reason: str, *, processing: bool = False) -> None:
         self._core.execute(
-            "UPDATE frontier SET status='filtered', last_error=?, fetched_at=? WHERE url=? AND status='pending'",
-            (self._frontier_reason(url, reason), utc_now(), url),
+            "UPDATE frontier SET status='filtered', last_error=?, fetched_at=? WHERE url=? AND status=?",
+            (
+                self._frontier_reason(url, reason),
+                utc_now(),
+                url,
+                "processing" if processing else "pending",
+            ),
         )
         self._core.commit()
 
@@ -1479,14 +1484,14 @@ class Store:
             with self.database.session_factory() as session:
                 downloaded = downloaded_documents(session, document_urls)
             asset_paths = self._asset_paths(downloaded, require_complete=True)
-        publication, local_objects = spool_publication(
+        outbox = IngestionOutbox(self.database)
+        publication, local_objects = outbox.spool_article(
             article,
             self.data_dir,
             asset_paths=asset_paths,
         )
         self.write_article_bundle(article, content_hash)
         now = utc_now()
-        outbox = IngestionOutbox(self.database)
         with self.database.session_factory.begin() as session:
             record = self._save_article_record(
                 session,

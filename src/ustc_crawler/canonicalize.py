@@ -452,6 +452,110 @@ def document_asset_url(url: str) -> bool:
     return False
 
 
+MAX_ARCHIVED_VIDEO_BYTES = 32 * 1024**2
+LARGE_VIDEO_SOURCE_ONLY = "video exceeds 32 MiB; kept at source"
+VIDEO_HEADER_BYTES = 64 * 1024
+_VIDEO_SUFFIXES = {
+    ".avi",
+    ".flv",
+    ".m4v",
+    ".mkv",
+    ".mov",
+    ".mp4",
+    ".mpeg",
+    ".mpg",
+    ".ogv",
+    ".webm",
+    ".wmv",
+}
+_VIDEO_BRANDS = {b"avc1", b"hev1", b"hvc1", b"M4V ", b"M4VH", b"M4VP"}
+_IMAGE_AUDIO_BRANDS = {
+    b"avif",
+    b"avis",
+    b"heic",
+    b"heix",
+    b"hevc",
+    b"hevx",
+    b"mif1",
+    b"msf1",
+    b"M4A ",
+    b"M4B ",
+    b"M4P ",
+}
+
+
+def video_payload(head: bytes) -> bool:
+    if head.startswith(b"RIFF") and head[8:12] == b"AVI ":
+        return True
+    if head.startswith(b"FLV\x01") and len(head) >= 9 and head[4] in {1, 5}:
+        return True
+    if head.startswith(b"\x1aE\xdf\xa3") and (
+        b"V_VP8" in head or b"V_VP9" in head or b"V_AV1" in head or b"V_MPEG" in head
+    ):
+        return True
+    if head[4:8] != b"ftyp" or head[8:12] in _IMAGE_AUDIO_BRANDS:
+        return False
+    size = int.from_bytes(head[:4], "big")
+    return bool(
+        16 <= size <= len(head)
+        and size % 4 == 0
+        and (
+            head[8:12] in _VIDEO_BRANDS
+            or any(head[i : i + 4] in _VIDEO_BRANDS for i in range(16, size, 4))
+        )
+    )
+
+
+def is_video_asset(url: str, content_type: str = "") -> bool:
+    media_type = content_type.partition(";")[0].strip().lower()
+    try:
+        path = asset_path_for_suffix(urlsplit(url).path)
+    except ValueError:
+        path = ""
+    return media_type.startswith("video/") or (
+        not media_type.startswith("audio/")
+        and posixpath.splitext(path)[1].lower() in _VIDEO_SUFFIXES
+    )
+
+
+def video_file(path: Path, head: bytes) -> bool:
+    """Check a large generic MP4 for video tracks, even when moov follows mdat."""
+    if video_payload(head):
+        return True
+    if head[4:8] != b"ftyp" or head[8:12] in _IMAGE_AUDIO_BRANDS:
+        return False
+    with path.open("rb") as file:
+        regions = [(0, file.seek(0, 2), 0)]
+        containers = (b"moov", b"trak", b"mdia")
+        # Skip data boxes by offset. Never read their contents or walk
+        # unbounded metadata from a malformed container.
+        for _ in range(256):
+            if not regions:
+                break
+            start, end, depth = regions.pop()
+            if end - start < 8:
+                continue
+            file.seek(start)
+            header = file.read(8)
+            box_size = int.from_bytes(header[:4], "big")
+            box_type = header[4:8]
+            header_size = 8
+            if box_size == 1:
+                box_size = int.from_bytes(file.read(8), "big")
+                header_size = 16
+            elif box_size == 0:
+                box_size = end - start
+            if not header_size <= box_size <= end - start:
+                continue
+            regions.append((start + box_size, end, depth))
+            if depth < len(containers) and box_type == containers[depth]:
+                regions.append((start + header_size, start + box_size, depth + 1))
+            elif depth == len(containers) and box_type == b"hdlr" and box_size >= header_size + 12:
+                if file.read(12)[8:12] == b"vide":
+                    return True
+    return False
+
+
 def looks_like_asset(url: str) -> bool:
     path = asset_path_for_suffix(urlsplit(url).path).lower()
     return looks_like_uploaded_html_attachment(url) or any(

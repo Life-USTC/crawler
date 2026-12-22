@@ -25,6 +25,7 @@ import httpx
 
 from .. import __version__
 from ..archive_paths import archive_path
+from ..canonicalize import is_video_asset
 from ..db.models import Article, SyncBatch, SyncBatchItem, SyncRun
 from .backfill import sync_backfill
 from .models import (
@@ -45,6 +46,7 @@ from .outbox import (
     DEFAULT_MAX_BATCH_BYTES,
     BatchObject,
     IngestionOutbox,
+    large_video_file,
     sanitize_error_detail,
 )
 
@@ -837,7 +839,19 @@ class IngestionSyncClient:
 
         manifest = entries[0].manifest
         paths = [self._verified_object_path(entry) for entry in entries]
-        for path in paths:
+        for entry, path in zip(entries, paths, strict=True):
+            local = entry.manifest
+            if local.kind in {"asset", "media"} and (
+                is_video_asset("", item.required_headers.content_type)
+                or large_video_file(
+                    path,
+                    local.size,
+                    local.content_type,
+                    source_url=local.source_url or "",
+                    filename=local.filename or path.name,
+                )
+            ):
+                raise SyncProtocolError("large_video_source_only")
             self._verify_object_path(path, manifest.sha256, manifest.size)
         try:
             handle = paths[0].open("rb")

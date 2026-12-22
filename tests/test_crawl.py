@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from tests.support import store_core
+from ustc_crawler.canonicalize import LARGE_VIDEO_SOURCE_ONLY, MAX_ARCHIVED_VIDEO_BYTES
 from ustc_crawler.crawl import (
     AsyncCrawler,
     CrawlOptions,
@@ -273,6 +274,45 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, "test"):
                     await crawler._process(url, "news", 1, "")
             self.assertEqual(limits, [None])
+            self.assertFalse(path.exists())
+        finally:
+            await crawler.close()
+
+    async def test_oversized_video_is_filtered_without_retry_or_asset_record(self) -> None:
+        url = "https://news.example.test/download.pdf"
+        parent = "https://news.example.test/article/1"
+        path = self.data_dir / "video-response"
+        with path.open("wb") as handle:
+            handle.write(b"\0\0\0\x18ftypisom\0\0\0\0isomavc1")
+            handle.truncate(MAX_ARCHIVED_VIDEO_BYTES + 1)
+        crawler = self._crawler()
+        crawler.store.enqueue(url, "news", 2, parent)
+
+        async def fake_fetch(requested: str, *, max_bytes: int | None = None) -> FetchResponse:
+            return FetchResponse(
+                requested_url=requested,
+                final_url=requested,
+                status=200,
+                content_type="application/pdf",
+                headers={},
+                body=b"",
+                body_path=str(path),
+            )
+
+        crawler.fetcher.fetch = fake_fetch
+        try:
+            await crawler._process(url, "news", 2, parent)
+            core = store_core(crawler.store)
+            row = core.execute(
+                "SELECT status,last_error,attempts FROM frontier WHERE url=?", (url,)
+            ).fetchone()
+            self.assertEqual(
+                (row["status"], row["last_error"], row["attempts"]),
+                ("filtered", LARGE_VIDEO_SOURCE_ONLY, 1),
+            )
+            self.assertFalse(crawler.store.enqueue(url, "news", 2, parent, revive_current=True))
+            self.assertIsNone(core.execute("SELECT url FROM assets WHERE url=?", (url,)).fetchone())
+            self.assertEqual(crawler.errors, 0)
             self.assertFalse(path.exists())
         finally:
             await crawler.close()
