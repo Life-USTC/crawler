@@ -88,6 +88,152 @@ class HtmlToMarkdownTests(unittest.TestCase):
             "中间\n\n|  |  |\n| --- | --- |\n| B1 | B2 |\n| B3 | B4 |\n\n后言",
         )
 
+    def test_anonymous_definition_wrapped_data_tables_render_in_source_order(self) -> None:
+        table = (
+            "<table><colgroup><col><col></colgroup>"
+            "<tr><td>项目</td><td>状态</td></tr>"
+            '<tr><td>申请</td><td><a href="/detail">详情</a></td></tr></table>'
+        )
+        for wrapper in ("<dl><dd>{}</dd></dl>", "<dl><dl><dl><dd>{}</dd></dl></dl></dl>"):
+            with self.subTest(wrapper=wrapper):
+                md = html_to_markdown(
+                    f"<p>前言</p>{wrapper.format(table)}<p>后言</p>",
+                    base_url="https://example.org/",
+                )
+                rendered = BeautifulSoup(MarkdownIt().enable("table").render(md), "html.parser")
+                self.assertEqual(
+                    [tag.name for tag in rendered.find_all(recursive=False)], ["p", "table", "p"]
+                )
+                self.assertEqual(
+                    [
+                        [cell.get_text() for cell in row.find_all("td")]
+                        for row in rendered.select("tbody tr")
+                    ],
+                    [["项目", "状态"], ["申请", "详情"]],
+                )
+                self.assertEqual(
+                    [link["href"] for link in rendered.select("table a")],
+                    ["https://example.org/detail"],
+                )
+                self.assertNotIn(":   ", md)
+
+    def test_numbered_data_headings_split_across_office_font_spans(self) -> None:
+        table = (
+            "<table><tr><td><strong>学科名称</strong></td><td><p>"
+            '<span style="font-size:16px"><strong><span>考试科目</span></strong></span>'
+            '<span style="font-family:Calibri"><strong><span>1</span></strong></span>'
+            "</p></td></tr><tr><td>甲</td><td>基础课</td></tr></table>"
+        )
+        md = html_to_markdown(f"<dl><dd>{table}</dd></dl>")
+        self.assertIn("**考试科目1**", md)
+        self.assertNotIn("****", md)
+        # Preserve real definitions and headings containing authored punctuation.
+        self.assertIn("****", html_to_markdown(f"<dl><dt>科目</dt><dd>{table}</dd></dl>"))
+        literal = table.replace(">1<", ">*1<")
+        self.assertIn("*1", html_to_markdown(f"<dl><dd>{literal}</dd></dl>"))
+
+    def test_definition_table_with_complete_spans_keeps_every_cell_in_gfm(self) -> None:
+        html = (
+            "<dl><dd><table><tbody>"
+            '<tr><td rowspan="2">主项</td><td colspan="2">范围</td></tr>'
+            "<tr><td>甲</td><td>乙</td></tr>"
+            "<tr><td>其他</td><td>丙</td><td>丁</td></tr>"
+            "</tbody></table></dd></dl>"
+        )
+        md = html_to_markdown(html)
+        rendered = BeautifulSoup(MarkdownIt().enable("table").render(md), "html.parser")
+        # GFM keeps colspan padding and pads the row under a rowspan on the
+        # right. The reader uses the unchanged archive to restore alignment.
+        self.assertEqual(
+            [
+                [cell.get_text() for cell in row.find_all("td")]
+                for row in rendered.select("tbody tr")
+            ],
+            [["主项", "范围", ""], ["甲", "乙", ""], ["其他", "丙", "丁"]],
+        )
+        self.assertNotIn(":   ", md)
+        self.assertNotIn("<table", md)
+
+    def test_keep_merged_definition_tables_that_cannot_restore_their_grid(self) -> None:
+        samples = {
+            "rowspan overlap": (
+                '<tr><td>甲</td><td rowspan="2">乙</td><td>丙</td></tr>'
+                '<tr><td colspan="2">丁</td></tr>'
+            ),
+            "rowspan exceeds table": (
+                '<tr><td rowspan="3">甲</td><td>乙</td></tr><tr><td>丙</td></tr>'
+            ),
+            "body wider than header": (
+                '<tr><td colspan="2">甲</td></tr><tr><td colspan="3">乙</td></tr>'
+            ),
+            "invalid span": '<tr><td colspan="-2">甲</td><td>乙</td></tr><tr><td>丙</td><td>丁</td></tr>',
+            "too many columns": '<tr><td colspan="129">甲</td></tr><tr><td colspan="129">乙</td></tr>',
+            "authored spanning header": (
+                '<thead><tr><th colspan="2">甲</th></tr></thead><tr><td>乙</td><td>丙</td></tr>'
+            ),
+            "linked merged cell": (
+                '<tr><td colspan="2"><a href="/detail">甲</a></td></tr><tr><td>乙</td><td>丙</td></tr>'
+            ),
+        }
+        for name, rows in samples.items():
+            with self.subTest(name=name):
+                md = html_to_markdown(f"<dl><dd><table>{rows}</table></dd></dl>")
+                self.assertIn(":   ", md)
+                self.assertIn("甲", md)
+
+    def test_keep_authored_definitions_and_nonstandalone_tables(self) -> None:
+        table = "<table><tr><td>甲</td><td>乙</td></tr><tr><td>丙</td><td>丁</td></tr></table>"
+        samples = {
+            "term": (f"<dl><dt>术语</dt><dd>{table}</dd></dl>", "术语"),
+            "ancestor term": (
+                f"<dl><dt>术语</dt><dd><dl><dd>{table}</dd></dl></dd></dl>",
+                "术语",
+            ),
+            "wrapper attributes": (f'<dl><dd class="entry">{table}</dd></dl>', "丙"),
+            "definition prose": (f"<dl><dd>说明{table}</dd></dl>", "说明"),
+            "wrapper prose": (f"<dl>前言<dd>{table}</dd></dl>", "前言"),
+            "merged row with gap": (
+                '<dl><dd><table><tr><td colspan="3">表头</td></tr>'
+                "<tr><td>甲</td><td>乙</td></tr></table></dd></dl>",
+                "表头",
+            ),
+            "nested table": (
+                f"<dl><dd><table><tr><td>{table}</td><td>邻格</td></tr></table></dd></dl>",
+                "邻格",
+            ),
+            "uneven rows": (f"<dl><dd>{table.replace('<td>丁</td>', '')}</dd></dl>", "丙"),
+        }
+        for name, (html, text) in samples.items():
+            with self.subTest(name=name):
+                md = html_to_markdown(html)
+                self.assertIn(":   ", md)
+                self.assertIn(text, md)
+
+    def test_keep_code_and_registered_image_table_behavior_in_definition_wrappers(self) -> None:
+        rows = "<tr><td>{}</td><td>状态</td></tr><tr><td>甲</td><td>完成</td></tr>"
+        wrapper = "<dl><dd><table>{}</table></dd></dl>"
+        code = html_to_markdown(f"<pre><code>{wrapper.format(rows.format('示例'))}</code></pre>")
+        self.assertEqual([token.type for token in MarkdownIt().parse(code)], ["fence"])
+        self.assertIn(":   ", code)
+
+        cell_code = html_to_markdown(wrapper.format(rows.format("<code>示例</code>")))
+        self.assertIn(":   ", cell_code)
+        self.assertIn("`示例`", cell_code)
+
+        base = "https://example.org/"
+        photo = base + "photo.jpg"
+        image = wrapper.format(rows.format('<img src="/photo.jpg" alt="示意图">'))
+        md = html_to_markdown(
+            image,
+            base_url=base,
+            image_sources={image_source_hash(photo): photo},
+            strict_image_sources=True,
+        )
+        rendered = BeautifulSoup(MarkdownIt().enable("table").render(md), "html.parser")
+        self.assertEqual(
+            [img["src"] for img in rendered.select("table img")], [local_image_url(photo)]
+        )
+
     def test_strong_wrapped_single_row_table_keeps_emphasis_and_neighbor_boundary(self) -> None:
         md = html_to_markdown(
             '<b style="mso-bidi-font-weight: normal"><span><p><table><tr>'
