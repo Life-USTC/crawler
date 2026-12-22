@@ -562,7 +562,8 @@ def test_process_does_not_sleep_then_start_after_budget_expired(tmp_path, monkey
 
 def test_large_raster_at_limit_streams_to_one_conditional_upload(tmp_path, monkeypatch):
     # Minimal marker bytes at either end of a sparse file exercise the full scan.
-    assert images.MAX_BYTES == 128 * 1024**2
+    assert images.MAX_BYTES == 160 * 1024**2
+    assert images.MAX_RANGE_REQUESTS == 10
     path = tmp_path / DIGEST
     with path.open("wb") as f:
         f.write(JPEG[:-2])
@@ -984,7 +985,7 @@ def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypat
 def test_size_retry_is_once_scoped_and_honors_cooldown():
     with closing(sqlite3.connect(":memory:")) as db:
         images.initialize(db)
-        db.execute("UPDATE r2_cursor SET last_row=? WHERE id=3", (image_archive.MAX_BYTES,))
+        db.execute("UPDATE r2_cursor SET last_row=? WHERE id=3", (128 * 1024**2,))
         host = "news.example.org"
         db.execute("INSERT INTO r2_sources VALUES(?,?,?,?,?)", (DIGEST, URL, host, "2025", 1))
         db.execute(
@@ -1000,6 +1001,9 @@ def test_size_retry_is_once_scoped_and_honors_cooldown():
         ]:
             db.execute("INSERT INTO result VALUES(?,?,?,9999999999,?)", (server, key, status, host))
         images.initialize(db)
+        assert db.execute("SELECT last_row FROM r2_cursor WHERE id=3").fetchone() == (
+            images.MAX_BYTES,
+        )
         assert db.execute("SELECT server,hash FROM result WHERE retry_at=0").fetchall() == [
             (images.SERVER, DIGEST)
         ]

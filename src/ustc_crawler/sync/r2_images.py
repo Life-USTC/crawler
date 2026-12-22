@@ -30,7 +30,7 @@ from ..archive_paths import archive_path
 from ..http import USER_AGENT, _bounded_content_length
 from .image_archive import HASH, RASTER_TYPES, LocalImage, _origin_retry_at
 
-MAX_BYTES = 128 * 1024**2
+MAX_BYTES = 160 * 1024**2
 PREFIX = "publications/images/url-sha256/"
 BUCKET = "life-ustc-publications"
 HOST = re.compile(r"[a-z0-9.-]{1,253}\Z")
