@@ -9,7 +9,7 @@ from unittest import mock
 
 import httpx
 
-from ustc_crawler.http import USER_AGENT, Fetcher
+from ustc_crawler.http import INLINE_BODY_LIMIT, RANGE_SIZE, USER_AGENT, Fetcher, _RangeRecovery
 from ustc_crawler.models import FetchResponse
 
 
@@ -36,6 +36,573 @@ class HttpClientTests(unittest.TestCase):
 
 
 class FetchBehaviorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interrupted_large_identity_download_resumes_with_validated_ranges(self) -> None:
+        total = INLINE_BODY_LIMIT + 512
+        body = b"%PDF-1.7\n" + b"x" * (total - len(b"%PDF-1.7\n"))
+        validator = '"mba-version-1"'
+        full_requests = 0
+        ranges: list[tuple[str, str]] = []
+        part_attempts: dict[str, int] = {}
+
+        class InterruptedBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield body[: INLINE_BODY_LIMIT + 128]
+                raise httpx.RemoteProtocolError("simulated disconnect")
+
+            async def aclose(self) -> None:
+                return None
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal full_requests
+            if "range" not in request.headers:
+                full_requests += 1
+                return httpx.Response(
+                    200,
+                    stream=InterruptedBody(),
+                    headers={
+                        "content-type": "application/pdf",
+                        "content-length": str(total),
+                        "etag": validator,
+                    },
+                )
+            requested_range = request.headers["range"]
+            ranges.append((requested_range, request.headers.get("if-range", "")))
+            start, end = map(int, requested_range.removeprefix("bytes=").split("-"))
+            part_attempts[requested_range] = part_attempts.get(requested_range, 0) + 1
+            part_size = end - start + 1
+            response_headers = {
+                "content-type": "application/pdf",
+                "content-length": str(part_size),
+                "content-range": f"bytes {start}-{end}/{total}",
+                "etag": validator,
+            }
+            if (
+                requested_range == f"bytes=0-{RANGE_SIZE - 1}"
+                and part_attempts[requested_range] == 1
+            ):
+
+                class InterruptedPart(httpx.AsyncByteStream):
+                    async def __aiter__(self):
+                        raise httpx.ReadError("simulated part interruption")
+                        yield b""
+
+                    async def aclose(self) -> None:
+                        return None
+
+                return httpx.Response(206, stream=InterruptedPart(), headers=response_headers)
+            payload = body[start : end + 1]
+            return httpx.Response(
+                206,
+                content=payload,
+                headers=response_headers,
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp, retries=1)
+            response = None
+            try:
+                response = await fetcher.fetch("https://example.test/mba.pdf", max_bytes=total)
+                self.assertEqual(response.status, 200)
+                self.assertFalse(response.error)
+                self.assertEqual(full_requests, 2)
+                expected_ranges = [
+                    f"bytes={start}-{min(start + RANGE_SIZE, total) - 1}"
+                    for start in range(0, total, RANGE_SIZE)
+                ]
+                self.assertEqual(
+                    [item[0] for item in ranges], [expected_ranges[0], *expected_ranges]
+                )
+                self.assertTrue(all(item[1] == validator for item in ranges))
+                recovered = Path(response.body_path)
+                self.assertEqual(recovered.stat().st_size, total)
+                digest = hashlib.sha256()
+                with recovered.open("rb") as handle:
+                    while chunk := handle.read(1024 * 1024):
+                        digest.update(chunk)
+                self.assertEqual(digest.digest(), hashlib.sha256(body).digest())
+            finally:
+                await fetcher.close()
+                if response and response.body_path:
+                    Path(response.body_path).unlink(missing_ok=True)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_range_recovery_rejects_changed_or_untrusted_responses(self) -> None:
+        total = INLINE_BODY_LIMIT + 8
+        cases = (
+            "wrong-range",
+            "wrong-total",
+            "wrong-part-length",
+            "wrong-validator",
+            "changed-type",
+            "encoded",
+            "ignored-range",
+            "access-denied",
+            "redirect",
+            "huge-range-number",
+        )
+        for case in cases:
+            with self.subTest(case=case), TemporaryDirectory() as temp:
+                range_requests: list[httpx.Request] = []
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    if "range" not in request.headers:
+                        return httpx.Response(
+                            200,
+                            content=b"short",
+                            headers={
+                                "content-type": "application/pdf",
+                                "content-length": str(total),
+                                "etag": '"stable"',
+                            },
+                        )
+                    range_requests.append(request)
+                    status = {
+                        "ignored-range": 200,
+                        "access-denied": 403,
+                        "redirect": 302,
+                    }.get(case, 206)
+                    content_range = f"bytes 0-{RANGE_SIZE - 1}/{total}"
+                    response_type = "application/pdf"
+                    etag = '"stable"'
+                    encoding = "identity"
+                    if case == "wrong-range":
+                        content_range = f"bytes 1-{RANGE_SIZE}/{total}"
+                    elif case == "wrong-validator":
+                        etag = '"other"'
+                    elif case == "changed-type":
+                        response_type = "application/octet-stream"
+                    elif case == "encoded":
+                        encoding = "gzip"
+                    elif case == "huge-range-number":
+                        content_range = f"bytes 0-{'9' * 5000}/{total}"
+                    elif case == "wrong-total":
+                        content_range = f"bytes 0-{RANGE_SIZE - 1}/{total + 1}"
+                    part_length = (
+                        str(RANGE_SIZE + 1) if case == "wrong-part-length" else str(RANGE_SIZE)
+                    )
+                    headers = {
+                        "content-type": response_type,
+                        "content-length": part_length,
+                        "content-range": content_range,
+                        "etag": etag,
+                    }
+                    if encoding != "identity":
+                        headers["content-encoding"] = encoding
+                    if status == 302:
+                        headers["location"] = "/elsewhere.pdf"
+                    return httpx.Response(status, content=b"x", headers=headers)
+
+                fetcher = _fetcher(handler, spill_directory=temp, retries=0)
+                try:
+                    result = await fetcher.fetch(
+                        "https://example.test/document.pdf", max_bytes=total
+                    )
+                    self.assertTrue(result.error)
+                    self.assertEqual(len(range_requests), 1)
+                    self.assertEqual(range_requests[0].url.host, "example.test")
+                finally:
+                    await fetcher.close()
+                self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_cancellation_during_range_recovery_removes_partial_file(self) -> None:
+        total = INLINE_BODY_LIMIT + 1
+        range_started = asyncio.Event()
+        release = asyncio.Event()
+
+        class HangingRange(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                range_started.set()
+                await release.wait()
+                yield b"x"
+
+            async def aclose(self) -> None:
+                return None
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if "range" not in request.headers:
+                return httpx.Response(
+                    200,
+                    content=b"short",
+                    headers={
+                        "content-type": "application/pdf",
+                        "content-length": str(total),
+                        "etag": '"stable"',
+                    },
+                )
+            return httpx.Response(
+                206,
+                stream=HangingRange(),
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": str(RANGE_SIZE),
+                    "content-range": f"bytes 0-{RANGE_SIZE - 1}/{total}",
+                    "etag": '"stable"',
+                },
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp, retries=0)
+            task = asyncio.create_task(
+                fetcher.fetch("https://example.test/cancel.pdf", max_bytes=total)
+            )
+            try:
+                await asyncio.wait_for(range_started.wait(), timeout=5)
+                self.assertEqual(len(list(Path(temp).iterdir())), 1)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                await fetcher.close()
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_known_oversize_response_does_not_start_range_recovery(self) -> None:
+        calls: list[httpx.Request] = []
+        total = INLINE_BODY_LIMIT + 1
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": str(total),
+                    "etag": '"stable"',
+                },
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp, retries=2)
+            try:
+                response = await fetcher.fetch(
+                    "https://example.test/too-large.pdf", max_bytes=INLINE_BODY_LIMIT
+                )
+            finally:
+                await fetcher.close()
+            self.assertIn("body exceeds", response.error)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("range", calls[0].headers)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_huge_content_length_is_rejected_without_integer_conversion(self) -> None:
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": "9" * 5000,
+                    "etag": '"stable"',
+                },
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp, retries=2)
+            try:
+                response = await fetcher.fetch(
+                    "https://example.test/huge-length.pdf",
+                    max_bytes=INLINE_BODY_LIMIT * 64,
+                )
+            finally:
+                await fetcher.close()
+            self.assertIn("body exceeds", response.error)
+            self.assertEqual(calls, 1)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_local_spill_write_error_does_not_retry_or_range_replay(self) -> None:
+        total = INLINE_BODY_LIMIT + 1
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(
+                200,
+                content=b"x" * total,
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": str(total),
+                    "etag": '"stable"',
+                },
+            )
+
+        async def fail_write(stream, chunk):
+            raise OSError("disk full")
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp, retries=2)
+            with mock.patch("ustc_crawler.http._write_file", side_effect=fail_write):
+                try:
+                    response = await fetcher.fetch(
+                        "https://example.test/disk-error.pdf", max_bytes=total
+                    )
+                finally:
+                    await fetcher.close()
+            self.assertIn("disk full", response.error)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("range", calls[0].headers)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_nontransport_http_errors_are_returned_without_retry(self) -> None:
+        for error_type in (httpx.DecodingError, httpx.TooManyRedirects):
+            with self.subTest(error_type=error_type.__name__):
+                calls = 0
+
+                def handler(request: httpx.Request) -> httpx.Response:
+                    nonlocal calls
+                    calls += 1
+                    raise error_type("invalid response")
+
+                fetcher = _fetcher(handler, retries=2)
+                try:
+                    response = await fetcher.fetch("https://example.test/file")
+                finally:
+                    await fetcher.close()
+                self.assertEqual(response.status, 0)
+                self.assertIn(error_type.__name__, response.error)
+                self.assertEqual(calls, 1)
+
+    async def test_nontransport_http_error_during_range_is_returned_without_retry(self) -> None:
+        calls = 0
+
+        class InvalidBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                raise httpx.DecodingError("invalid body")
+                yield b""
+
+            async def aclose(self) -> None:
+                return None
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                206,
+                stream=InvalidBody(),
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": "1",
+                    "content-range": "bytes 0-0/1",
+                    "etag": '"stable"',
+                },
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp)
+            try:
+                response = await fetcher._recover_ranges(
+                    "https://example.test/file.pdf",
+                    _RangeRecovery(
+                        "https://example.test/file.pdf",
+                        "application/pdf",
+                        1,
+                        "etag",
+                        '"stable"',
+                        {},
+                    ),
+                    1,
+                )
+                self.assertEqual(response.status, 206)
+                self.assertIn("DecodingError", response.error)
+                self.assertEqual(calls, 1)
+            finally:
+                await fetcher.close()
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_range_spill_setup_errors_return_fetch_responses(self) -> None:
+        recovery = _RangeRecovery(
+            "https://example.test/file.pdf", "application/pdf", 1, "etag", '"stable"', {}
+        )
+        with TemporaryDirectory() as temp:
+            blocked_directory = Path(temp) / "file"
+            blocked_directory.write_text("not a directory")
+            fetcher = _fetcher(
+                lambda request: httpx.Response(200), spill_directory=blocked_directory
+            )
+            try:
+                response = await fetcher._recover_ranges(recovery.final_url, recovery, 1)
+            finally:
+                await fetcher.close()
+            self.assertIn("FileExistsError", response.error)
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(lambda request: httpx.Response(200), spill_directory=temp)
+            try:
+                with mock.patch(
+                    "ustc_crawler.http.tempfile.mkstemp", side_effect=OSError("no space")
+                ):
+                    response = await fetcher._recover_ranges(recovery.final_url, recovery, 1)
+            finally:
+                await fetcher.close()
+            self.assertIn("no space", response.error)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_large_incomplete_response_without_validator_is_not_retried_by_range(
+        self,
+    ) -> None:
+        total = INLINE_BODY_LIMIT + 1
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            return httpx.Response(
+                200,
+                content=b"short",
+                headers={"content-type": "application/pdf", "content-length": str(total)},
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp, retries=2)
+            try:
+                response = await fetcher.fetch(
+                    "https://example.test/no-validator.pdf", max_bytes=total
+                )
+            finally:
+                await fetcher.close()
+            self.assertIn("incomplete body", response.error)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_range_429_honors_retry_after_without_retrying_the_denial(self) -> None:
+        total = INLINE_BODY_LIMIT + 1
+        range_requests = 0
+        second_request_at = 0.0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal range_requests, second_request_at
+            if request.url.path == "/next":
+                second_request_at = asyncio.get_running_loop().time()
+                return httpx.Response(200, text="ok")
+            if "range" in request.headers:
+                range_requests += 1
+                return httpx.Response(429, headers={"retry-after": "0.02"})
+            return httpx.Response(
+                200,
+                content=b"short",
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": str(total),
+                    "etag": '"stable"',
+                },
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp, retries=3)
+            try:
+                rejected = await fetcher.fetch("https://example.test/file.pdf", max_bytes=total)
+                first_returned_at = asyncio.get_running_loop().time()
+                self.assertEqual(rejected.status, 429)
+                self.assertEqual(range_requests, 1)
+                next_response = await fetcher.fetch("https://example.test/next")
+                self.assertEqual(next_response.body, b"ok")
+                self.assertGreaterEqual(second_request_at - first_returned_at, 0.015)
+            finally:
+                await fetcher.close()
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    async def test_last_modified_is_used_when_no_strong_etag_exists(self) -> None:
+        total = INLINE_BODY_LIMIT + 1
+        url = "https://example.test/file.pdf"
+        validator = "Wed, 21 Oct 2015 07:28:00 GMT"
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(lambda request: httpx.Response(200), spill_directory=temp)
+            response = httpx.Response(
+                200,
+                request=httpx.Request("GET", url),
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": str(total),
+                    "last-modified": validator,
+                },
+            )
+            candidate = fetcher._range_recovery_candidate(response, "application/pdf", total, total)
+            await fetcher.close()
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate.validator_name, "last-modified")
+        self.assertEqual(candidate.validator, validator)
+
+    async def test_last_modified_validator_is_sent_on_every_range_request(self) -> None:
+        url = "https://example.test/file.pdf"
+        validator = "Wed, 21 Oct 2015 07:28:00 GMT"
+        seen: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request.headers.get("if-range", ""))
+            return httpx.Response(
+                206,
+                content=b"x",
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": "1",
+                    "content-range": "bytes 0-0/1",
+                    "last-modified": validator,
+                },
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp)
+            result = await fetcher._recover_ranges(
+                url,
+                _RangeRecovery(
+                    url,
+                    "application/pdf",
+                    1,
+                    "last-modified",
+                    validator,
+                    {"last-modified": validator},
+                ),
+                1,
+            )
+            try:
+                self.assertEqual(result.status, 200)
+                self.assertEqual(seen, [validator])
+                self.assertEqual(Path(result.body_path).read_bytes(), b"x")
+            finally:
+                await fetcher.close()
+                if result.body_path:
+                    Path(result.body_path).unlink(missing_ok=True)
+
+    async def test_range_5xx_uses_one_bounded_retry(self) -> None:
+        url = "https://example.test/file.pdf"
+        attempts = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return httpx.Response(503, headers={"retry-after": "0"})
+            return httpx.Response(
+                206,
+                content=b"x",
+                headers={
+                    "content-type": "application/pdf",
+                    "content-length": "1",
+                    "content-range": "bytes 0-0/1",
+                    "etag": '"stable"',
+                },
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp)
+            result = await fetcher._recover_ranges(
+                url,
+                _RangeRecovery(url, "application/pdf", 1, "etag", '"stable"', {}),
+                1,
+            )
+            try:
+                self.assertEqual(result.status, 200)
+                self.assertEqual(attempts, 2)
+                self.assertEqual(Path(result.body_path).read_bytes(), b"x")
+            finally:
+                await fetcher.close()
+                if result.body_path:
+                    Path(result.body_path).unlink(missing_ok=True)
+
     async def test_large_download_semaphore_caps_disk_spills(self) -> None:
         active = 0
         peak = 0
