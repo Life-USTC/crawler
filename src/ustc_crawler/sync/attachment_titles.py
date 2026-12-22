@@ -14,6 +14,7 @@ from ..extract import VSB_APPENDIX_ORDER, VSB_APPENDIX_TITLES, vsb_appendix_titl
 from ..models import ArticleDocument
 from ..routing import SMILE_SOURCE_ID, is_smile_word_form
 from .models import LocalObjectManifest
+from .selection_report_titles import selection_report_titles
 
 # Read the simple title record only. Never interpret a script, accept a path or
 # take an extension from an editor field.
@@ -644,6 +645,7 @@ def attachment_titles(
         for digest, name in final_captions.items()
         if name.casefold() not in reserved and caption_counts[name.casefold()] == 1
     )
+    resolved.update(selection_report_titles(article, objects, anchors, by_url, resolved))
     return resolved
 
 
