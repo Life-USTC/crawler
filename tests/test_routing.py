@@ -4,9 +4,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from tests.support import store_core
+from ustc_crawler.canonicalize import normalize_url
 from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, _parse_since
+from ustc_crawler.extract import extract_page
 from ustc_crawler.models import FetchResponse, PageDocument, SourceConfig
-from ustc_crawler.routing import source_id_for_url
+from ustc_crawler.routing import is_shared_campus_upload_document, source_id_for_url
 from ustc_crawler.store import Store
 
 
@@ -185,6 +187,199 @@ class SourceRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dict(row), {"source_id": "news", "status": "pending"})
         store.close()
 
+    async def test_linked_shared_upload_uses_article_source_and_survives_resume(self) -> None:
+        ess = source("unit-ess-ustc-edu-cn", "ess.ustc.edu.cn")
+        article_url = "https://ess.ustc.edu.cn/info/notice.htm"
+        document = "https://wp.ustc.edu.cn/_upload/article/files/2026/notice.docx"
+        article = extract_page(
+            article_url,
+            f"<article><h1>Notice</h1><p><a href='{document}'>Download</a></p></article>",
+            source_id=ess.id,
+        ).article
+        crawler = self.crawler()
+        crawler.configured_sources[ess.id] = ess
+        crawler.sources[ess.id] = ess
+        crawler.store.add_source(ess)
+        crawler.store.save_page(
+            PageDocument(
+                requested_url=article_url,
+                final_url=article_url,
+                status=200,
+                content_type="text/html",
+                fetched_at="2026-12-22T00:00:00+08:00",
+                title="Notice",
+                canonical_url=article_url,
+                html=article.body_html,
+                links=[document],
+                images=[],
+                page_kind="news_article",
+                access_mode="public",
+            ),
+            ess.id,
+            1,
+        )
+        crawler.store.save_article_and_enqueue_for_sync(article, document_urls={document})
+        self.assertEqual(
+            crawler._source_for_document_url(document, ess.id, requested_url=document), ess
+        )
+        templated_alias = "https://wp.ustc.edu.cn/_upload/article/files/2026/_t2/notice.docx"
+        self.assertEqual(normalize_url(templated_alias), document)
+        self.assertIsNone(
+            crawler._source_for_document_url(templated_alias, ess.id, requested_url=document)
+        )
+
+        await crawler._enqueue(document, ess, 2, article_url, linked_article_document=True)
+        item = await crawler.queue.get()
+        crawler.queue.task_done()
+        self.assertEqual(item[2:4], (document, ess.id))
+        await crawler.close()
+
+        resumed = self.crawler()
+        resumed.configured_sources[ess.id] = ess
+        resumed.sources[ess.id] = ess
+        await resumed._seed_queue()
+        self.assertEqual(resumed.queue.get_nowait()[2:4], (document, ess.id))
+        await resumed.close()
+
+    async def test_unlinked_or_non_upload_shared_urls_are_not_routed(self) -> None:
+        ess = source("unit-ess-ustc-edu-cn", "ess.ustc.edu.cn")
+        crawler = self.crawler()
+        crawler.configured_sources[ess.id] = ess
+        crawler.sources[ess.id] = ess
+        for target in (
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/unlinked.pdf",
+            "https://wp.ustc.edu.cn/private/notice.pdf",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/page.htm",
+            "https://outside.example.test/_upload/article/files/2026/notice.pdf",
+        ):
+            await crawler._enqueue(
+                target,
+                ess,
+                2,
+                "https://ess.ustc.edu.cn/info/notice.htm",
+                linked_article_document=True,
+            )
+        self.assertTrue(crawler.queue.empty())
+        await crawler.close()
+
+    async def test_other_source_article_cannot_authorize_shared_upload(self) -> None:
+        ess = source("unit-ess-ustc-edu-cn", "ess.ustc.edu.cn")
+        article_url = "https://news.example.test/info/notice.htm"
+        document = "https://wp.ustc.edu.cn/_upload/article/files/2026/notice.pdf"
+        article = extract_page(
+            article_url,
+            f"<article><h1>Notice</h1><p><a href='{document}'>Download</a></p></article>",
+            source_id=self.news.id,
+        ).article
+        crawler = self.crawler()
+        crawler.configured_sources[ess.id] = ess
+        crawler.sources[ess.id] = ess
+        crawler.store.add_source(ess)
+        crawler.store.save_page(
+            PageDocument(
+                requested_url=article_url,
+                final_url=article_url,
+                status=200,
+                content_type="text/html",
+                fetched_at="2026-12-22T00:00:00+08:00",
+                title="Notice",
+                canonical_url=article_url,
+                html=article.body_html,
+                links=[document],
+                images=[],
+                page_kind="news_article",
+                access_mode="public",
+            ),
+            self.news.id,
+            1,
+        )
+        crawler.store.save_article_and_enqueue_for_sync(article, document_urls={document})
+
+        await crawler._enqueue(document, ess, 2, article_url, linked_article_document=True)
+        self.assertTrue(crawler.queue.empty())
+        await crawler.close()
+
+    async def test_nonpublic_article_cannot_authorize_shared_upload(self) -> None:
+        ess = source("unit-ess-ustc-edu-cn", "ess.ustc.edu.cn")
+        article_url = "https://ess.ustc.edu.cn/info/private.htm"
+        document = "https://wp.ustc.edu.cn/_upload/article/files/2026/private.pdf"
+        article = extract_page(
+            article_url,
+            f"<article><h1>Notice</h1><p><a href='{document}'>Download</a></p></article>",
+            source_id=ess.id,
+        ).article
+        crawler = self.crawler()
+        crawler.configured_sources[ess.id] = ess
+        crawler.sources[ess.id] = ess
+        crawler.store.add_source(ess)
+        crawler.store.save_page(
+            PageDocument(
+                requested_url=article_url,
+                final_url=article_url,
+                status=200,
+                content_type="text/html",
+                fetched_at="2026-12-22T00:00:00+08:00",
+                title="Notice",
+                canonical_url=article_url,
+                html=article.body_html,
+                links=[document],
+                images=[],
+                page_kind="news_article",
+                access_mode="login_required",
+            ),
+            ess.id,
+            1,
+        )
+        crawler.store.save_article_and_enqueue_for_sync(article, document_urls={document})
+
+        await crawler._enqueue(document, ess, 2, article_url, linked_article_document=True)
+        self.assertTrue(crawler.queue.empty())
+        await crawler.close()
+
+    async def test_source_blocked_host_policy_applies_to_shared_uploads(self) -> None:
+        ess = SourceConfig(
+            id="unit-ess-ustc-edu-cn",
+            name="ESS",
+            organization_level="unit",
+            seed_urls=["https://ess.ustc.edu.cn/"],
+            allowed_hosts=["ess.ustc.edu.cn"],
+            blocked_hosts=["wp.ustc.edu.cn"],
+        )
+        article_url = "https://ess.ustc.edu.cn/info/notice.htm"
+        document = "https://wp.ustc.edu.cn/_upload/article/files/2026/notice.docx"
+        article = extract_page(
+            article_url,
+            f"<article><h1>Notice</h1><p><a href='{document}'>Download</a></p></article>",
+            source_id=ess.id,
+        ).article
+        crawler = self.crawler()
+        crawler.configured_sources[ess.id] = ess
+        crawler.sources[ess.id] = ess
+        crawler.store.add_source(ess)
+        crawler.store.save_page(
+            PageDocument(
+                requested_url=article_url,
+                final_url=article_url,
+                status=200,
+                content_type="text/html",
+                fetched_at="2026-12-22T00:00:00+08:00",
+                title="Notice",
+                canonical_url=article_url,
+                html=article.body_html,
+                links=[document],
+                images=[],
+                page_kind="news_article",
+                access_mode="public",
+            ),
+            ess.id,
+            1,
+        )
+        crawler.store.save_article_and_enqueue_for_sync(article, document_urls={document})
+
+        await crawler._enqueue(document, ess, 2, article_url, linked_article_document=True)
+        self.assertTrue(crawler.queue.empty())
+        await crawler.close()
+
     async def test_shallow_incremental_gap_revives_filtered_url(self) -> None:
         url = "https://news.example.test/2026/0824/c1a2/page.htm"
         store = Store(self.db_path, self.data_dir)
@@ -274,6 +469,34 @@ class SourceRoutingTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(owner, "a-news")
+
+    def test_shared_upload_scope_accepts_only_https_article_documents(self) -> None:
+        accepted = "https://wp.ustc.edu.cn/_upload/article/files/2026/notice.docx"
+        self.assertTrue(is_shared_campus_upload_document(accepted))
+        for url in (
+            "http://wp.ustc.edu.cn/_upload/article/files/2026/notice.docx",
+            "https://user@wp.ustc.edu.cn/_upload/article/files/2026/notice.docx",
+            "https://wp.ustc.edu.cn:443/_upload/article/files/2026/notice.docx",
+            "https://other.ustc.edu.cn/_upload/article/files/2026/notice.docx",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/notice.docx?download=1",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/notice.docx#page=2",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/%2e%2e/notice.docx",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/not%2Fice.docx",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/not%5Cice.docx",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/%252e%252e/notice.docx",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/notice%2500.docx",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/notice%00.docx",
+            "https://wp.ustc.edu.cn/_upload/article/other/notice.docx",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/page.htm",
+            "https://wp.ustc.edu.cn/_upload/article/files/2026/image.png",
+        ):
+            with self.subTest(url=url):
+                self.assertFalse(is_shared_campus_upload_document(url))
+        self.assertFalse(
+            is_shared_campus_upload_document(
+                "https://wp.ustc.edu.cn/_upload/article/files/2026/notice\n.docx"
+            )
+        )
 
 
 if __name__ == "__main__":
