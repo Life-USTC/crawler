@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import mimetypes
@@ -23,7 +24,9 @@ from .archive_paths import archive_file, archive_path
 from .canonicalize import (
     asset_path_for_suffix,
     document_download_error,
+    document_download_file_error,
     download_media_type,
+    download_media_type_file,
     host_matches,
     looks_like_asset,
     looks_like_binary,
@@ -59,7 +62,7 @@ from .publication import (
 )
 from .routing import source_id_for_url
 from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_listing, url_priority
-from .sync.models import TombstonePublication
+from .sync.models import MAX_OBJECT_SIZE, TombstonePublication
 from .sync.outbox import IngestionOutbox, spool_publication
 
 
@@ -103,6 +106,79 @@ def _write_bundle_bytes(target: Path, body: bytes) -> None:
         # Missing or unreadable files still go through the atomic write path.
         pass
     _atomic_write_bytes(target, body)
+
+
+@dataclass(frozen=True)
+class _PreparedAssetFile:
+    local_path: Path | None
+    mime_type: str
+    digest: str
+    size: int
+    error: str
+
+
+def _prepare_asset_file(
+    data_dir: Path, url: str, source: Path, mime_type: str
+) -> _PreparedAssetFile:
+    local_path: Path | None = None
+    digest = ""
+    size = 0
+    error = ""
+    try:
+        preserve_source = source.resolve().is_relative_to((data_dir / "assets").resolve())
+    except OSError:
+        preserve_source = False
+    try:
+        with source.open("rb") as handle:
+            head = handle.read(65_536)
+            handle.seek(0)
+            digest_builder = hashlib.sha256()
+            while chunk := handle.read(1024 * 1024):
+                size += len(chunk)
+                digest_builder.update(chunk)
+        digest = digest_builder.hexdigest() if size else ""
+        error = "empty response body" if not size else ""
+        if size > MAX_OBJECT_SIZE:
+            error = f"body exceeds {MAX_OBJECT_SIZE} bytes"
+        error = error or document_download_file_error(url, source, head)
+        if size and not error:
+            mime_type = download_media_type_file(url, mime_type, source, head)
+            extension = (
+                mimetypes.guess_extension(mime_type.split(";", 1)[0])
+                or Path(asset_path_for_suffix(urlsplit(url).path)).suffix.lower()
+                or ".bin"
+            )
+            extension = extension if len(extension) <= 8 else ".bin"
+            local_path = data_dir / "assets" / digest[:2] / f"{digest}{extension}"
+            try:
+                preserve_source = source.resolve() == local_path.resolve()
+            except OSError:
+                preserve_source = source == local_path
+            local_path.parent.mkdir(parents=True, exist_ok=True)
+            if local_path.exists():
+                existing_hash = hashlib.sha256()
+                existing_size = 0
+                with local_path.open("rb") as handle:
+                    while chunk := handle.read(1024 * 1024):
+                        existing_size += len(chunk)
+                        existing_hash.update(chunk)
+                if existing_size != size or existing_hash.hexdigest() != digest:
+                    raise RuntimeError(f"content-addressed asset collision: {local_path}")
+            elif preserve_source:
+                error = "asset source is already archived under a different path"
+                local_path = None
+            else:
+                os.replace(source, local_path)
+    except OSError as exc:
+        error = f"asset file error: {type(exc).__name__}"
+        local_path = None
+    finally:
+        try:
+            if not preserve_source:
+                source.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return _PreparedAssetFile(local_path, mime_type, digest, size, error)
 
 
 def article_bundle_key(url: str) -> str:
@@ -1007,6 +1083,119 @@ class Store:
             )
         self._core.commit()
         return local_path
+
+    def _save_prepared_asset_file(
+        self,
+        *,
+        url: str,
+        source_url: str,
+        prepared: _PreparedAssetFile,
+        access_mode: str,
+        value_score: int,
+        score_reasons: list[str] | None,
+        refresh_publications: bool,
+    ) -> Path | None:
+        status = "error" if prepared.error else "ok"
+        self._core.execute(
+            """INSERT INTO assets(url,source_url,local_path,mime_type,sha256,size,status,error,fetched_at,
+               page_kind,access_mode,value_score,score_reasons)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(url) DO UPDATE SET source_url=excluded.source_url,
+               local_path=excluded.local_path,mime_type=excluded.mime_type,sha256=excluded.sha256,
+               size=excluded.size,status=excluded.status,error=excluded.error,fetched_at=excluded.fetched_at,
+               page_kind=excluded.page_kind,access_mode=excluded.access_mode,value_score=excluded.value_score,
+               score_reasons=excluded.score_reasons""",
+            (
+                url,
+                source_url,
+                str(prepared.local_path) if prepared.local_path else "",
+                prepared.mime_type,
+                prepared.digest,
+                prepared.size,
+                status,
+                prepared.error,
+                utc_now(),
+                "document",
+                access_mode,
+                value_score,
+                json.dumps(score_reasons or [], ensure_ascii=False),
+            ),
+        )
+        if refresh_publications:
+            self._core.execute(
+                "UPDATE article_assets SET pending=? WHERE asset_url=?",
+                (int(status == "ok" and access_mode == "public"), url),
+            )
+        self._core.commit()
+        return prepared.local_path
+
+    def save_asset_file(
+        self,
+        *,
+        url: str,
+        source_url: str,
+        body_path: str | Path,
+        mime_type: str,
+        access_mode: str = "public",
+        value_score: int = 0,
+        score_reasons: list[str] | None = None,
+        refresh_publications: bool = False,
+    ) -> Path | None:
+        """Validate and atomically archive a downloaded object from disk."""
+
+        prepared = _prepare_asset_file(self.data_dir, url, Path(body_path), mime_type)
+        return self._save_prepared_asset_file(
+            url=url,
+            source_url=source_url,
+            prepared=prepared,
+            access_mode=access_mode,
+            value_score=value_score,
+            score_reasons=score_reasons,
+            refresh_publications=refresh_publications,
+        )
+
+    async def save_asset_file_async(
+        self,
+        *,
+        url: str,
+        source_url: str,
+        body_path: str | Path,
+        mime_type: str,
+        access_mode: str = "public",
+        value_score: int = 0,
+        score_reasons: list[str] | None = None,
+        refresh_publications: bool = False,
+    ) -> Path | None:
+        """Keep disk hashing and archival off the crawler event loop."""
+
+        task = asyncio.create_task(
+            asyncio.to_thread(_prepare_asset_file, self.data_dir, url, Path(body_path), mime_type)
+        )
+        try:
+            prepared = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # A worker thread cannot be cancelled. Finish its atomic archive and
+            # persist the resulting record before propagating cancellation.
+            prepared = await task
+            self._save_prepared_asset_file(
+                url=url,
+                source_url=source_url,
+                prepared=prepared,
+                access_mode=access_mode,
+                value_score=value_score,
+                score_reasons=score_reasons,
+                refresh_publications=refresh_publications,
+            )
+            raise
+        return self._save_prepared_asset_file(
+            url=url,
+            source_url=source_url,
+            prepared=prepared,
+            access_mode=access_mode,
+            value_score=value_score,
+            score_reasons=score_reasons,
+            refresh_publications=refresh_publications,
+        )
 
     def linked_document(self, url: str) -> bool:
         return (

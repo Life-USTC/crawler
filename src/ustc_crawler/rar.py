@@ -4,6 +4,8 @@ Walk only block headers and skip packed data by length. Never extract members,
 read comments, invoke an archiver or allocate based on the unpacked size.
 """
 
+import mmap
+from pathlib import Path
 from struct import unpack_from
 from zlib import crc32
 
@@ -127,4 +129,29 @@ def valid_rar(body: bytes) -> bool:
             return _rar5(memoryview(body))
         except (IndexError, ValueError):
             return False
+    return False
+
+
+def valid_rar_file(path: str | Path) -> bool:
+    """Run the same bounded header walk against a disk-backed object."""
+
+    try:
+        with Path(path).open("rb") as handle:
+            if handle.seek(0, 2) == 0:
+                return False
+            handle.seek(0)
+            with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as mapped:
+                view = memoryview(mapped)
+                try:
+                    if view[: len(_RAR4)] == _RAR4:
+                        return _rar4(view)
+                    if view[: len(_RAR5)] == _RAR5:
+                        try:
+                            return _rar5(view)
+                        except (IndexError, ValueError):
+                            return False
+                finally:
+                    view.release()
+    except (OSError, ValueError):
+        return False
     return False

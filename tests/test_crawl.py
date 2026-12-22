@@ -16,7 +16,7 @@ from ustc_crawler.crawl import (
 )
 from ustc_crawler.models import ArticleDocument, FetchResponse, ImageRef, PageDocument, SourceConfig
 from ustc_crawler.store import Store
-from ustc_crawler.sync.models import SHANGHAI
+from ustc_crawler.sync.models import MAX_OBJECT_SIZE, SHANGHAI
 
 
 class SecondaryCrawlTests(unittest.IsolatedAsyncioTestCase):
@@ -246,6 +246,36 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
         }
         crawler.enqueued = set()
         return crawler
+
+    async def test_spilled_response_is_removed_after_processing_exception(self) -> None:
+        url = "https://news.example.test/article/ordinary"
+        path = self.data_dir / ".downloads" / "download-test"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"<html>error response</html>")
+        crawler = self._crawler()
+        limits: list[int | None] = []
+
+        async def fake_fetch(requested: str, *, max_bytes: int | None = None) -> FetchResponse:
+            limits.append(max_bytes)
+            return FetchResponse(
+                requested_url=requested,
+                final_url=requested,
+                status=404,
+                content_type="text/html",
+                headers={},
+                body=b"",
+                body_path=str(path),
+            )
+
+        crawler.fetcher.fetch = fake_fetch
+        try:
+            with patch.object(crawler.store, "mark_done", side_effect=RuntimeError("test")):
+                with self.assertRaisesRegex(RuntimeError, "test"):
+                    await crawler._process(url, "news", 1, "")
+            self.assertEqual(limits, [None])
+            self.assertFalse(path.exists())
+        finally:
+            await crawler.close()
 
     async def test_seed_queue_skips_urls_older_than_since(self) -> None:
         cutoff = (date.today() - timedelta(days=30)).isoformat()
@@ -1339,7 +1369,7 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
         url = "https://news.example.test/files/notice.doc?e=.doc"
 
         async def fake_fetch(requested: str, *, max_bytes: int | None = None) -> FetchResponse:
-            self.assertEqual(max_bytes, 32 * 1024 * 1024)
+            self.assertEqual(max_bytes, MAX_OBJECT_SIZE)
             return FetchResponse(
                 requested_url=requested,
                 final_url=requested,

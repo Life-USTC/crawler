@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from html import escape
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile
 from zlib import crc32
@@ -15,13 +16,18 @@ import pytest
 from markdown_it import MarkdownIt
 from sqlalchemy import event, select
 
-from ustc_crawler.canonicalize import document_download_error
+from ustc_crawler.canonicalize import (
+    document_download_error,
+    document_download_file_error,
+    download_media_type_file,
+)
 from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, _is_xml, run_crawl
-from ustc_crawler.db.models import Article, Page, SyncOutbox
+from ustc_crawler.db.models import Article, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.http import Fetcher
 from ustc_crawler.models import FetchResponse, ImageRef, PageDocument
 from ustc_crawler.store import Store, article_bundle_path
+from ustc_crawler.sync.models import MAX_OBJECT_SIZE
 from ustc_crawler.sync.outbox import (
     IngestionOutbox,
     spool_article_objects,
@@ -216,7 +222,7 @@ def test_linked_shared_upload_is_downloaded_and_published_without_claiming_host_
         robots_blocked,
     }
     assert all(
-        limit == 32 * 1024 * 1024
+        limit == MAX_OBJECT_SIZE
         for url, limit in fetched
         if url in {shared_document, unsafe_redirect, same_source_redirect, robots_blocked}
     )
@@ -322,7 +328,7 @@ def test_only_article_archives_survive_a_restart(
     ):
         assert run_crawl(options)["attachment_updates"] == 1
         assert run_crawl(options)["attachment_updates"] == 0
-        fetch.assert_awaited_once_with(download, max_bytes=32 * 1024 * 1024)
+        fetch.assert_awaited_once_with(download, max_bytes=MAX_OBJECT_SIZE)
     updated = _batch(store, "with-archive").items[0]
     assert updated.objects[:2] == original.objects and len(updated.objects) == 3
     archive = updated.objects[-1]
@@ -352,6 +358,51 @@ def test_rar_must_have_complete_bounded_headers_and_a_file(archive):
         _zip_file(),
     ):
         assert document_download_error(url, invalid)
+
+
+@pytest.mark.parametrize(
+    ("extension", "body"),
+    [("zip", _zip_file()), ("rar", _rar4()), ("rar", _rar5())],
+)
+def test_file_archive_validation_uses_disk_backed_reading(tmp_path, extension, body):
+    path = tmp_path / f"archive.{extension}"
+    path.write_bytes(body)
+    assert not document_download_file_error(ROOT + path.name, path, body[:65_536])
+    path.write_bytes(body[:-1])
+    assert document_download_file_error(ROOT + path.name, path, body[:65_536])
+
+
+@pytest.mark.parametrize(
+    "declared",
+    ["application/octet-stream", "application/vnd.ms-powerpoint", "text/plain"],
+)
+def test_large_disk_spilled_pptx_uses_bounded_package_labels(tmp_path, declared):
+    data = BytesIO()
+    with ZipFile(data, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr("ppt/presentation.xml", "<Presentation/>")
+    body = data.getvalue()
+    path = tmp_path / "slide.pptx"
+    path.write_bytes(body)
+
+    assert download_media_type_file(ROOT + path.name, declared, path, body[:65_536]) == (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    )
+
+
+def test_zip64_locator_is_rejected_before_directory_parsing(tmp_path):
+    path = tmp_path / "untrusted.pptx"
+    eocd = b"PK\x05\x06" + struct.pack("<HHHHIIH", 0, 0, 1, 1, 0, 0, 0)
+    body = b"PK\x03\x04" + bytes(26) + b"PK\x06\x07" + bytes(16) + eocd
+    path.write_bytes(body)
+
+    with patch("ustc_crawler.canonicalize.ZipFile", side_effect=AssertionError("parsed ZIP64")):
+        assert (
+            download_media_type_file(
+                ROOT + path.name, "application/octet-stream", path, body[:65_536]
+            )
+            == "application/octet-stream"
+        )
 
 
 @pytest.mark.parametrize(
@@ -415,6 +466,19 @@ def test_invalid_archive_is_not_a_public_download(make_store, make_source_config
     )
     assert not store.pending_article_assets()
     assert not store.asset_paths_for_article(URL)
+
+
+@pytest.mark.parametrize(
+    ("name", "body"),
+    [
+        ("clip.mp4", b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41"),
+        ("lecture.webm", b"\x1aE\xdf\xa3webm"),
+        ("audio.mp3", b"ID3\x04\x00\x00\x00\x00\x00\x00"),
+    ],
+)
+def test_direct_media_requires_a_matching_file_signature(name, body):
+    assert not document_download_error(ROOT + name, body)
+    assert document_download_error(ROOT + name, b"<html><title>player</title></html>")
 
 
 @pytest.mark.parametrize(("ext", "body"), [("zip", _zip_file()), ("rar", _rar5())])
@@ -556,6 +620,65 @@ def test_vsb_video_link_survives_an_attachment_refresh(make_store, make_source_c
     (asset,) = updated.objects[2:]
     assert asset.source_url == video and asset.sha256 == hashlib.sha256(movie).hexdigest()
     assert _resume(store, source)["attachment_updates"] == 0
+
+
+def test_large_direct_video_is_archived_and_queued_for_publication_refresh(
+    make_store, make_source_config
+):
+    source = make_source_config(seed_urls=[])
+    store = make_store(source)
+    video = ROOT + "_upload/article/videos/lecture.mp4"
+    html = f"""<article><h1>公开讲座录像</h1>
+        <p>本页面提供公开讲座的完整录像，欢迎校内外读者观看并了解讲座内容。</p>
+        <video controls src="{video}"></video></article>"""
+    page = extract_page(URL, html, "text/html", source.id)
+    article = page.article
+    links = article_document_urls(article, set(page.links))
+    assert article and links == {video}
+    store.save_article_and_enqueue_for_sync(article, document_urls=links)
+
+    incoming = store.data_dir / ".downloads" / "large-video.tmp"
+    incoming.parent.mkdir(parents=True, exist_ok=True)
+    size = 32 * 1024 * 1024 + 1
+    with incoming.open("wb") as handle:
+        handle.write(b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41")
+        handle.truncate(size)
+    db_path, data_dir = store.db_path, store.data_dir
+    store.close()
+    crawler = AsyncCrawler(CrawlOptions(db_path=str(db_path), data_dir=str(data_dir)))
+    crawler.sources = {source.id: source}
+    crawler.configured_sources = {source.id: source}
+
+    async def streamed_video(requested, *, max_bytes=None):
+        assert requested == video and max_bytes == MAX_OBJECT_SIZE
+        return FetchResponse(
+            requested_url=video,
+            final_url=video,
+            status=200,
+            content_type="video/mp4",
+            headers={},
+            body=b"",
+            body_path=str(incoming),
+        )
+
+    crawler.fetcher.fetch = streamed_video
+    try:
+        asyncio.run(crawler._process(video, source.id, 2, URL))
+    finally:
+        asyncio.run(crawler.close())
+    store = Store(db_path, data_dir)
+    path = store.asset_paths_for_article(article.url)[video][0]
+    assert Path(path).stat().st_size == size
+    assert store.pending_article_assets()
+    [asset] = [
+        obj
+        for obj in spool_publication(
+            article, store.data_dir, asset_paths=store.asset_paths_for_article(article.url)
+        )[0].objects
+        if obj.kind == "asset"
+    ]
+    assert asset.source_url == video and asset.size == size
+    store.close()
 
 
 @pytest.mark.parametrize(
@@ -710,7 +833,9 @@ def test_explicit_markdown_rebuild_refreshes_saved_image_sources(make_store):
     assert store.rebuild_markdown()["enqueued"] == 0
 
 
-def test_document_streams_match_the_platform_limit(make_store, make_source_config):
+def test_document_streams_keep_32_mib_inline_and_accept_larger_files(
+    make_store, make_source_config
+):
     store = make_store()
     accepted, oversized = DOCUMENTS
     chunk = b"%PDF-".ljust(1024 * 1024, b"x")
@@ -737,13 +862,12 @@ def test_document_streams_match_the_platform_limit(make_store, make_source_confi
     fetcher = Fetcher(delay=0, transport=httpx.MockTransport(handler))
     with patch("ustc_crawler.crawl.Fetcher", return_value=fetcher):
         result = _resume(store, make_source_config())
-    assert result["errors"] == 1
-    with store.database.session_factory() as session:
-        assert session.get(Page, oversized).error == "body exceeds 33554432 bytes"
+    assert result["errors"] == 0
     batch = _batch(store, "document-limit")
     assert batch and len(batch.items) == 1
     assert [(o.source_url, o.size) for o in batch.items[0].objects if o.kind == "asset"] == [
-        (accepted, 32 * 1024 * 1024)
+        (accepted, 32 * 1024 * 1024),
+        (oversized, 32 * 1024 * 1024 + 1),
     ]
 
 
@@ -1287,7 +1411,7 @@ def test_dated_attachment_at_depth_five_respects_article_cutoffs(
             return
         assert run_crawl(options)["attachment_updates"] == 1
         assert run_crawl(options)["attachment_updates"] == 0
-        fetch.assert_awaited_once_with(document, max_bytes=32 * 1024 * 1024)
+        fetch.assert_awaited_once_with(document, max_bytes=MAX_OBJECT_SIZE)
     (item,) = _batch(store, "dated-attachment").items
     (asset,) = (obj for obj in item.objects if obj.kind == "asset")
     assert asset.source_url == document

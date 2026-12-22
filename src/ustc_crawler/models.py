@@ -167,5 +167,6 @@ class FetchResponse:
     body: bytes
     error: str = ""
     blocked_by_robots: bool = False
+    body_path: str = ""
     robots_reason: RobotsBlockReason | None = None
     robots_status: int | None = None

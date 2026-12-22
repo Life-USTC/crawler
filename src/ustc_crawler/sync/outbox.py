@@ -32,6 +32,7 @@ from ..models import ArticleDocument, sanitize_text
 from .attachment_titles import attachment_titles, vsb_appendix_sort_orders
 from .models import (
     INGESTION_PROTOCOL_VERSION,
+    MAX_INLINE_OBJECT_SIZE,
     MAX_OBJECT_SIZE,
     MAX_PUBLICATION_BATCH_ITEMS,
     MAX_PUBLICATION_BATCH_SOURCES,
@@ -186,8 +187,13 @@ def spool_bytes(
 ) -> LocalObjectManifest:
     """Atomically persist bytes in the local content-addressed sync spool."""
 
-    if len(body) > MAX_OBJECT_SIZE:
-        raise ValueError(f"object exceeds server limit of {MAX_OBJECT_SIZE} bytes")
+    limit = (
+        MAX_INLINE_OBJECT_SIZE
+        if kind in {"body_html", "body_markdown", "raw_page"}
+        else MAX_OBJECT_SIZE
+    )
+    if len(body) > limit:
+        raise ValueError(f"object exceeds server limit of {limit} bytes")
     digest = hashlib.sha256(body).hexdigest()
     root = Path(data_dir) / "sync-objects" / "sha256" / digest[:2]
     root.mkdir(parents=True, exist_ok=True)
@@ -235,8 +241,13 @@ def spool_file(
         raise ValueError("archived file content differs from its storage key")
     if kind == "asset" and looks_like_document_error(head):
         raise _DocumentErrorPage("archived document is an HTML error page")
-    if size > MAX_OBJECT_SIZE:
-        raise ValueError(f"object exceeds server limit of {MAX_OBJECT_SIZE} bytes")
+    limit = (
+        MAX_INLINE_OBJECT_SIZE
+        if kind in {"body_html", "body_markdown", "raw_page"}
+        else MAX_OBJECT_SIZE
+    )
+    if size > limit:
+        raise ValueError(f"object exceeds server limit of {limit} bytes")
     mime = _content_type(content_type)
     filename = None
     if kind == "asset" and source_url:

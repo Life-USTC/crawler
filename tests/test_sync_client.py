@@ -31,7 +31,9 @@ from ustc_crawler.sync.client import (
     IngestionSyncClient,
     SyncClientError,
     SyncOptions,
+    SyncProtocolError,
     SyncTransientError,
+    _object_chunk_ranges,
     ingestion_secret_from_environment,
     sync_backfill,
 )
@@ -41,6 +43,7 @@ from ustc_crawler.sync.models import (
     IngestionBatchResponse,
     IngestionItemResult,
     LocalObjectManifest,
+    PublicationObjectPlanItem,
     PublicationSourceDescriptor,
     build_ingestion_batch,
     build_publication,
@@ -50,6 +53,7 @@ from ustc_crawler.sync.outbox import (
     IngestionOutbox,
     spool_article_objects,
     spool_bytes,
+    spool_file,
     wire_manifest,
 )
 
@@ -57,6 +61,176 @@ from ustc_crawler.sync.outbox import (
 class SyncClientTests(unittest.TestCase):
     server = "https://ingest.example.test"
     ingestion_secret = "machine-ingestion-secret"
+
+    def test_maximum_object_uses_128_chunks_with_a_short_final_range(self) -> None:
+        ranges = _object_chunk_ranges(2**31 - 1)
+        self.assertEqual(len(ranges), 128)
+        self.assertEqual(ranges[0], (0, 16 * 1024 * 1024 - 1))
+        self.assertEqual(ranges[-1], (127 * 16 * 1024 * 1024, 2**31 - 2))
+        self.assertEqual(ranges[-1][1] - ranges[-1][0] + 1, 16 * 1024 * 1024 - 1)
+
+    def test_large_asset_uploads_verified_chunks_and_retries_the_same_range(self) -> None:
+        upload_requests: list[httpx.Request] = []
+        retried = False
+        total = 32 * 1024 * 1024 + 1
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal retried
+            upload_requests.append(request)
+            self.assertEqual(request.headers[INGESTION_SECRET_HEADER], self.ingestion_secret)
+            start, end = map(
+                int, request.headers["content-range"].split(" ")[1].split("/")[0].split("-")
+            )
+            self.assertEqual(int(request.headers["content-length"]), len(request.content))
+            self.assertEqual(
+                request.headers["x-publication-chunk-sha256"],
+                hashlib.sha256(request.content).hexdigest(),
+            )
+            batch_id, kind, digest = request.url.path.rsplit("/", 3)[-3:]
+            if start == 16 * 1024 * 1024 and not retried:
+                retried = True
+                return httpx.Response(500, request=request)
+            response = {
+                "batchId": batch_id,
+                "kind": kind,
+                "sha256": digest,
+                "status": "linked" if end + 1 == total else "partial",
+            }
+            if end + 1 < total:
+                response["nextOffset"] = end + 1
+            return httpx.Response(202 if end + 1 < total else 200, json=response, request=request)
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = self._store(root)
+            incoming = store.data_dir / "large.pdf"
+            incoming.parent.mkdir(parents=True, exist_ok=True)
+            with incoming.open("wb") as handle:
+                handle.write(b"%PDF-1.7\n")
+                handle.truncate(total)
+            manifest = spool_file(
+                incoming,
+                kind="asset",
+                content_type="application/pdf",
+                source_url="https://example.edu/large.pdf",
+            )
+            item = PublicationObjectPlanItem(
+                kind="asset",
+                sha256=manifest.sha256,
+                r2Key=f"publications/{manifest.sha256}",
+                status="upload_required",
+                uploadUrl=(
+                    f"{self.server}/api/ingestion/publications/objects/batch/asset/{manifest.sha256}"
+                ),
+                requiredHeaders={"Content-Type": "application/pdf"},
+            )
+            http = httpx.Client(transport=httpx.MockTransport(handler))
+            sync = IngestionSyncClient(
+                store.database,
+                store.data_dir,
+                self.server,
+                self.ingestion_secret,
+                http_client=http,
+            )
+            try:
+                sync._upload_object(
+                    "batch", item, [BatchObject("item-key", manifest)], SyncOptions(max_retries=1)
+                )
+            finally:
+                sync.close()
+                store.close()
+
+        ranges = [request.headers["content-range"] for request in upload_requests]
+        self.assertEqual(
+            ranges,
+            [
+                f"bytes 0-{16 * 1024 * 1024 - 1}/{total}",
+                f"bytes {16 * 1024 * 1024}-{32 * 1024 * 1024 - 1}/{total}",
+                f"bytes {16 * 1024 * 1024}-{32 * 1024 * 1024 - 1}/{total}",
+                f"bytes {32 * 1024 * 1024}-{total - 1}/{total}",
+            ],
+        )
+
+    def test_large_upload_retries_stream_without_retaining_request_bytes(self) -> None:
+        checked: list[tuple[int, int, str]] = []
+
+        class Reader(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                sizes = []
+                digest = hashlib.sha256()
+                for block in request.stream:
+                    sizes.append(len(block))
+                    digest.update(block)
+                checked.append((sum(sizes), max(sizes), digest.hexdigest()))
+                return httpx.Response(503 if len(checked) == 1 else 200)
+
+        payload = b"X" * (1024 * 1024 + 147)
+        with TemporaryDirectory() as temp, httpx.Client(transport=Reader()) as http:
+            client = IngestionSyncClient(
+                None,
+                Path(temp),
+                self.server,
+                self.ingestion_secret,
+                http_client=http,
+                sleep=lambda _: None,
+            )
+            response = client._api_request(
+                "PUT", "/chunk", options=SyncOptions(max_retries=1), headers={}, content=payload
+            )
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.request.headers["content-length"], str(len(payload)))
+            self.assertNotIn("transfer-encoding", response.request.headers)
+            with self.assertRaises(httpx.RequestNotRead):
+                _ = response.request.content
+        self.assertEqual(
+            checked, [(len(payload), 64 * 1024, hashlib.sha256(payload).hexdigest())] * 2
+        )
+
+    def test_chunk_upload_cannot_finish_early_or_skip_a_range(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "video.mp4"
+            with path.open("wb") as output:
+                output.truncate(32 * 1024 * 1024 + 1)
+            manifest = spool_file(path, kind="asset", content_type="video/mp4")
+            claim = {"batchId": "batch", "kind": "asset", "sha256": manifest.sha256}
+            plan = PublicationObjectPlanItem(
+                kind="asset",
+                sha256=manifest.sha256,
+                r2Key=f"publications/{manifest.sha256}",
+                status="upload_required",
+                uploadUrl=f"{self.server}/api/ingestion/publications/objects/batch/asset/{manifest.sha256}",
+                requiredHeaders={"Content-Type": "video/mp4"},
+            )
+            for code, extra, expected in (
+                (200, {"status": "linked"}, "premature_object_upload_ack"),
+                (202, {"status": "linked"}, "object_upload_status_mismatch"),
+                (
+                    200,
+                    {"status": "partial", "nextOffset": 16 * 1024 * 1024},
+                    "object_upload_status_mismatch",
+                ),
+                (
+                    202,
+                    {"status": "partial", "nextOffset": 32 * 1024 * 1024},
+                    "object_upload_offset_mismatch",
+                ),
+            ):
+
+                def receipt(request: httpx.Request, body=extra, status=code) -> httpx.Response:
+                    return httpx.Response(status, json={**claim, **body}, request=request)
+
+                with (
+                    self.subTest(code=code, extra=extra),
+                    httpx.Client(transport=httpx.MockTransport(receipt)) as http,
+                ):
+                    client = IngestionSyncClient(
+                        None, root, self.server, self.ingestion_secret, http_client=http
+                    )
+                    with self.assertRaisesRegex(SyncProtocolError, expected):
+                        client._upload_object(
+                            "batch", plan, [BatchObject("key", manifest)], SyncOptions()
+                        )
 
     def test_batch_response_digest_is_strict_sha256(self) -> None:
         with self.assertRaises(ValidationError):
