@@ -311,7 +311,7 @@ def spool_article_objects(
     require locally downloaded media for publication sync.
     """
 
-    objects, _ = _spool_snapshot(article, data_dir, asset_paths)
+    objects, _, _, _ = _spool_snapshot(article, data_dir, asset_paths)
     return objects
 
 
@@ -320,9 +320,10 @@ def _spool_snapshot(
     data_dir: str | Path,
     asset_paths: dict[str, LocalObjectInput] | None,
     previously_published: Callable[[], set[tuple[str, int]]] | None = None,
-) -> tuple[tuple[LocalObjectManifest, ...], dict[str, str]]:
+) -> tuple[tuple[LocalObjectManifest, ...], dict[str, str], dict[str, str], str]:
     objects: list[LocalObjectManifest] = []
     aliases: dict[str, str] = {}
+    names: dict[str, str] = {}
     if article.body_html:
         objects.append(
             spool_bytes(
@@ -330,15 +331,6 @@ def _spool_snapshot(
                 sanitize_text(article.body_html).encode("utf-8"),
                 kind="body_html",
                 content_type="text/html",
-            )
-        )
-    if article.body_markdown:
-        objects.append(
-            spool_bytes(
-                data_dir,
-                sanitize_text(article.body_markdown).encode("utf-8"),
-                kind="body_markdown",
-                content_type="text/markdown",
             )
         )
     seen_assets: set[str] = set()
@@ -404,7 +396,89 @@ def _spool_snapshot(
                         "sort_order": sort_orders.get(obj.sha256, obj.sort_order),
                     }
                 )
-    return tuple(objects), aliases
+    article, spooled_objects = _apply_verified_sudyfile_body_links(article, tuple(objects), names)
+    if article.body_markdown:
+        if len(spooled_objects) >= MAX_PUBLICATION_OBJECTS:
+            raise ValueError(f"publication exceeds limit of {MAX_PUBLICATION_OBJECTS} objects")
+        markdown_manifest = spool_bytes(
+            data_dir,
+            sanitize_text(article.body_markdown).encode("utf-8"),
+            kind="body_markdown",
+            content_type="text/markdown",
+        )
+        updated = list(spooled_objects)
+        body_html_index = next((i for i, obj in enumerate(updated) if obj.kind == "body_html"), -1)
+        updated.insert(body_html_index + 1, markdown_manifest)
+        spooled_objects = tuple(updated)
+    return spooled_objects, aliases, names, article.body_markdown
+
+
+def _verified_sudyfile_titles(
+    article: ArticleDocument,
+    objects: tuple[LocalObjectManifest, ...],
+    names: dict[str, str],
+) -> dict[str, str]:
+    """Map exact source URLs to unique, resolved filenames from spooled assets."""
+    base = article.source_page_url or article.url
+    digests_by_url: dict[str, set[str]] = {}
+    digests_by_name: dict[str, set[str]] = {}
+    for obj in objects:
+        if obj.kind != "asset":
+            continue
+        if obj.source_url and (target := normalize_url(obj.source_url, base)):
+            digests_by_url.setdefault(target, set()).add(obj.sha256)
+        if obj.filename:
+            digests_by_name.setdefault(obj.filename.casefold(), set()).add(obj.sha256)
+
+    verified = {}
+    for obj in objects:
+        name = names.get(obj.sha256)
+        if (
+            obj.kind == "asset"
+            and obj.source_url
+            and name
+            and obj.filename == name
+            and digests_by_url.get(normalize_url(obj.source_url, base)) == {obj.sha256}
+            and digests_by_name.get(name.casefold()) == {obj.sha256}
+        ):
+            verified[normalize_url(obj.source_url, base)] = name
+    return verified
+
+
+def _apply_verified_sudyfile_body_links(
+    article: ArticleDocument,
+    objects: tuple[LocalObjectManifest, ...],
+    names: dict[str, str],
+) -> tuple[ArticleDocument, tuple[LocalObjectManifest, ...]]:
+    if not article.body_html or "sudyfile-attr" not in article.body_html or not names:
+        return article, objects
+    verified = _verified_sudyfile_titles(article, objects, names)
+    if not verified:
+        return article, objects
+
+    from ..markdown import html_to_markdown, image_source_hash, image_source_urls
+
+    base = article.source_page_url or article.url
+    image_sources = {
+        image_source_hash(url): url for url in image_source_urls(article.body_html, base_url=base)
+    }
+    options = {
+        "base_url": base,
+        "image_sources": image_sources,
+        "strict_image_sources": True,
+    }
+    baseline = html_to_markdown(article.body_html, **options)
+    if baseline != article.body_markdown:
+        return article, objects
+    body_markdown = html_to_markdown(
+        article.body_html,
+        **options,
+        verified_attachment_titles=verified,
+    )
+    if body_markdown == article.body_markdown:
+        return article, objects
+
+    return replace(article, body_markdown=body_markdown), objects
 
 
 def spool_publication(
@@ -416,7 +490,11 @@ def spool_publication(
     previously_published: Callable[[], set[tuple[str, int]]] | None = None,
 ) -> tuple[IngestionPublication, tuple[LocalObjectManifest, ...]]:
     """Keep verified alternate links on the revision, not on the shared file."""
-    objects, aliases = _spool_snapshot(article, data_dir, asset_paths, previously_published)
+    objects, aliases, _, body_markdown = _spool_snapshot(
+        article, data_dir, asset_paths, previously_published
+    )
+    if body_markdown != article.body_markdown:
+        article = replace(article, body_markdown=body_markdown)
     if aliases or "attachmentAliases" in article.raw_metadata:
         metadata = article.raw_metadata.copy()
         metadata.pop("attachmentAliases", None)
