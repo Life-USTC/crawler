@@ -32,7 +32,9 @@ from ..canonicalize import (
 from ..db.engine import Database
 from ..db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ..db.uow import transaction
+from ..extract import smile_word_form_urls
 from ..models import ArticleDocument, sanitize_text
+from ..routing import SMILE_SOURCE_ID, is_smile_word_form
 from .attachment_titles import attachment_titles, vsb_appendix_sort_orders
 from .models import (
     INGESTION_PROTOCOL_VERSION,
@@ -341,8 +343,18 @@ def _spool_snapshot(
         )
     seen_assets: set[str] = set()
     asset_sha_by_url: dict[str, set[str]] = {}
+    smile_forms: set[str] | None = None
     published: set[tuple[str, int]] | None = None
     for asset_url, value in sorted((asset_paths or {}).items()):
+        if is_smile_word_form(asset_url, allow_http=True):
+            if article.source_id != SMILE_SOURCE_ID:
+                continue
+            if smile_forms is None:
+                smile_forms = smile_word_form_urls(
+                    article.body_html, article.source_page_url or article.url
+                )
+            if asset_url not in smile_forms:
+                continue
         path, content_type = _media_input(value)
         retained_video = large_video_file(
             path, path.stat().st_size, content_type, source_url=asset_url, filename=path.name

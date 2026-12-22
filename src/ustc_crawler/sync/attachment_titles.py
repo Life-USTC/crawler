@@ -8,9 +8,11 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
+from ..adapters.base import is_hidden
 from ..canonicalize import document_asset_url, normalize_url
 from ..extract import VSB_APPENDIX_ORDER, VSB_APPENDIX_TITLES, vsb_appendix_title, vsb_appendix_url
 from ..models import ArticleDocument
+from ..routing import SMILE_SOURCE_ID, is_smile_word_form
 from .models import LocalObjectManifest
 
 # Read the simple title record only. Never interpret a script, accept a path or
@@ -267,6 +269,56 @@ def _graduate_archive_filename(
     return asset.sha256, filename
 
 
+def _smile_form_names(
+    article: ArticleDocument,
+    soup: BeautifulSoup,
+    by_url: dict[str, set[str]],
+    suffixes: dict[str, str],
+) -> dict[int, str]:
+    """Use the quoted form caption, which can differ from the article title."""
+    if article.source_id != SMILE_SOURCE_ID:
+        return {}
+    names: dict[int, str] = {}
+    standalone: dict[str, set[str]] = defaultdict(set)
+    split: list[tuple[int, str, str]] = []
+    for paragraph in soup.select("p"):
+        links = paragraph.select("a[href]")
+        if not 1 <= len(links) <= 2 or paragraph.find(("script", "style", "img")):
+            continue
+        if is_hidden(paragraph) or any(is_hidden(t) for t in paragraph.parents):
+            continue
+        if any(is_hidden(t) for t in paragraph.find_all(True)):
+            continue
+        match = re.fullmatch(
+            r"附件[0-9]{0,2}[:：][\w 〔〕]{0,32}《([^《》]{1,60})》[（(]点击下载(?:本通知及)?附件[）)]",
+            paragraph.get_text(strip=True).replace("\u00a0", " ").replace(": ", ":"),
+        )
+        if not match or not (filename := _safe_filename(match[1], ".docx")):
+            continue
+        urls = [str(link["href"]) for link in links]
+        if not all(is_smile_word_form(url, allow_http=True) for url in urls):
+            continue
+        owners = [by_url.get(normalize_url(url), set()) for url in urls]
+        if any(len(values) != 1 for values in owners):
+            continue
+        digests = [next(iter(values)) for values in owners]
+        if any(suffixes.get(digest) != ".docx" for digest in digests):
+            continue
+        labels = [link.get_text(strip=True) for link in links]
+        if labels in (["点击下载附件"], ["点击下载本通知及附件"]):
+            names[id(links[0])] = filename
+            standalone[digests[0]].add(filename)
+        elif labels == ["点击下载", "附件"] and digests[0] != digests[1]:
+            split.append((id(links[0]), digests[1], filename))
+
+    # Some split captions link the trailing word to the next document.
+    # Resolve that ambiguity only with an independent caption for the same bytes.
+    for first, other, filename in split:
+        if len(standalone[other]) == 1 and filename not in standalone[other]:
+            names[first] = filename
+    return names
+
+
 def _contextual_filename(link: Tag, suffix: str) -> str | None:
     dd = link.find_parent("dd")
     if dd and (dl := dd.find_parent("dl")):
@@ -504,6 +556,7 @@ def attachment_titles(
     version_names_by_table: dict[int, dict[int, str]] = {}
     soup = BeautifulSoup(article.body_html, "html.parser")
     anchors = soup.select("a[href]")
+    form_names = _smile_form_names(article, soup, by_url, suffixes)
     for link in anchors:
         href = str(link["href"]).strip()
         if not href or href.startswith("#") or "@" in href:
@@ -531,7 +584,7 @@ def attachment_titles(
                         table, base, by_url, suffixes
                     )
                 versioned = version_names_by_table[table_id].get(id(link))
-            name = versioned or _contextual_filename(link, suffix)
+            name = versioned or form_names.get(id(link)) or _contextual_filename(link, suffix)
             if name:
                 contextual_digests.add(digest)
             elif not (label := link.get_text(strip=True)) or _GENERIC.fullmatch(label):

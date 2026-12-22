@@ -60,7 +60,7 @@ from .publication import (
     classifier_version_for_type,
     classify_publication,
 )
-from .routing import source_id_for_url
+from .routing import SMILE_SOURCE_ID, is_smile_word_form, source_id_for_url
 from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_listing, url_priority
 from .sync.models import MAX_OBJECT_SIZE, TombstonePublication
 from .sync.outbox import IngestionOutbox
@@ -1213,9 +1213,12 @@ class Store:
     def linked_public_document(self, url: str, source_id: str) -> bool:
         """Require a public article owned by this source to link the document."""
 
-        return (
-            self._core.execute(
-                """SELECT 1 FROM article_assets link
+        smile_form = is_smile_word_form(url)
+        if smile_form and source_id != SMILE_SOURCE_ID:
+            return False
+        rows = self._core.execute(
+            """SELECT CASE WHEN ? THEN article.body_html END AS body_html, article_page.url
+                   FROM article_assets link
                    JOIN articles article ON article.url=link.article_url
                    JOIN sources owner ON owner.id=article.source_id
                    JOIN pages article_page
@@ -1225,11 +1228,16 @@ class Store:
                      AND article_page.status=200
                      AND article_page.access_mode='public'
                      AND article_page.blocked_by_robots=0
-                   LIMIT 1""",
-                (url, source_id),
-            ).fetchone()
-            is not None
+                   LIMIT ?""",
+            (smile_form, url, source_id, -1 if smile_form else 1),
         )
+        if not smile_form:
+            return rows.fetchone() is not None
+
+        # Older link rows may have lost query strings or fragments during extraction.
+        from .extract import smile_word_form_urls
+
+        return any(url in smile_word_form_urls(row["body_html"] or "", row["url"]) for row in rows)
 
     def unseen_document_urls(self, urls: set[str]) -> set[str]:
         """Exclude every prior attempt, including blocked pages and legacy HTTP downloads."""
@@ -2997,7 +3005,17 @@ class Store:
                         break
                 if hint and not article.published_at:
                     article.published_at = hint
-                links = article_document_urls(article, documents, page_html=html)
+                links = article_document_urls(
+                    article,
+                    documents,
+                    page_html=html,
+                    allow_smile_word_forms=(
+                        row["status"] == 200
+                        and row["access_mode"] == "public"
+                        and result.access_mode == "public"
+                        and not row["blocked_by_robots"]
+                    ),
+                )
                 _, created = self._save_article_with_sync_event(article, document_urls=links)
                 enqueued += int(created)
                 # Keep the previous relationships if the new snapshot could

@@ -6,6 +6,8 @@ import re
 import tempfile
 import time
 from collections import defaultdict
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -136,14 +138,35 @@ class Fetcher:
     async def close(self) -> None:
         await self.client.aclose()
 
-    async def fetch(self, url: str, *, max_bytes: int | None = None) -> FetchResponse:
+    async def fetch(
+        self, url: str, *, max_bytes: int | None = None, anonymous_direct: bool = False
+    ) -> FetchResponse:
         limit = self.max_body_bytes if max_bytes is None else max_bytes
+        request_options = {"anonymous_direct": True} if anonymous_direct else {}
         if self.spill_directory is not None and limit > INLINE_BODY_LIMIT:
             async with self._large_downloads:
-                return await self._fetch(url, max_bytes=limit)
-        return await self._fetch(url, max_bytes=limit)
+                return await self._fetch(url, max_bytes=limit, **request_options)
+        return await self._fetch(url, max_bytes=limit, **request_options)
 
-    async def _fetch(self, url: str, *, max_bytes: int) -> FetchResponse:
+    @asynccontextmanager
+    async def _get(self, url: str, *, anonymous_direct: bool) -> AsyncIterator[httpx.Response]:
+        if not anonymous_direct:
+            async with self.client.stream("GET", url) as response:
+                yield response
+            return
+
+        request = self.client.build_request("GET", url)
+        request.headers.pop("Cookie", None)
+        request.headers.pop("Authorization", None)
+        response = await self.client.send(request, stream=True, auth=None, follow_redirects=False)
+        try:
+            yield response
+        finally:
+            await response.aclose()
+
+    async def _fetch(
+        self, url: str, *, max_bytes: int, anonymous_direct: bool = False
+    ) -> FetchResponse:
         host = (urlsplit(url).hostname or "").lower()
         last_error = ""
         for attempt in range(self.retries + 1):
@@ -156,8 +179,18 @@ class Fetcher:
             recover_ranges = False
             failure: FetchResponse | None = None
             try:
-                async with self.client.stream("GET", url) as response:
+                async with self._get(url, anonymous_direct=anonymous_direct) as response:
                     content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                    if anonymous_direct and 300 <= response.status_code < 400:
+                        return FetchResponse(
+                            requested_url=url,
+                            final_url=str(response.url),
+                            status=response.status_code,
+                            content_type=content_type,
+                            headers={},
+                            body=b"",
+                            error="direct document request returned a redirect",
+                        )
                     if response.status_code == 429:
                         cooldown = _retry_after_seconds(response.headers.get("retry-after"))
                         if cooldown:
@@ -207,9 +240,10 @@ class Fetcher:
                         and max_bytes >= MAX_ARCHIVED_VIDEO_BYTES
                         and (expected_size is None or expected_size > MAX_ARCHIVED_VIDEO_BYTES)
                     )
-                    recovery = self._range_recovery_candidate(
-                        response, content_type, expected_size, limit
-                    )
+                    if not anonymous_direct:
+                        recovery = self._range_recovery_candidate(
+                            response, content_type, expected_size, limit
+                        )
                     async for chunk in response.aiter_bytes(
                         chunk_size=VIDEO_HEADER_BYTES if probe_video else None
                     ):
