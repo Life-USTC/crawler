@@ -2566,6 +2566,73 @@ _EMPTY_ATTACHMENT_MEDIA_SUFFIXES = {
 }
 
 
+def _attachment_node_hidden(node: Tag) -> bool:
+    if is_hidden(node):
+        return True
+    style = re.sub(r"\s+", "", str(node.get("style") or "")).casefold()
+    return bool(
+        re.search(
+            r"(?:^|;)(?:display:none|visibility:hidden)(?:!important)?(?:;|$)",
+            style,
+        )
+    )
+
+
+def _attachment_node_visible(node: Tag) -> bool:
+    return not _attachment_node_hidden(node) and not any(
+        isinstance(parent, Tag) and _attachment_node_hidden(parent) for parent in node.parents
+    )
+
+
+def _public_document_target(raw: str, base_url: str) -> str:
+    try:
+        raw_parts = urlsplit(urljoin(base_url, raw.strip()))
+    except (UnicodeError, ValueError):
+        return ""
+    if raw_parts.username is not None or raw_parts.password is not None or raw_parts.fragment:
+        return ""
+    normalized = normalize_url(raw, base_url)
+    if not normalized or not same_origin(normalized, base_url):
+        return ""
+    try:
+        parts = urlsplit(normalized)
+    except ValueError:
+        return ""
+    if (
+        parts.username is not None
+        or parts.password is not None
+        or parts.fragment
+        or not document_asset_url(normalized)
+        or splitext(parts.path.casefold())[1] in _EMPTY_ATTACHMENT_MEDIA_SUFFIXES
+    ):
+        return ""
+    return normalized
+
+
+def _has_competing_attachment_link(
+    anchor: Tag,
+    normalized: str,
+    base_url: str,
+    candidate_ids: set[int],
+) -> bool:
+    context = anchor.find_parent(["dd", "li", "p", "td", "th"])
+    direct_children_only = False
+    if context is None:
+        if not isinstance(anchor.parent, Tag) or anchor.parent.name != "div":
+            return False
+        context = anchor.parent
+        direct_children_only = True
+    return any(
+        other is not anchor
+        and id(other) not in candidate_ids
+        and (not direct_children_only or other.parent is context)
+        and _attachment_node_visible(other)
+        and (other.get_text(strip=True) or other.find("img") is not None)
+        and normalize_url(str(other.get("href") or ""), base_url) != normalized
+        for other in context.find_all("a", href=True)
+    )
+
+
 def _restore_empty_attachment_links(soup: BeautifulSoup, base_url: str) -> None:
     """Give visible, same-origin UEditor document anchors a generic label."""
     if not base_url:
@@ -2584,85 +2651,81 @@ def _restore_empty_attachment_links(soup: BeautifulSoup, base_url: str) -> None:
     if not base:
         return
 
-    def hidden(node: Tag) -> bool:
-        if is_hidden(node):
-            return True
-        style = re.sub(r"\s+", "", str(node.get("style") or "")).casefold()
-        return bool(
-            re.search(
-                r"(?:^|;)(?:display:none|visibility:hidden)(?:!important)?(?:;|$)",
-                style,
-            )
-        )
-
-    def visible(node: Tag) -> bool:
-        return not hidden(node) and not any(
-            isinstance(parent, Tag) and hidden(parent) for parent in node.parents
-        )
-
-    def target(anchor: Tag) -> str:
-        raw = str(anchor.get("href") or "").strip()
-        try:
-            raw_parts = urlsplit(urljoin(base, raw))
-        except (UnicodeError, ValueError):
-            return ""
-        if raw_parts.username is not None or raw_parts.password is not None or raw_parts.fragment:
-            return ""
-        normalized = normalize_url(raw, base)
-        if not normalized or not same_origin(normalized, base):
-            return ""
-        try:
-            parts = urlsplit(normalized)
-        except ValueError:
-            return ""
-        if (
-            parts.username is not None
-            or parts.password is not None
-            or parts.fragment
-            or not document_asset_url(normalized)
-            or splitext(parts.path.casefold())[1] in _EMPTY_ATTACHMENT_MEDIA_SUFFIXES
-        ):
-            return ""
-        return normalized
-
-    def has_competing_link(anchor: Tag, normalized: str) -> bool:
-        context = anchor.find_parent(["dd", "li", "p", "td", "th"])
-        direct_children_only = False
-        if context is None:
-            if not isinstance(anchor.parent, Tag) or anchor.parent.name != "div":
-                return False
-            context = anchor.parent
-            direct_children_only = True
-        return any(
-            other is not anchor
-            and id(other) not in candidate_ids
-            and (not direct_children_only or other.parent is context)
-            and visible(other)
-            and (other.get_text(strip=True) or other.find("img") is not None)
-            and normalize_url(str(other.get("href") or ""), base) != normalized
-            for other in context.find_all("a", href=True)
-        )
-
     existing = {
         normalized
         for anchor in soup.find_all("a", href=True)
-        if visible(anchor) and (anchor.get_text(strip=True) or anchor.find("img") is not None)
+        if _attachment_node_visible(anchor)
+        and (anchor.get_text(strip=True) or anchor.find("img") is not None)
         if (normalized := normalize_url(str(anchor.get("href") or ""), base))
     }
     restored: set[str] = set()
     for anchor in candidates:
-        if not visible(anchor) or anchor.get_text(strip=True) or anchor.find("img") is not None:
+        if (
+            not _attachment_node_visible(anchor)
+            or anchor.get_text(strip=True)
+            or anchor.find("img") is not None
+        ):
             continue
-        normalized = target(anchor)
+        normalized = _public_document_target(str(anchor.get("href") or ""), base)
         if (
             not normalized
             or normalized in existing
             or normalized in restored
-            or has_competing_link(anchor, normalized)
+            or _has_competing_attachment_link(anchor, normalized, base, candidate_ids)
         ):
             continue
         anchor.append("附件")
         restored.add(normalized)
+
+
+def _restore_verified_sudyfile_links(
+    soup: BeautifulSoup,
+    base_url: str,
+    verified_attachment_titles: Mapping[str, str],
+) -> None:
+    """Add labels only for same-source files verified by publication spooling."""
+    base = normalize_url(base_url, base_url)
+    if not base:
+        return
+    verified = {
+        normalize_url(url, base): title
+        for url, title in verified_attachment_titles.items()
+        if normalize_url(url, base) and title
+    }
+    candidates = [
+        anchor
+        for anchor in soup.find_all("a", href=True, attrs={"sudyfile-attr": True})
+        if not anchor.get_text(strip=True)
+        and anchor.find("img") is None
+        and anchor.find(True) is None
+    ]
+    candidate_ids = {id(anchor) for anchor in candidates}
+    existing = {
+        normalized
+        for anchor in soup.find_all("a", href=True)
+        if _attachment_node_visible(anchor)
+        and (anchor.get_text(strip=True) or anchor.find("img") is not None)
+        if (normalized := normalize_url(str(anchor.get("href") or ""), base))
+    }
+    restored: set[str] = set()
+    for anchor in candidates:
+        if not _attachment_node_visible(anchor):
+            continue
+        match = _SUDYFILE_TITLE.search(str(anchor.get("sudyfile-attr") or ""))
+        if match is None:
+            continue
+        target = _public_document_target(str(anchor.get("href") or ""), base)
+        title = verified.get(target)
+        if (
+            not target
+            or title != match.group(1).strip()
+            or target in existing
+            or target in restored
+            or _has_competing_attachment_link(anchor, target, base, candidate_ids)
+        ):
+            continue
+        anchor.append(title)
+        restored.add(target)
 
 
 def image_source_urls(
@@ -2697,6 +2760,7 @@ def html_to_markdown(
     base_url: str = "",
     image_sources: Mapping[str, str] | None = None,
     strict_image_sources: bool = False,
+    verified_attachment_titles: Mapping[str, str] | None = None,
 ) -> str:
     if not html or not html.strip():
         return ""
@@ -2705,6 +2769,8 @@ def html_to_markdown(
         base_url=base_url,
         strip_selectors=strip_selectors,
     )
+    if verified_attachment_titles and "sudyfile-attr" in html:
+        _restore_verified_sudyfile_links(soup, base_url, verified_attachment_titles)
     if "ke-insertfile" in html:
         _restore_empty_attachment_links(soup, base_url)
     _repair_nested_list_items(soup)
