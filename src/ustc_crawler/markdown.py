@@ -901,6 +901,50 @@ def _drop_empty_headings(soup: BeautifulSoup) -> None:
             node.decompose()
 
 
+def _unwrap_headings_with_paragraph_images(soup: BeautifulSoup) -> None:
+    """Restore images from malformed headings that directly wrap paragraphs.
+
+    Markdownify treats descendants of a heading as inline content, so its
+    image converter replaces paragraph images with alt text. Split the
+    malformed wrapper around its direct paragraphs, retaining any real inline
+    heading content as heading nodes in its original position.
+    """
+
+    for heading in soup.find_all(_HEADING_TAGS):
+        children = list(heading.children)
+        paragraphs = [child for child in children if isinstance(child, Tag) and child.name == "p"]
+        if len(paragraphs) > 1 and any(paragraph.find("img") for paragraph in paragraphs):
+            replacement: list[Tag | NavigableString] = []
+            inline_run: list[Tag | NavigableString] = []
+
+            def flush_inline_run() -> None:
+                if not inline_run:
+                    return
+                has_content = any(
+                    not isinstance(child, Comment)
+                    and (
+                        child.get_text(strip=True) if isinstance(child, Tag) else str(child).strip()
+                    )
+                    for child in inline_run
+                )
+                if has_content:
+                    inline_heading = soup.new_tag(heading.name, attrs=heading.attrs)
+                    inline_heading.extend(inline_run)
+                    replacement.append(inline_heading)
+                else:
+                    replacement.extend(inline_run)
+                inline_run.clear()
+
+            for child in children:
+                if isinstance(child, Tag) and child.name == "p":
+                    flush_inline_run()
+                    replacement.append(child)
+                else:
+                    inline_run.append(child)
+            flush_inline_run()
+            heading.replace_with(*replacement)
+
+
 def _absolutize_images(
     soup: BeautifulSoup,
     base_url: str,
@@ -2131,6 +2175,7 @@ def _prepare_soup(
     _strip_forms(soup)
     _replace_players(soup, base_url)
     _replace_videos(soup, base_url)
+    _unwrap_headings_with_paragraph_images(soup)
     _drop_empty_headings(soup)
     _strip_noise(soup, strip_selectors)
     _strip_paragraph_layout_whitespace(soup)
