@@ -842,6 +842,86 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page["published_at"], "2026-08-30")
         store.close()
 
+    async def test_detail_publication_date_survives_a_conflicting_requested_url_date(self) -> None:
+        cases = (
+            (
+                "https://news.example.test/2026/1125/c37721a760661/page.htm",
+                "",
+                "",
+                '<div class="wl-post">发布时间：2026-07-13</div>',
+                "",
+                "材料物理",
+                "2026-07-13",
+            ),
+            (
+                "https://news.example.test/2026/1210/c37719a762221/page.htm",
+                "https://news.example.test/article/redirected.htm",
+                '<meta property="article:published_time" content="2026-12-07">',
+                "",
+                "",
+                "电子信息",
+                "2026-12-07",
+            ),
+            (
+                "https://news.example.test/2026/0830/c1a2/page.htm",
+                "https://news.example.test/article/lecture.htm",
+                "",
+                '<time class="post-meta-print" datetime="2026-09-21">9 月 21 日讲座</time>',
+                "",
+                "量子物理",
+                "2026-08-30",
+            ),
+            (
+                "https://news.example.test/2026/0903/c1a3/page.htm",
+                "https://news.example.test/article/program.htm",
+                "",
+                "",
+                "<p>2026年9月23日</p>",
+                "高分子材料",
+                "2026-09-03",
+            ),
+        )
+        for requested, final, metadata, date_bar, footer, topic, expected in cases:
+            final = final or requested
+            html = f"""<html><head>{metadata}</head><body><article class="wl-detail">
+              <h1 class="wl-detail-title">{topic}研究生学术论坛交流活动通知</h1>{date_bar}
+              <p>为加强各学院之间的学术交流，学校组织{topic}研究生论坛，请同学们按通知要求参加。</p>
+              <p>论坛将开放交流讨论，详细议程和地点安排见通知附件，请提前安排参会时间。</p>{footer}
+            </article></body></html>""".encode()
+            with self.subTest(requested=requested, final=final):
+                crawler = self._crawler()
+
+                async def fake_fetch(url: str, *, max_bytes: int | None = None) -> FetchResponse:
+                    return FetchResponse(
+                        requested_url=url,
+                        final_url=final,
+                        status=200,
+                        content_type="text/html",
+                        headers={"content-type": "text/html"},
+                        body=html,
+                    )
+
+                crawler.fetcher.fetch = fake_fetch
+                try:
+                    await crawler._process(requested, "news", 1, "")
+                    core = store_core(crawler.store)
+                    article = core.execute(
+                        "SELECT published_at FROM articles WHERE url=?", (final,)
+                    ).fetchone()
+                    page = core.execute(
+                        "SELECT published_at FROM pages WHERE url=?", (requested,)
+                    ).fetchone()
+                    event = core.execute(
+                        """SELECT json_extract(payload_json, '$.publishedAt') AS published_at
+                           FROM sync_outbox WHERE entity_key=?""",
+                        (f"news:{final}",),
+                    ).fetchone()
+                    self.assertEqual(article["published_at"], expected)
+                    self.assertEqual(page["published_at"], expected)
+                    self.assertEqual(event["published_at"], f"{expected}T00:00:00+08:00")
+                finally:
+                    await crawler.close()
+
     async def test_shell_listing_with_article_links_is_followed(self) -> None:
         # A listing with no text body keeps its low index score while its
         # article links make it eligible for discovery and future refresh.
