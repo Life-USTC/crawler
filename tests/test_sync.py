@@ -3,6 +3,7 @@ import json
 import sys
 import unicodedata
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from html import escape
@@ -14,8 +15,9 @@ from zipfile import ZipFile
 from bs4 import NavigableString
 from markdown_it import MarkdownIt
 from pydantic import ValidationError
-from sqlalchemy import func, select, text
+from sqlalchemy import event, func, select, text
 
+from ustc_crawler.canonicalize import MAX_ARCHIVED_VIDEO_BYTES
 from ustc_crawler.db import ALEMBIC_HEAD
 from ustc_crawler.db.models import Article, SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ustc_crawler.extract import extract_page
@@ -40,6 +42,7 @@ from ustc_crawler.sync.models import (
 from ustc_crawler.sync.outbox import (
     IngestionOutbox,
     spool_article_objects,
+    spool_file,
     spool_publication,
     wire_manifest,
 )
@@ -1084,6 +1087,156 @@ class OrmAndOutboxTests(unittest.TestCase):
             [manifest.kind for manifest in objects],
             ["body_html", "body_markdown"],
         )
+
+    def test_spool_keeps_oversized_video_links_and_other_large_objects(self) -> None:
+        def box(kind: bytes, body: bytes) -> bytes:
+            return (8 + len(body)).to_bytes(4, "big") + kind + body
+
+        article = self._article()
+        article.body_markdown = (
+            "[播放](https://example.edu/video.pdf) 和 [文件](https://example.edu/report.pdf)"
+        )
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            sources = {}
+            tail = box(b"moov", box(b"trak", box(b"mdia", box(b"hdlr", b"\0" * 8 + b"vide"))))
+            video = root / "video.pdf"
+            size = MAX_ARCHIVED_VIDEO_BYTES + 1
+            with video.open("wb") as handle:
+                handle.write(box(b"ftyp", b"isom\0\0\0\0mp42"))
+                data_size = size - handle.tell() - len(tail)
+                handle.write(data_size.to_bytes(4, "big") + b"mdat")
+                handle.seek(size - len(tail))
+                handle.write(tail)
+            sources["https://example.edu/video.pdf"] = (video, "application/pdf")
+            for name, head, total in (
+                ("clip.mp4", box(b"ftyp", b"isom\0\0\0\0avc1"), MAX_ARCHIVED_VIDEO_BYTES),
+                ("report.pdf", b"%PDF-1.7\n", size),
+                ("sound.m4a", box(b"ftyp", b"M4A \0\0\0\0isom"), size),
+                ("large.avif", box(b"ftyp", b"avif\0\0\0\0mif1"), size),
+            ):
+                path = root / name
+                with path.open("wb") as handle:
+                    handle.write(head)
+                    handle.truncate(total)
+                sources[f"https://example.edu/{name}"] = (path, "application/octet-stream")
+            publication, local = spool_publication(article, root, asset_paths=sources)
+            self.assertEqual(
+                {item.source_url for item in publication.objects if item.kind == "asset"},
+                {
+                    "https://example.edu/clip.mp4",
+                    "https://example.edu/report.pdf",
+                    "https://example.edu/sound.m4a",
+                    "https://example.edu/large.avif",
+                },
+            )
+            markdown = next(item for item in local if item.kind == "body_markdown")
+            self.assertEqual(Path(markdown.local_path).read_text(), article.body_markdown)
+
+    def test_spool_keeps_only_exact_large_video_from_a_prior_delivery(self) -> None:
+        article = self._article()
+        url = "https://example.edu/video.mp4"
+        with (
+            TemporaryDirectory() as temp,
+            closing(Store(Path(temp) / "db.sqlite", Path(temp))) as store,
+        ):
+            store.add_source(self._source())
+            source = store.source_descriptor(article.source_id)
+            outbox = IngestionOutbox(store.database)
+            path = Path(temp) / "video.mp4"
+            with path.open("wb") as handle:
+                handle.write(b"\0\0\0\x18ftypisom\0\0\0\0isomavc1")
+                handle.truncate(MAX_ARCHIVED_VIDEO_BYTES + 1)
+            asset = spool_file(path, kind="asset", source_url=url, content_type="video/mp4")
+            prior = build_publication(article, objects=[wire_manifest(asset)])
+            outbox.enqueue_publication(prior, source=source, local_objects=[asset])
+
+            def assets_for_article():
+                publication, _ = outbox.spool_article(
+                    article, temp, asset_paths={url: (path, "video/mp4")}
+                )
+                return {item.sha256 for item in publication.objects if item.kind == "asset"}
+
+            def acknowledge(publication, batch_id, revision_id, status):
+                batch = outbox.build_batch(
+                    run_id=batch_id,
+                    batch_id=batch_id,
+                    producer_version="test",
+                    observed_at=publication.observed_at,
+                )
+                assert batch is not None
+                identity = (
+                    publication.source_id,
+                    publication.canonical_url,
+                    publication.revision_hash,
+                )
+                outbox.mark_batch_results(
+                    batch.batch_id,
+                    accepted_identities=[identity],
+                    rejected_identities=[],
+                    response_json=json.dumps(
+                        {
+                            "batchId": batch.batch_id,
+                            "clientRunId": batch.client_run_id,
+                            "payloadDigest": batch.payload_sha256(),
+                            "results": [
+                                {
+                                    "sourceId": publication.source_id,
+                                    "canonicalUrl": publication.canonical_url,
+                                    "revisionHash": publication.revision_hash,
+                                    "publicationId": "publication",
+                                    "revisionId": revision_id,
+                                    "status": status,
+                                }
+                            ],
+                        }
+                    ),
+                )
+
+            self.assertEqual(assets_for_article(), set())
+            acknowledge(prior, "previous", "revision", "created")
+            queries = []
+
+            def record_query(_conn, _cursor, statement, parameters, _context, _executemany):
+                if "sync_outbox" in statement:
+                    queries.append((statement, parameters))
+
+            engine = store.database.engine
+            event.listen(engine, "before_cursor_execute", record_query)
+            try:
+                self.assertEqual(assets_for_article(), {asset.sha256})
+            finally:
+                event.remove(engine, "before_cursor_execute", record_query)
+
+            self.assertEqual(len(queries), 2)
+            self.assertNotIn("payload_json", queries[0][0])
+            self.assertIn("payload_json", queries[1][0])
+            with engine.connect() as conn:
+                for statement, parameters in queries:
+                    details = [
+                        row[3]
+                        for row in conn.exec_driver_sql(
+                            "EXPLAIN QUERY PLAN " + statement, parameters
+                        )
+                    ]
+                    outbox_steps = [detail for detail in details if "sync_outbox" in detail]
+                    self.assertEqual(len(outbox_steps), 1, details)
+                    self.assertIn("SEARCH sync_outbox USING INDEX", outbox_steps[0])
+                    self.assertIn("(event_id=?)", outbox_steps[0])
+            with path.open("r+b") as handle:
+                handle.seek(-1, 2)
+                handle.write(b"x")
+            self.assertEqual(assets_for_article(), set())
+            with path.open("r+b") as handle:
+                handle.seek(-1, 2)
+                handle.write(b"\0")
+            for number, revision_id in enumerate(("revision", "other-revision"), start=1):
+                stale = build_publication(
+                    replace(article, title=f"Stale {number}"), objects=[wire_manifest(asset)]
+                )
+                outbox.enqueue_publication(stale, source=source, local_objects=[asset])
+                acknowledge(stale, f"stale-{number}", revision_id, "unchanged")
+                self.assertEqual(assets_for_article(), {asset.sha256} if number == 1 else set())
 
     def test_save_article_sanitizes_controls_before_db_and_bundle(self) -> None:
         with TemporaryDirectory() as temp:

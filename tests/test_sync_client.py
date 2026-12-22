@@ -17,6 +17,7 @@ import httpx
 from pydantic import ValidationError
 from sqlalchemy import event, func, select
 
+from ustc_crawler.canonicalize import MAX_ARCHIVED_VIDEO_BYTES
 from ustc_crawler.cli import build_parser
 from ustc_crawler.db.models import Media, SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ustc_crawler.models import ArticleDocument, ImageRef, SourceConfig, sanitize_text
@@ -189,10 +190,10 @@ class SyncClientTests(unittest.TestCase):
     def test_chunk_upload_cannot_finish_early_or_skip_a_range(self) -> None:
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            path = root / "video.mp4"
+            path = root / "report.pdf"
             with path.open("wb") as output:
                 output.truncate(32 * 1024 * 1024 + 1)
-            manifest = spool_file(path, kind="asset", content_type="video/mp4")
+            manifest = spool_file(path, kind="asset", content_type="application/pdf")
             claim = {"batchId": "batch", "kind": "asset", "sha256": manifest.sha256}
             plan = PublicationObjectPlanItem(
                 kind="asset",
@@ -200,7 +201,7 @@ class SyncClientTests(unittest.TestCase):
                 r2Key=f"publications/{manifest.sha256}",
                 status="upload_required",
                 uploadUrl=f"{self.server}/api/ingestion/publications/objects/batch/asset/{manifest.sha256}",
-                requiredHeaders={"Content-Type": "video/mp4"},
+                requiredHeaders={"Content-Type": "application/pdf"},
             )
             for code, extra, expected in (
                 (200, {"status": "linked"}, "premature_object_upload_ack"),
@@ -231,6 +232,48 @@ class SyncClientTests(unittest.TestCase):
                         client._upload_object(
                             "batch", plan, [BatchObject("key", manifest)], SyncOptions()
                         )
+
+    def test_legacy_large_video_cannot_send_bytes_but_existing_object_is_reused(self) -> None:
+        def reject_put(request: httpx.Request) -> httpx.Response:
+            self.fail("legacy video bytes must never reach the transport")
+
+        with (
+            TemporaryDirectory() as temp,
+            httpx.Client(transport=httpx.MockTransport(reject_put)) as http,
+        ):
+            root = Path(temp)
+            client = IngestionSyncClient(
+                None, root, self.server, self.ingestion_secret, http_client=http
+            )
+            for kind, mime, head in (
+                ("asset", "application/pdf", b"\0\0\0\x18ftypisom\0\0\0\0isomavc1"),
+                ("media", "video/webm", b"\x1aE\xdf\xa3"),
+            ):
+                with self.subTest(kind=kind):
+                    path = root / "retained"
+                    with path.open("wb") as output:
+                        output.write(head)
+                        output.truncate(MAX_ARCHIVED_VIDEO_BYTES + 1)
+                    manifest = spool_file(path, kind=kind, content_type=mime)
+                    plan = PublicationObjectPlanItem(
+                        kind=kind,
+                        sha256=manifest.sha256,
+                        r2Key=f"publications/{manifest.sha256}",
+                        status="upload_required",
+                        uploadUrl=f"{self.server}/api/ingestion/publications/objects/batch/{kind}/{manifest.sha256}",
+                        requiredHeaders={"Content-Type": mime},
+                    )
+                    with self.assertRaisesRegex(SyncProtocolError, "large_video_source_only"):
+                        client._upload_object(
+                            "batch", plan, [BatchObject("key", manifest)], SyncOptions()
+                        )
+                    path.unlink()
+                    client._upload_object(
+                        "batch",
+                        plan.model_copy(update={"status": "already_present", "upload_url": None}),
+                        [BatchObject("key", manifest)],
+                        SyncOptions(),
+                    )
 
     def test_batch_response_digest_is_strict_sha256(self) -> None:
         with self.assertRaises(ValidationError):

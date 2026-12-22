@@ -9,6 +9,7 @@ from unittest import mock
 
 import httpx
 
+from ustc_crawler.canonicalize import LARGE_VIDEO_SOURCE_ONLY, MAX_ARCHIVED_VIDEO_BYTES
 from ustc_crawler.http import INLINE_BODY_LIMIT, RANGE_SIZE, USER_AGENT, Fetcher, _RangeRecovery
 from ustc_crawler.models import FetchResponse
 
@@ -36,6 +37,120 @@ class HttpClientTests(unittest.TestCase):
 
 
 class FetchBehaviorTests(unittest.IsolatedAsyncioTestCase):
+    async def test_crawler_video_policy_stops_at_headers_or_a_bounded_probe(self) -> None:
+        video_head = b"\0\0\0\x18ftypisom\0\0\0\0isomavc1"
+        for url, media_type, body, expected_reads in (
+            ("https://example.test/movie.mp4", "application/octet-stream", video_head, 0),
+            ("https://example.test/opaque", "video/mp4", video_head, 0),
+            ("https://example.test/mislabeled.pdf", "application/pdf", video_head, 1),
+        ):
+            read = []
+
+            class Transfer(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    read.append(1)
+                    yield body.ljust(65536, b"\0")
+                    raise AssertionError("video bytes beyond the probe were requested")
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                self.assertNotIn("range", request.headers)
+                return httpx.Response(
+                    200,
+                    stream=Transfer(),
+                    headers={
+                        "Content-Type": media_type,
+                        "Content-Length": str(MAX_ARCHIVED_VIDEO_BYTES + 1),
+                        "ETag": '"stable"',
+                    },
+                )
+
+            with self.subTest(url=url), TemporaryDirectory() as temp:
+                fetcher = _fetcher(handler, spill_directory=temp, retain_large_videos=True)
+                try:
+                    result = await fetcher.fetch(url, max_bytes=2**31 - 1)
+                    self.assertEqual(result.error, LARGE_VIDEO_SOURCE_ONLY)
+                    self.assertEqual(result.body, b"")
+                    self.assertFalse(result.body_path)
+                    self.assertEqual(len(read), expected_reads)
+                    self.assertFalse(list(Path(temp).iterdir()))
+                finally:
+                    await fetcher.close()
+
+    async def test_unmeasured_video_limit_is_inclusive_and_large_pdf_still_spills(self) -> None:
+        for url, head, size, expected in (
+            ("/video.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isomavc1", MAX_ARCHIVED_VIDEO_BYTES, ""),
+            ("/opaque", b"RIFF\0\0\0\0AVI ", MAX_ARCHIVED_VIDEO_BYTES + 1, LARGE_VIDEO_SOURCE_ONLY),
+            ("/opaque", b"%PDF-1.7\n", MAX_ARCHIVED_VIDEO_BYTES + 1, ""),
+        ):
+
+            class Transfer(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    yield head
+                    block = b"\0" * 65536
+                    for sent in range(len(head), size, len(block)):
+                        yield block[: size - sent]
+
+            def handler(request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200, stream=Transfer(), headers={"Content-Type": "application/octet-stream"}
+                )
+
+            with self.subTest(url=url, size=size, expected=expected), TemporaryDirectory() as temp:
+                fetcher = _fetcher(handler, spill_directory=temp, retain_large_videos=True)
+                try:
+                    result = await fetcher.fetch("https://example.test" + url, max_bytes=2**31 - 1)
+                    self.assertEqual(result.error, expected)
+                    if expected:
+                        self.assertFalse(list(Path(temp).iterdir()))
+                    elif size > MAX_ARCHIVED_VIDEO_BYTES:
+                        self.assertEqual(Path(result.body_path).stat().st_size, size)
+                    else:
+                        self.assertEqual(len(result.body), size)
+                finally:
+                    await fetcher.close()
+
+    async def test_range_recovery_stops_after_identifying_generic_large_video(self) -> None:
+        total = MAX_ARCHIVED_VIDEO_BYTES + 1
+        requests = []
+
+        class Initial(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"\0\0"
+                raise httpx.RemoteProtocolError("interrupted before the video probe")
+
+        class FirstRange(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"\0\0\0\x18ftypisom\0\0\0\0isomavc1".ljust(65536, b"\0")
+                raise AssertionError("the rest of the video range must not be read")
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requested_range = request.headers.get("range")
+            requests.append(requested_range)
+            headers = {"Content-Type": "application/pdf", "ETag": '"stable"'}
+            if not requested_range:
+                return httpx.Response(
+                    200, stream=Initial(), headers={**headers, "Content-Length": str(total)}
+                )
+            return httpx.Response(
+                206,
+                stream=FirstRange(),
+                headers={
+                    **headers,
+                    "Content-Length": str(RANGE_SIZE),
+                    "Content-Range": f"bytes 0-{RANGE_SIZE - 1}/{total}",
+                },
+            )
+
+        with TemporaryDirectory() as temp:
+            fetcher = _fetcher(handler, spill_directory=temp, retain_large_videos=True, retries=0)
+            try:
+                result = await fetcher.fetch("https://example.test/mislabeled.pdf", max_bytes=total)
+                self.assertEqual(result.error, LARGE_VIDEO_SOURCE_ONLY)
+                self.assertEqual(requests, [None, f"bytes=0-{RANGE_SIZE - 1}"])
+                self.assertFalse(list(Path(temp).iterdir()))
+            finally:
+                await fetcher.close()
+
     async def test_interrupted_large_identity_download_resumes_with_validated_ranges(self) -> None:
         total = INLINE_BODY_LIMIT + 512
         body = b"%PDF-1.7\n" + b"x" * (total - len(b"%PDF-1.7\n"))

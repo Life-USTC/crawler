@@ -17,6 +17,7 @@ from markdown_it import MarkdownIt
 from sqlalchemy import event, select
 
 from ustc_crawler.canonicalize import (
+    MAX_ARCHIVED_VIDEO_BYTES,
     document_download_error,
     document_download_file_error,
     download_media_type_file,
@@ -622,8 +623,9 @@ def test_vsb_video_link_survives_an_attachment_refresh(make_store, make_source_c
     assert _resume(store, source)["attachment_updates"] == 0
 
 
-def test_large_direct_video_is_archived_and_queued_for_publication_refresh(
-    make_store, make_source_config
+@pytest.mark.parametrize("over_limit", [False, True])
+def test_direct_video_keeps_original_link_and_respects_archive_boundary(
+    make_store, make_source_config, over_limit
 ):
     source = make_source_config(seed_urls=[])
     store = make_store(source)
@@ -636,10 +638,12 @@ def test_large_direct_video_is_archived_and_queued_for_publication_refresh(
     links = article_document_urls(article, set(page.links))
     assert article and links == {video}
     store.save_article_and_enqueue_for_sync(article, document_urls=links)
+    assert video in article.body_markdown
+    store.enqueue(video, source.id, 2, URL)
 
     incoming = store.data_dir / ".downloads" / "large-video.tmp"
     incoming.parent.mkdir(parents=True, exist_ok=True)
-    size = 32 * 1024 * 1024 + 1
+    size = MAX_ARCHIVED_VIDEO_BYTES + int(over_limit)
     with incoming.open("wb") as handle:
         handle.write(b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomiso2avc1mp41")
         handle.truncate(size)
@@ -666,19 +670,20 @@ def test_large_direct_video_is_archived_and_queued_for_publication_refresh(
         asyncio.run(crawler._process(video, source.id, 2, URL))
     finally:
         asyncio.run(crawler.close())
-    store = Store(db_path, data_dir)
-    path = store.asset_paths_for_article(article.url)[video][0]
-    assert Path(path).stat().st_size == size
-    assert store.pending_article_assets()
-    [asset] = [
-        obj
-        for obj in spool_publication(
-            article, store.data_dir, asset_paths=store.asset_paths_for_article(article.url)
-        )[0].objects
-        if obj.kind == "asset"
-    ]
-    assert asset.source_url == video and asset.size == size
-    store.close()
+    assert not incoming.exists()
+    with closing(Store(db_path, data_dir)) as store:
+        paths = store.asset_paths_for_article(article.url)
+        assert bool(store.pending_article_assets()) is not over_limit
+        publication, local = spool_publication(article, store.data_dir, asset_paths=paths)
+        markdown = next(obj for obj in local if obj.kind == "body_markdown")
+        assert video in Path(markdown.local_path).read_text()
+        assets = [obj for obj in publication.objects if obj.kind == "asset"]
+        if over_limit:
+            assert not paths and not assets
+        else:
+            assert Path(paths[video][0]).stat().st_size == size
+            [asset] = assets
+            assert asset.source_url == video and asset.size == size
 
 
 @pytest.mark.parametrize(

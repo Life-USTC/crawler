@@ -6,7 +6,7 @@ import os
 import re
 import tempfile
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
@@ -20,10 +20,14 @@ from sqlalchemy.orm import Session
 from ..archive_paths import archive_file, blob_key
 from ..canonicalize import (
     DOCUMENT_HEADER_BYTES,
+    MAX_ARCHIVED_VIDEO_BYTES,
+    VIDEO_HEADER_BYTES,
     asset_path_for_suffix,
+    is_video_asset,
     looks_like_document_error,
     normalize_url,
     office_viewer_document_url,
+    video_file,
 )
 from ..db.engine import Database
 from ..db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
@@ -38,6 +42,7 @@ from .models import (
     MAX_PUBLICATION_BATCH_SOURCES,
     MAX_PUBLICATION_OBJECTS,
     IngestionBatch,
+    IngestionBatchResponse,
     IngestionPublication,
     LocalObjectManifest,
     ObjectKind,
@@ -278,6 +283,19 @@ def _media_input(value: LocalObjectInput) -> tuple[Path, str]:
     return Path(value), "application/octet-stream"
 
 
+def large_video_file(
+    path: Path, size: int, content_type: str, *, source_url: str = "", filename: str = ""
+) -> bool:
+    """Check archived media before spooling or transmitting it."""
+    if size <= MAX_ARCHIVED_VIDEO_BYTES:
+        return False
+    if is_video_asset(source_url, content_type) or is_video_asset(filename, content_type):
+        return True
+    with path.open("rb") as handle:
+        head = handle.read(VIDEO_HEADER_BYTES)
+    return video_file(path, head)
+
+
 def spool_article_objects(
     article: ArticleDocument,
     data_dir: str | Path,
@@ -299,6 +317,7 @@ def _spool_snapshot(
     article: ArticleDocument,
     data_dir: str | Path,
     asset_paths: dict[str, LocalObjectInput] | None,
+    previously_published: Callable[[], set[tuple[str, int]]] | None = None,
 ) -> tuple[tuple[LocalObjectManifest, ...], dict[str, str]]:
     objects: list[LocalObjectManifest] = []
     aliases: dict[str, str] = {}
@@ -322,8 +341,16 @@ def _spool_snapshot(
         )
     seen_assets: set[str] = set()
     asset_sha_by_url: dict[str, set[str]] = {}
+    published: set[tuple[str, int]] | None = None
     for asset_url, value in sorted((asset_paths or {}).items()):
         path, content_type = _media_input(value)
+        retained_video = large_video_file(
+            path, path.stat().st_size, content_type, source_url=asset_url, filename=path.name
+        )
+        if retained_video and published is None:
+            published = previously_published() if previously_published else set()
+        if retained_video and not published:
+            continue
         # Every supplied path is a completed download. A file disappearing
         # between the snapshot and the read must fail the whole revision.
         try:
@@ -333,6 +360,8 @@ def _spool_snapshot(
         except _DocumentErrorPage:
             # Legacy archives may contain HTTP 200 error pages. Other
             # documents on the same article are still valid.
+            continue
+        if retained_video and (not published or (manifest.sha256, manifest.size) not in published):
             continue
         asset_sha_by_url.setdefault(normalize_url(asset_url), set()).add(manifest.sha256)
         if manifest.sha256 in seen_assets:
@@ -372,9 +401,10 @@ def spool_publication(
     *,
     asset_paths: dict[str, LocalObjectInput] | None,
     observed_at: str | date | datetime | None = None,
+    previously_published: Callable[[], set[tuple[str, int]]] | None = None,
 ) -> tuple[IngestionPublication, tuple[LocalObjectManifest, ...]]:
     """Keep verified alternate links on the revision, not on the shared file."""
-    objects, aliases = _spool_snapshot(article, data_dir, asset_paths)
+    objects, aliases = _spool_snapshot(article, data_dir, asset_paths, previously_published)
     if aliases or "attachmentAliases" in article.raw_metadata:
         metadata = article.raw_metadata.copy()
         metadata.pop("attachmentAliases", None)
@@ -645,7 +675,7 @@ class IngestionOutbox:
         """Snapshot an article and report whether its immutable event was new."""
 
         self._ensure_ingestion_source(source)
-        publication, local_objects = spool_publication(
+        publication, local_objects = self.spool_article(
             article, data_dir, asset_paths=asset_paths, observed_at=observed_at
         )
         with transaction(self.database) as session:
@@ -657,6 +687,95 @@ class IngestionOutbox:
                 run_id=run_id,
                 asset_archive=Path(data_dir),
             )
+
+    def spool_article(
+        self,
+        article: ArticleDocument,
+        data_dir: str | Path,
+        *,
+        asset_paths: dict[str, LocalObjectInput] | None,
+        observed_at: str | date | datetime | None = None,
+    ) -> tuple[IngestionPublication, tuple[LocalObjectManifest, ...]]:
+        return spool_publication(
+            article,
+            data_dir,
+            asset_paths=asset_paths,
+            observed_at=observed_at,
+            previously_published=lambda: self._published_large_assets(article),
+        )
+
+    def _published_large_assets(self, article: ArticleDocument) -> set[tuple[str, int]]:
+        """Preserve only exact objects from the most recent verified local acknowledgement."""
+        with self.database.session_factory() as session:
+            # Filter the small item metadata before looking up outbox rows.
+            # The outer join keeps SQLite from starting with the outbox status
+            # index and reading every acknowledged event's JSON row.
+            rows = session.execute(
+                select(SyncOutbox.event_id, SyncBatchItem.batch_id, SyncBatchItem.revision_hash)
+                .select_from(SyncBatchItem)
+                .outerjoin(
+                    SyncOutbox,
+                    (SyncOutbox.event_id == SyncBatchItem.item_key)
+                    & (SyncOutbox.batch_id == SyncBatchItem.batch_id)
+                    & (SyncOutbox.revision_hash == SyncBatchItem.revision_hash)
+                    & (SyncOutbox.entity_key == f"{article.source_id}:{article.url}")
+                    & (SyncOutbox.status == "acked"),
+                )
+                .where(
+                    SyncBatchItem.source_id == article.source_id,
+                    SyncBatchItem.canonical_url == article.url,
+                    SyncBatchItem.status == "acked",
+                )
+                .order_by(SyncOutbox.created_at.desc(), SyncOutbox.event_id)
+            ).yield_per(16)
+            latest_revision = None
+            for event_id, batch_id, revision_hash in rows:
+                if event_id is None:
+                    continue
+                batch = session.get(SyncBatch, batch_id)
+                if batch is None:
+                    return set()
+                try:
+                    receipt = IngestionBatchResponse.model_validate_json(batch.response_json or "")
+                except ValueError:
+                    return set()
+                if (receipt.batch_id, receipt.client_run_id, receipt.payload_digest) != (
+                    batch.id,
+                    batch.client_run_id,
+                    batch.payload_sha256,
+                ):
+                    return set()
+                result = next(
+                    (
+                        item
+                        for item in receipt.results
+                        if item.source_id == article.source_id
+                        and item.canonical_url == article.url
+                        and item.revision_hash == revision_hash
+                    ),
+                    None,
+                )
+                if result is None or not result.publication_id or not result.revision_id:
+                    return set()
+                revision = (result.publication_id, result.revision_id)
+                if latest_revision is None:
+                    latest_revision = revision
+                # An unchanged response can describe a different stored revision
+                # while echoing the requested hash. Only use a delivery receipt.
+                if revision != latest_revision or result.status not in {"created", "updated"}:
+                    continue
+                event = session.get(SyncOutbox, event_id)
+                if event is None:
+                    return set()
+                publication = self._publication(event)
+                if not isinstance(publication, IngestionPublication):
+                    return set()
+                return {
+                    (obj.sha256, obj.size)
+                    for obj in publication.objects
+                    if obj.kind == "asset" and obj.size > MAX_ARCHIVED_VIDEO_BYTES
+                }
+        return set()
 
     @staticmethod
     def _publication(row: SyncOutbox) -> PublicationItem:
