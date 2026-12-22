@@ -87,7 +87,11 @@ _DIRECTORIES = {
 
 
 def _xml(book: ZipFile, name: str) -> Element:
-    return fromstring(book.read(name), forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    data = book.read(name)
+    try:
+        return fromstring(data, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    except LookupError as error:
+        raise ValueError("unsupported workbook XML encoding") from error
 
 
 def _header_rows_covered(ref: str) -> set[int]:

@@ -133,6 +133,17 @@ def test_ambiguous_or_unsafe_workbook_cannot_supply_a_name(tmp_path, change):
     assert filenames == {path.stem: path.name for path, _ in assets.values()}
 
 
+def test_unsupported_xml_encoding_keeps_the_original_filenames(tmp_path):
+    unknown_encoding = _xlsx(
+        change=(STRINGS, "<sst ", '<?xml version="1.0" encoding="unknown-encoding"?><sst ')
+    )
+    assets = _assets(tmp_path, [unknown_encoding, _xlsx(NEXT_DATE)])
+
+    filenames, _ = _spool(tmp_path, assets)
+
+    assert filenames == {path.stem: path.name for path, _ in assets.values()}
+
+
 @pytest.mark.parametrize(
     "background",
     [
