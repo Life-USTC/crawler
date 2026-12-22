@@ -1039,6 +1039,30 @@ class ExtractTests(unittest.TestCase):
         self.assertIn("https://news.ustc.edu.cn/__local/news.mp4", page.links)
         self.assertIn("https://news.ustc.edu.cn/files/news.pdf", page.links)
 
+    def test_malformed_heading_block_keeps_freshly_extracted_photos(self) -> None:
+        html = """<html><head><title>校园照片</title></head><body>
+        <div id="vsb_content"><h3><p>正文开头</p>
+        <p><a href="/photos/details.htm"><img src="/__local/first.jpg" alt="第一张照片"></a></p>
+        <p>两张照片之间</p>
+        <p><img src="/__local/second.jpg" alt="第二张照片"></p></h3></div>
+        </body></html>"""
+        url = "https://www.ustc.edu.cn/info/1364/2086.htm"
+        page = extract_page(url, html)
+        assert page.article is not None
+
+        first = local_image_url("https://www.ustc.edu.cn/__local/first.jpg")
+        second = local_image_url("https://www.ustc.edu.cn/__local/second.jpg")
+        self.assertEqual(len(page.article.images), 2)
+        self.assertIn(first, page.article.body_markdown)
+        self.assertIn(second, page.article.body_markdown)
+        self.assertLess(
+            page.article.body_markdown.index(first), page.article.body_markdown.index(second)
+        )
+        self.assertIn("/photos/details.htm", page.article.body_markdown)
+        self.assertIn("两张照片之间", page.article.body_markdown)
+        self.assertIn("<h3>", page.article.body_html)
+        self.assertIn("<p>", page.article.body_html)
+
     def test_vsb_poster_pair_placeholder_labels_are_missing_only_for_verified_shape(self) -> None:
         html = """<html><head><title>图片通知</title></head><body>
         <div class="v_news_content"><p>普通文字 undefined 仍应保留。</p>

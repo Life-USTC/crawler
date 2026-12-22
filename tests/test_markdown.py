@@ -1798,6 +1798,63 @@ class HtmlToMarkdownTests(unittest.TestCase):
             (source_url,),
         )
 
+    def test_images_in_paragraphs_wrapped_by_a_heading_keep_block_order(self) -> None:
+        base = "https://www.ustc.edu.cn/info/1364/2086.htm"
+        first = "https://www.ustc.edu.cn/__local/first.jpg"
+        second = "https://www.ustc.edu.cn/__local/second.jpg"
+        icon = "https://www.ustc.edu.cn/__local/icon.jpg"
+        images = {image_source_hash(url): url for url in (first, second, icon)}
+        html = """<div><h3>
+        <p>第一段文字</p>
+        <p><a href="/photo-info"><img src="/__local/first.jpg" alt="第一张照片"></a></p>
+        <p>两张照片之间的文字</p>
+        <p><img src="/__local/second.jpg" alt="第二张照片"></p>
+        <p><img src="/__local/unregistered.jpg" alt="未登记图片"></p>
+        </h3><h3>普通标题<img src="/__local/icon.jpg" alt="校徽"></h3></div>"""
+
+        md = html_to_markdown(html, base_url=base, image_sources=images, strict_image_sources=True)
+
+        first_image = local_image_url(first)
+        second_image = local_image_url(second)
+        self.assertIn(first_image, md)
+        self.assertIn(second_image, md)
+        self.assertLess(md.index(first_image), md.index(second_image))
+        self.assertIn(f"[![第一张照片]({first_image})](https://www.ustc.edu.cn/photo-info)", md)
+        self.assertIn("第一段文字", md)
+        self.assertIn("两张照片之间的文字", md)
+        self.assertNotIn("未登记图片", md)
+        self.assertIn("### 普通标题校徽", md)
+        self.assertNotIn(local_image_url(icon), md)
+
+    def test_normal_inline_heading_icon_stays_inline_heading_content(self) -> None:
+        image = "https://www.ustc.edu.cn/__local/title-icon.jpg"
+        html = '<h3>普通标题<img src="/__local/title-icon.jpg" alt="标题图标"></h3>'
+        md = html_to_markdown(
+            html,
+            base_url="https://www.ustc.edu.cn/info/1364/2086.htm",
+            image_sources={image_source_hash(image): image},
+            strict_image_sources=True,
+        )
+
+        self.assertNotIn(local_image_url(image), md)
+        self.assertIn("### 普通标题标题图标", md)
+
+    def test_heading_text_survives_when_heading_also_wraps_paragraph_images(self) -> None:
+        image = "https://www.ustc.edu.cn/__local/department-photo.jpg"
+        html = """<h3>院系新闻<p>文字</p>
+        <p><img src="/__local/department-photo.jpg" alt="活动照片"></p></h3>"""
+
+        md = html_to_markdown(
+            html,
+            base_url="https://www.ustc.edu.cn/info/1364/2086.htm",
+            image_sources={image_source_hash(image): image},
+            strict_image_sources=True,
+        )
+
+        self.assertIn("### 院系新闻", md)
+        self.assertIn("文字", md)
+        self.assertIn(f"![活动照片]({local_image_url(image)})", md)
+
     def test_only_verified_vsb_poster_placeholder_pair_is_removed_in_tables(self) -> None:
         base = "https://www.ustc.edu.cn/info/1364/21951.htm"
         sources = [
