@@ -13,11 +13,14 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
+from bs4 import BeautifulSoup
+
 from .archive_paths import archive_file
 from .canonicalize import (
     archive_suffix,
     document_download_error,
     download_media_type,
+    host_matches,
     is_xml_media_type,
     looks_like_asset,
     looks_like_binary,
@@ -36,7 +39,7 @@ from .extract import (
 )
 from .http import Fetcher
 from .models import PageDocument, SourceConfig
-from .routing import source_id_for_url
+from .routing import is_shared_campus_upload_document, source_id_for_url
 from .scoring import (
     MAX_URL_PRIORITY,
     MIN_ARTICLE_LINK_SIGNAL,
@@ -69,6 +72,22 @@ DISCOVERY_CRAWL_INTERVAL_SECONDS = 7 * SECONDARY_CRAWL_INTERVAL_SECONDS
 def _attachment_slots(limit: int) -> int:
     """Reserve a quarter of the budget, leaving at least one request for discovery."""
     return max(1, limit // 4) if limit >= 2 else 0
+
+
+def _strict_shared_upload_candidates(body_html: str, candidates: set[str]) -> set[str]:
+    """Retain shared-host candidates only when the article has a literal safe href."""
+
+    shared = {url for url in candidates if is_shared_campus_upload_document(url)}
+    if not shared:
+        return candidates
+    if not body_html:
+        return candidates.difference(shared)
+    linked = {
+        normalize_url(str(anchor["href"]))
+        for anchor in BeautifulSoup(body_html, "html.parser").find_all("a", href=True)
+        if is_shared_campus_upload_document(str(anchor["href"]))
+    }
+    return candidates.difference(shared) | shared.intersection(linked)
 
 
 def _parse_since(value: str) -> datetime | None:
@@ -382,7 +401,7 @@ class AsyncCrawler:
         queued: dict[str, list[tuple[int, str]]] = {}
         for row in self.store.pending_public_documents(source_ids):
             url, source_id, depth = row["url"], row["source_id"], row["depth"]
-            owner = self._source_for_url(url)
+            owner = self._source_for_document_url(url, source_id)
             if (
                 owner is None
                 or owner.id != source_id
@@ -452,6 +471,34 @@ class AsyncCrawler:
             },
         )
         return candidates.get(owner_id)
+
+    def _source_for_document_url(
+        self, url: str, preferred_source_id: str, *, requested_url: str = ""
+    ) -> SourceConfig | None:
+        """Resolve a linked shared upload under the article's source only."""
+
+        shared_request = bool(requested_url and is_shared_campus_upload_document(requested_url))
+        shared_target = is_shared_campus_upload_document(url)
+        if shared_request and (not shared_target or requested_url != url):
+            return None
+        if shared_target:
+            linked_url = requested_url or url
+            if linked_url != url or not self.store.linked_public_document(
+                linked_url, preferred_source_id
+            ):
+                return None
+            source = self.configured_sources.get(preferred_source_id) or self.sources.get(
+                preferred_source_id
+            )
+            if (
+                source is not None
+                and not source.discovery_only
+                and not host_matches(url, source.blocked_hosts)
+            ):
+                return source
+            return None
+        owner = self._source_for_url(url)
+        return owner
 
     def _before_cutoff(
         self,
@@ -564,11 +611,16 @@ class AsyncCrawler:
         published_at: str = "",
         *,
         fresh_attachment: bool = False,
+        linked_article_document: bool = False,
     ) -> None:
         if source.id == self.recovery_source:
             return
         url = normalize_url(url)
-        source = self._source_for_url(url) if url else None
+        linked_source = source
+        if url and linked_article_document:
+            source = self._source_for_document_url(url, linked_source.id)
+        else:
+            source = self._source_for_url(url) if url else None
         if (
             source is None
             or source.id == self.recovery_source
@@ -704,7 +756,7 @@ class AsyncCrawler:
                 # that did not load one of those catalogs must not invalidate
                 # its persisted handoffs.
                 continue
-            owner = self._source_for_url(row["url"])
+            owner = self._source_for_document_url(row["url"], row["source_id"])
             if owner is None:
                 self.store.mark_filtered(row["url"], "host has no configured source owner")
                 continue
@@ -856,14 +908,24 @@ class AsyncCrawler:
             and response.status == 200
             and (document_asset_url(url) or document_asset_url(response.final_url))
         ):
+            response_source = self._source_for_document_url(
+                response.final_url, source.id, requested_url=url
+            )
+            linked_document = (
+                self.store.linked_public_document(url, source.id)
+                if is_shared_campus_upload_document(url)
+                else self.store.linked_document(url)
+            )
             requested_archive = archive_suffix(url)
             redirected_archive = archive_suffix(response.final_url)
             if (requested_archive or redirected_archive) and (
-                source.discovery_only
-                or not self.store.linked_document(url)
-                or self._source_for_url(response.final_url) != source
+                source.discovery_only or not linked_document or response_source != source
             ):
                 invalid_document = "archive download outside the article's configured source"
+            elif is_shared_campus_upload_document(url) and (
+                not linked_document or response_source != source
+            ):
+                invalid_document = "shared campus upload is not linked from this source article"
             elif requested_archive and redirected_archive not in ("", requested_archive):
                 invalid_document = "archive format changed on redirect"
             else:
@@ -968,7 +1030,10 @@ class AsyncCrawler:
                     document_asset_url(url)
                     and looks_like_binary(response.body)
                     and not response.content_type.startswith("image/")
-                    and self._source_for_url(response.final_url) is not None
+                    and self._source_for_document_url(
+                        response.final_url, source.id, requested_url=url
+                    )
+                    is not None
                 )
             ):
                 asset_result = score_page(
@@ -1143,6 +1208,7 @@ class AsyncCrawler:
         for target, published_at in page.link_dates.items():
             self.store.save_article_hint(target, published_at, url)
         fresh_attachment_links: set[str] = set()
+        linked_article_documents: set[str] = set()
         if article and result.value_score >= self.options.min_value_score and not duplicate_of:
             hint = self.store.article_hint(article.url) or self.store.article_hint(url)
             if hint and not article.published_at:
@@ -1151,6 +1217,7 @@ class AsyncCrawler:
             # bytes are fetched lazily by the publication server or by the
             # explicit archival ``download-images`` command.
             documents = article_document_urls(article, documents, page_html=html)
+            documents = _strict_shared_upload_candidates(article.body_html, documents)
             self.store.save_article_and_enqueue_for_sync(
                 article,
                 run_id=self.sync_run_id if self.sync_run_started else None,
@@ -1168,6 +1235,7 @@ class AsyncCrawler:
                 and not owner.discovery_only
                 and result.access_mode == "public"
             ):
+                linked_article_documents = documents
                 # An old article can gain its first documents on a real refetch.
                 # Keep previous downloads and retry decisions intact.
                 if self.options.incremental:
@@ -1204,13 +1272,17 @@ class AsyncCrawler:
         else:
             follow_targets = []
         for target in follow_targets:
+            target_source = (
+                owner if target in linked_article_documents and owner is not None else source
+            )
             await self._enqueue(
                 target,
-                source,
+                target_source,
                 depth + 1,
                 url,
                 page.link_dates.get(target, ""),
                 fresh_attachment=target in fresh_attachment_links,
+                linked_article_document=target in linked_article_documents,
             )
         self.store.mark_done(url)
 

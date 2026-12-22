@@ -1016,6 +1016,27 @@ class Store:
             is not None
         )
 
+    def linked_public_document(self, url: str, source_id: str) -> bool:
+        """Require a public article owned by this source to link the document."""
+
+        return (
+            self._core.execute(
+                """SELECT 1 FROM article_assets link
+                   JOIN articles article ON article.url=link.article_url
+                   JOIN sources owner ON owner.id=article.source_id
+                   JOIN pages article_page
+                     ON article_page.url=COALESCE(NULLIF(article.source_page_url,''),article.url)
+                   WHERE link.asset_url=? AND article.source_id=?
+                     AND owner.discovery_only=0
+                     AND article_page.status=200
+                     AND article_page.access_mode='public'
+                     AND article_page.blocked_by_robots=0
+                   LIMIT 1""",
+                (url, source_id),
+            ).fetchone()
+            is not None
+        )
+
     def unseen_document_urls(self, urls: set[str]) -> set[str]:
         """Exclude every prior attempt, including blocked pages and legacy HTTP downloads."""
         candidates = {url: url for url in urls}

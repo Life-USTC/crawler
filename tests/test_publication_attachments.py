@@ -122,6 +122,127 @@ def test_office_downloads_and_redirects_reach_the_article_instead_of_feed_parsin
     }
 
 
+def test_linked_shared_upload_is_downloaded_and_published_without_claiming_host_pages(
+    make_store, make_source_config
+):
+    article_url = "https://ess.ustc.edu.cn/info/notice.htm"
+    source = make_source_config(
+        id="unit-ess-ustc-edu-cn",
+        seed_urls=[article_url],
+        allowed_hosts=["ess.ustc.edu.cn"],
+    )
+    store = make_store(source)
+    shared_document = "https://wp.ustc.edu.cn/_upload/article/files/2026/notice.pdf"
+    unsafe_redirect = "https://wp.ustc.edu.cn/_upload/article/files/2026/redirected.pdf"
+    same_source_redirect = "https://wp.ustc.edu.cn/_upload/article/files/2026/same-source.pdf"
+    robots_blocked = "https://wp.ustc.edu.cn/_upload/article/files/2026/robots-blocked.pdf"
+    unrelated_path = "https://wp.ustc.edu.cn/private/other.pdf"
+    unrelated_host = "https://outside.example.test/_upload/article/files/other.pdf"
+    navigation_document = "https://wp.ustc.edu.cn/_upload/article/files/2026/navigation.pdf"
+    fragment_document = "https://wp.ustc.edu.cn/_upload/article/files/2026/fragment.pdf#page=2"
+    query_document = "https://wp.ustc.edu.cn/_upload/article/files/2026/query.pdf?download=1"
+    encoded_document = "https://wp.ustc.edu.cn/_upload/article/files/2026/%252e%252e/encoded.pdf"
+    html = f"""<html><body><article>
+      <h1>Campus notice</h1>
+      <p>This public notice contains enough text to be indexed and synced with its attachment.</p>
+      <p>Its source remains the publishing unit while the static file uses a shared campus host.</p>
+      <a href="{shared_document}">Notice attachment</a>
+      <a href="{unsafe_redirect}">Redirect test</a>
+      <a href="{same_source_redirect}">Same-source redirect test</a>
+      <a href="{robots_blocked}">Robots test</a>
+      <a href="{unrelated_path}">Unrelated path</a>
+      <a href="{unrelated_host}">Unrelated host</a>
+      <a href="{fragment_document}">Fragment attachment</a>
+      <a href="{query_document}">Query attachment</a>
+      <a href="{encoded_document}">Encoded attachment</a>
+    </article><nav><a href="{navigation_document}">Navigation attachment</a></nav></body></html>"""
+    document_bytes = b"%PDF-shared-upload"
+    fetched = []
+
+    async def fake_fetch(url, *, max_bytes=None):
+        fetched.append((url, max_bytes))
+        if url.endswith("sitemap.xml"):
+            return FetchResponse(url, url, 200, "application/xml", {}, b"<urlset/>")
+        if url == article_url:
+            return FetchResponse(url, url, 200, "text/html", {}, html.encode())
+        if url == shared_document:
+            return FetchResponse(url, url, 200, "application/pdf", {}, document_bytes)
+        if url == unsafe_redirect:
+            return FetchResponse(
+                url,
+                "https://outside.example.test/redirected.pdf",
+                200,
+                "application/pdf",
+                {},
+                b"%PDF-must-not-be-accepted",
+            )
+        if url == same_source_redirect:
+            return FetchResponse(
+                url,
+                "https://ess.ustc.edu.cn/files/redirected.pdf",
+                200,
+                "application/pdf",
+                {},
+                b"%PDF-must-not-be-accepted-either",
+            )
+        if url == robots_blocked:
+            return FetchResponse(
+                url,
+                url,
+                0,
+                "",
+                {},
+                b"",
+                error="robots disallowed",
+                blocked_by_robots=True,
+            )
+        raise AssertionError("unexpected target was fetched")
+
+    options = CrawlOptions(db_path=str(store.db_path), data_dir=str(store.data_dir), concurrency=1)
+    with (
+        patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
+        patch("ustc_crawler.crawl.Fetcher.fetch", side_effect=fake_fetch),
+    ):
+        result = run_crawl(options)
+
+    assert result["errors"] == 3, (fetched, result)
+    assert {url for url, _ in fetched} == {
+        article_url,
+        "https://ess.ustc.edu.cn/sitemap.xml",
+        "https://ess.ustc.edu.cn/wp-sitemap.xml",
+        shared_document,
+        unsafe_redirect,
+        same_source_redirect,
+        robots_blocked,
+    }
+    assert all(
+        limit == 32 * 1024 * 1024
+        for url, limit in fetched
+        if url in {shared_document, unsafe_redirect, same_source_redirect, robots_blocked}
+    )
+    assets = store.asset_paths_for_article(article_url)
+    assert set(assets) == {shared_document}
+    assert assets[shared_document][1] == "application/pdf"
+    article = store.sync_article_page(source_ids={source.id})[0]
+    assert all(
+        url in article.body_markdown
+        for url in (
+            shared_document,
+            unsafe_redirect,
+            same_source_redirect,
+            robots_blocked,
+            unrelated_path,
+            unrelated_host,
+            query_document,
+            encoded_document,
+        )
+    )
+    assert fragment_document in article.body_html
+    (published,) = _batch(store, "shared-upload").items
+    assert published.source_id == source.id
+    assert {obj.source_url for obj in published.objects if obj.kind == "asset"} == {shared_document}
+
+
 def _zip_file():
     data = BytesIO()
     with ZipFile(data, "w") as package:
