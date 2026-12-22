@@ -562,8 +562,8 @@ def test_process_does_not_sleep_then_start_after_budget_expired(tmp_path, monkey
 
 def test_large_raster_at_limit_streams_to_one_conditional_upload(tmp_path, monkeypatch):
     # Minimal marker bytes at either end of a sparse file exercise the full scan.
-    assert images.MAX_BYTES == 160 * 1024**2
-    assert images.MAX_RANGE_REQUESTS == 10
+    assert images.MAX_BYTES == 192 * 1024**2
+    assert images.MAX_RANGE_REQUESTS == 12
     path = tmp_path / DIGEST
     with path.open("wb") as f:
         f.write(JPEG[:-2])
@@ -735,6 +735,48 @@ def test_interrupted_large_identity_download_resumes_contiguously_with_if_range(
     assert len(requests) == 3
     assert all(request.headers["Accept-Encoding"] == "identity" for request in requests)
     assert sleeps == [2, 2]
+
+
+@pytest.mark.parametrize(("total", "range_count"), [(181_868_499, 11), (192 * 1024**2, 12)])
+def test_large_image_resumes_in_bounded_ranges(monkeypatch, total, range_count):
+    ranges = []
+    block = bytes(65_536)
+
+    class Blocks(httpx.SyncByteStream):
+        def __init__(self, size):
+            self.size = size
+
+        def __iter__(self):
+            for offset in range(0, self.size, len(block)):
+                yield block[: self.size - offset]
+
+    def handle(request):
+        etag = '"stable"'
+        if "Range" not in request.headers:
+            return httpx.Response(
+                200,
+                headers={"Content-Length": str(total), "Accept-Ranges": "bytes", "ETag": etag},
+                stream=Blocks(0),
+            )
+        assert request.headers["If-Range"] == etag
+        start, end = map(int, request.headers["Range"].removeprefix("bytes=").split("-"))
+        ranges.append((start, end))
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{total}",
+                "Content-Length": str(end - start + 1),
+                "ETag": etag,
+            },
+            stream=Blocks(end - start + 1),
+        )
+
+    sleeps = _mock_download_http(monkeypatch, handle)
+    assert sum(map(len, images.download(URL, "news.example.org"))) == total
+    assert ranges == [
+        (offset, min(total, offset + 16 * 1024**2) - 1) for offset in range(0, total, 16 * 1024**2)
+    ]
+    assert sleeps == [2] * range_count
 
 
 def test_interrupted_range_requests_stop_at_the_configured_bound(tmp_path, monkeypatch):
@@ -985,7 +1027,7 @@ def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypat
 def test_size_retry_is_once_scoped_and_honors_cooldown():
     with closing(sqlite3.connect(":memory:")) as db:
         images.initialize(db)
-        db.execute("UPDATE r2_cursor SET last_row=? WHERE id=3", (128 * 1024**2,))
+        db.execute("UPDATE r2_cursor SET last_row=? WHERE id=3", (160 * 1024**2,))
         host = "news.example.org"
         db.execute("INSERT INTO r2_sources VALUES(?,?,?,?,?)", (DIGEST, URL, host, "2025", 1))
         db.execute(
