@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sys
 import unicodedata
@@ -31,7 +32,12 @@ from ustc_crawler.sync.models import (
     normalize_publication_timestamp,
     revision_hash_for_article,
 )
-from ustc_crawler.sync.outbox import IngestionOutbox, spool_article_objects, wire_manifest
+from ustc_crawler.sync.outbox import (
+    IngestionOutbox,
+    spool_article_objects,
+    spool_publication,
+    wire_manifest,
+)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "ingestion_batch.json"
 
@@ -408,6 +414,76 @@ class IngestionProtocolTests(unittest.TestCase):
             revision_hash_for_article(article, objects=[markdown_manifest]),
             revision_hash_for_article(revised, objects=[revised_manifest]),
         )
+
+    def test_office_viewer_alias_requires_a_spooled_linked_campus_document(self) -> None:
+        target = (
+            "https://yz.ustc.edu.cn/static/upload/article/file/1652409501921/"
+            "59addf5756e94d2cb0512669d7a1111b.doc"
+        )
+        viewer = (
+            "https://view.officeapps.live.com/op/view.aspx?src="
+            "https%3A%2F%2Fyz.ustc.edu.cn%2Fstatic%2Fupload%2Farticle%2Ffile%2F"
+            "1652409501921%2F59addf5756e94d2cb0512669d7a1111b.doc&wdOrigin=BROWSELINK"
+        )
+        article = replace(
+            self._classifier_article(
+                "https://nsti.ustc.edu.cn/2024/1216/c13718a665630/page.htm", "Campus document"
+            ),
+            body_html=(
+                f"<p><a href=\"{viewer}\" sudyfile-attr=\"{{'title':'Application Form.doc'}}\">"
+                "点击下载</a></p>"
+            ),
+            body_text="Download the application form.",
+            body_markdown=f"[Application Form.doc]({viewer})",
+        )
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            content = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 campus document"
+            document = root / f"{hashlib.sha256(content).hexdigest()}.doc"
+            document.write_bytes(content)
+            publication, objects = spool_publication(
+                article,
+                root,
+                asset_paths={target: (document, "application/msword")},
+            )
+            asset = next(item for item in objects if item.kind == "asset")
+            self.assertEqual(publication.raw_metadata["attachmentAliases"], {viewer: asset.sha256})
+            self.assertEqual(asset.filename, "Application Form.doc")
+
+            no_link = replace(article, body_html="<p>No viewer here.</p>")
+            no_link_publication, _ = spool_publication(
+                no_link,
+                root,
+                asset_paths={target: (document, "application/msword")},
+            )
+            self.assertNotIn("attachmentAliases", no_link_publication.raw_metadata or {})
+
+            no_asset_publication, _ = spool_publication(article, root, asset_paths={})
+            self.assertNotIn("attachmentAliases", no_asset_publication.raw_metadata or {})
+
+            malformed = replace(
+                article,
+                body_html=f'<p><a href="{viewer}&extra=unexpected">Application Form.doc</a></p>',
+            )
+            malformed_publication, _ = spool_publication(
+                malformed,
+                root,
+                asset_paths={target: (document, "application/msword")},
+            )
+            self.assertNotIn("attachmentAliases", malformed_publication.raw_metadata or {})
+
+            # Two URLs can normalize to a single target but contain different files.
+            other = root / "other.doc"
+            other.write_bytes(content + b" changed")
+            ambiguous, _ = spool_publication(
+                article,
+                root,
+                asset_paths={
+                    target: (document, "application/msword"),
+                    target.replace("/static/", "//static/"): (other, "application/msword"),
+                },
+            )
+            self.assertNotIn("attachmentAliases", ambiguous.raw_metadata or {})
 
     def test_publication_rejects_unregistered_markdown_image_destination(self) -> None:
         article = ArticleDocument(

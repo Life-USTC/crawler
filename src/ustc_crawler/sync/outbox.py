@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import tempfile
 import uuid
 from collections.abc import Iterable
@@ -12,11 +13,18 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
 
+from bs4 import BeautifulSoup
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ..archive_paths import archive_file, blob_key
-from ..canonicalize import DOCUMENT_HEADER_BYTES, asset_path_for_suffix, looks_like_document_error
+from ..canonicalize import (
+    DOCUMENT_HEADER_BYTES,
+    asset_path_for_suffix,
+    looks_like_document_error,
+    normalize_url,
+    office_viewer_document_url,
+)
 from ..db.engine import Database
 from ..db.models import SyncBatch, SyncBatchItem, SyncOutbox, SyncRun
 from ..db.uow import transaction
@@ -302,6 +310,7 @@ def _spool_snapshot(
             )
         )
     seen_assets: set[str] = set()
+    asset_sha_by_url: dict[str, set[str]] = {}
     for asset_url, value in sorted((asset_paths or {}).items()):
         path, content_type = _media_input(value)
         # Every supplied path is a completed download. A file disappearing
@@ -314,6 +323,7 @@ def _spool_snapshot(
             # Legacy archives may contain HTTP 200 error pages. Other
             # documents on the same article are still valid.
             continue
+        asset_sha_by_url.setdefault(normalize_url(asset_url), set()).add(manifest.sha256)
         if manifest.sha256 in seen_assets:
             aliases[asset_url] = manifest.sha256
         else:
@@ -321,6 +331,16 @@ def _spool_snapshot(
                 raise ValueError(f"publication exceeds limit of {MAX_PUBLICATION_OBJECTS} objects")
             seen_assets.add(manifest.sha256)
             objects.append(manifest)
+    if (
+        asset_sha_by_url
+        and article.body_html
+        and re.search(r"view\.officeapps\.live\.com/op/view\.aspx", article.body_html, re.I)
+    ):
+        for anchor in BeautifulSoup(article.body_html, "html.parser").find_all("a", href=True):
+            viewer_url = str(anchor["href"])
+            target = office_viewer_document_url(viewer_url)
+            if target and len(asset_sha_by_url.get(target, ())) == 1:
+                aliases[normalize_url(viewer_url)] = next(iter(asset_sha_by_url[target]))
     if seen_assets:
         names = attachment_titles(article, objects, aliases)
         sort_orders = vsb_appendix_sort_orders(article, objects, aliases, names)

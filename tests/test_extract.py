@@ -1,10 +1,14 @@
 import unittest
 from datetime import date
 from pathlib import Path
+from urllib.parse import quote, urlencode
+
+from bs4 import BeautifulSoup
 
 from ustc_crawler.crawl import _decode, _xml_links
 from ustc_crawler.extract import (
     ZHCRollingListingItem,
+    article_document_urls,
     extract_page,
     parse_date,
     zhc_rolling_detail_matches,
@@ -17,6 +21,99 @@ SUZHOU_ENGLISH_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_english_ar
 
 
 class ExtractTests(unittest.TestCase):
+    @staticmethod
+    def _office_viewer(
+        target: str, *, viewer: str = "https://view.officeapps.live.com/op/view.aspx"
+    ) -> str:
+        return f"{viewer}?{urlencode({'src': target, 'wdOrigin': 'BROWSELINK'})}"
+
+    def test_office_viewer_exposes_only_supported_campus_documents(self) -> None:
+        article_url = "https://nsti.ustc.edu.cn/2024/1216/c13718a665630/page.htm"
+        targets = (
+            "https://yz.ustc.edu.cn/static/upload/article/file/1652409501921/first.doc",
+            "https://yz.ustc.edu.cn//static/upload/article/ueditor/second.doc",
+        )
+        html = (
+            "<html><head><title>Campus files</title></head><body>"
+            '<div class="arti_title">Campus files</div><div class="wp_articlecontent">'
+            + "".join(
+                f'<p><a href="{self._office_viewer(target)}">Download</a></p>' for target in targets
+            )
+            + "</div></body></html>"
+        )
+        page = extract_page(article_url, html, source_id="supplemental-nsti")
+        self.assertIsNotNone(page.article)
+        hrefs = {
+            node["href"]
+            for node in BeautifulSoup(page.article.body_html, "html.parser").find_all(
+                "a", href=True
+            )
+        }
+        self.assertTrue(all(self._office_viewer(target) in hrefs for target in targets))
+        self.assertTrue(
+            all(self._office_viewer(target) in page.article.body_markdown for target in targets)
+        )
+        candidates = {url for url in page.links if url.lower().endswith(".doc")}
+        selected = article_document_urls(page.article, candidates, page_html=html)
+        self.assertEqual(
+            selected,
+            {
+                "https://yz.ustc.edu.cn/static/upload/article/file/1652409501921/first.doc",
+                "https://yz.ustc.edu.cn/static/upload/article/ueditor/second.doc",
+            },
+        )
+
+    def test_office_viewer_rejects_ambiguous_or_external_targets(self) -> None:
+        target = "https://yz.ustc.edu.cn/static/upload/article/file/1234/document.doc"
+        viewer = self._office_viewer(target)
+        cases = (
+            self._office_viewer("https://example.invalid/static/upload/article/file/a.doc"),
+            self._office_viewer("http://yz.ustc.edu.cn/static/upload/article/file/a.doc"),
+            self._office_viewer("https://user@yz.ustc.edu.cn/static/upload/article/file/a.doc"),
+            self._office_viewer(
+                "https://yz.ustc.edu.cn/static/upload/article/file/a.doc?download=1"
+            ),
+            self._office_viewer("https://yz.ustc.edu.cn/static/upload/article/files/a.pdf"),
+            self._office_viewer(target, viewer="https://office.example.invalid/op/view.aspx"),
+            viewer.replace("https://view.", "https://user@view."),
+            viewer.replace(".com/op/", ".com:443/op/"),
+            viewer + "#fragment",
+            viewer + "&utm_campaign=download",
+            viewer + "&src=" + quote(target, safe=""),
+            viewer + "&extra=unexpected",
+            viewer.replace("wdOrigin=BROWSELINK", "wdOrigin=OTHER"),
+            self._office_viewer(quote(target, safe="")),
+        )
+        article_url = "https://nsti.ustc.edu.cn/2024/1216/c13718a665630/page.htm"
+        for wrapper in cases:
+            with self.subTest(wrapper=wrapper[:80]):
+                html = (
+                    '<html><body><div class="arti_title">Campus files</div>'
+                    f'<div class="wp_articlecontent"><a href="{wrapper}">Download</a></div></body></html>'
+                )
+                page = extract_page(article_url, html, source_id="supplemental-nsti")
+                candidates = {url for url in page.links if url.lower().endswith(".doc")}
+                self.assertEqual(
+                    article_document_urls(page.article, candidates, page_html=html), set()
+                )
+
+    def test_office_viewer_outside_article_body_is_not_an_attachment(self) -> None:
+        target = "https://yz.ustc.edu.cn/static/upload/article/file/1234/document.doc"
+        wrapper = self._office_viewer(target)
+        html = (
+            '<html><body><div class="arti_title">Campus files</div>'
+            '<div class="wp_articlecontent">正文内容</div>'
+            f'<nav><a href="{wrapper}">Download</a></nav></body></html>'
+        )
+        page = extract_page(
+            "https://nsti.ustc.edu.cn/2024/1216/c13718a665630/page.htm",
+            html,
+            source_id="supplemental-nsti",
+        )
+        candidates = {url for url in page.links if url.lower().endswith(".doc")}
+        self.assertIn(target, candidates)
+        self.assertEqual(article_document_urls(page.article, candidates, page_html=html), set())
+
     def test_zhc_rolling_listing_items_only_use_the_exact_visible_notice_row(self) -> None:
         host = "https://zhc.ustc.edu.cn"
         listing = host + "/xxgg_23177/list.htm"

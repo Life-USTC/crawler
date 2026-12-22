@@ -146,6 +146,48 @@ def host_matches(url: str, allowed_hosts: list[str] | set[str]) -> bool:
     return False
 
 
+def office_viewer_document_url(url: str) -> str:
+    """Unwrap the exact Office web viewer form used for campus DOC files."""
+    # Inspect the original link before normalizing away credentials, ports,
+    # tracking parameters or fragments.
+    if not url[:64].lower().startswith("https://view.officeapps.live.com/op/view.aspx?"):
+        return ""
+    try:
+        viewer = urlsplit(url)
+        if (
+            viewer.scheme.lower() != "https"
+            or viewer.netloc.lower() != "view.officeapps.live.com"
+            or viewer.path != "/op/view.aspx"
+            or "#" in url
+        ):
+            return ""
+        query = parse_qsl(
+            viewer.query, keep_blank_values=True, strict_parsing=True, max_num_fields=2
+        )
+        if len(query) != 2 or {key for key, _ in query} != {"src", "wdOrigin"}:
+            return ""
+        values = dict(query)
+        if values["wdOrigin"] != "BROWSELINK" or any(
+            ch.isspace() or ch in "?#" for ch in values["src"]
+        ):
+            return ""
+        target = urlsplit(values["src"])
+        if (
+            target.scheme.lower() != "https"
+            or target.netloc.lower() != "yz.ustc.edu.cn"
+            or not re.fullmatch(
+                r"/{1,2}static/upload/article/(?:file|ueditor)/[A-Za-z0-9._/-]+\.doc",
+                target.path,
+                re.IGNORECASE,
+            )
+            or any(part in {"", ".", ".."} for part in target.path.lstrip("/").split("/"))
+        ):
+            return ""
+    except (ValueError, UnicodeError):
+        return ""
+    return urlunsplit(("https", "yz.ustc.edu.cn", "/" + target.path.lstrip("/"), "", ""))
+
+
 def looks_like_uploaded_html_attachment(url: str) -> bool:
     """Identify static HTML attachments emitted by the USTC CMS.
 
