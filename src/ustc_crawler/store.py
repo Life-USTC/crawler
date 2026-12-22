@@ -7,7 +7,7 @@ import mimetypes
 import os
 import tempfile
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from functools import cache
 from itertools import batched
@@ -46,7 +46,12 @@ from .db.models import (
     Source,
     SyncRun,
 )
-from .markdown import html_to_markdown, image_source_hash, image_source_urls
+from .markdown import (
+    html_to_markdown,
+    image_source_hash,
+    image_source_urls,
+    vsb_undefined_image_urls,
+)
 from .models import (
     ArticleDocument,
     ImageRef,
@@ -223,6 +228,16 @@ def _bundle_image_refs(data_dir: str | Path, article_url: str) -> list[ImageRef]
     ]
 
 
+def _clear_vsb_placeholder_labels(image: ImageRef, placeholder_urls: set[str]) -> ImageRef:
+    if (
+        image.url not in placeholder_urls
+        or image.alt.strip() != "undefined"
+        or image.title.strip() != "undefined"
+    ):
+        return image
+    return replace(image, alt="", title="")
+
+
 def _article_image_refs(
     data_dir: str | Path,
     article_url: str,
@@ -231,28 +246,50 @@ def _article_image_refs(
     publication_images_json: str | None,
 ) -> list[ImageRef]:
     """Preserve registered previews even when they came from outside the body HTML."""
+    placeholder_urls = vsb_undefined_image_urls(body_html, source_page_url or article_url)
     if publication_images_json is not None:
         return [
-            ImageRef(article_url=article_url, **record)
+            _clear_vsb_placeholder_labels(
+                ImageRef(article_url=article_url, **record), placeholder_urls
+            )
             for record in json.loads(publication_images_json)
         ]
     return _body_image_refs(
-        article_url, body_html, source_page_url, _bundle_image_refs(data_dir, article_url) or []
+        article_url,
+        body_html,
+        source_page_url,
+        _bundle_image_refs(data_dir, article_url) or [],
+        placeholder_urls=placeholder_urls,
     )
 
 
 def _body_image_refs(
-    article_url: str, body_html: str, source_page_url: str, metadata: list[ImageRef]
+    article_url: str,
+    body_html: str,
+    source_page_url: str,
+    metadata: list[ImageRef],
+    *,
+    placeholder_urls: set[str] | None = None,
 ) -> list[ImageRef]:
     """Legacy reads and explicit Markdown repairs use the normalized body as authority."""
     by_url = {}
     for image in metadata:
         # Match build_publication's first occurrence rule for captions.
         by_url.setdefault(image.url, image)
-    return [
-        by_url.get(url) or ImageRef(url=url, article_url=article_url)
-        for url in image_source_urls(body_html, base_url=source_page_url or article_url)
-    ]
+    base_url = source_page_url or article_url
+    placeholder_urls = (
+        placeholder_urls
+        if placeholder_urls is not None
+        else vsb_undefined_image_urls(body_html, base_url)
+    )
+    result = []
+    for url in image_source_urls(body_html, base_url=base_url):
+        image = by_url.get(url)
+        if image is None:
+            result.append(ImageRef(url=url, article_url=article_url))
+            continue
+        result.append(_clear_vsb_placeholder_labels(image, placeholder_urls))
+    return result
 
 
 def utc_now() -> str:

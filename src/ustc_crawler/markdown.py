@@ -140,6 +140,57 @@ def local_image_url(url: str) -> str:
     return f"{IMAGE_PROXY_PREFIX}{image_source_hash(url)}"
 
 
+def _is_vsb_local_image_path(raw: str) -> bool:
+    try:
+        parsed = urlsplit(raw.strip())
+    except ValueError:
+        return False
+    return (
+        not parsed.scheme
+        and not parsed.netloc
+        and parsed.path.lower().startswith("/__local/")
+        and parsed.path.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"))
+    )
+
+
+def is_vsb_undefined_image(image: Tag) -> bool:
+    """Match the VSB poster images whose paired labels are JS placeholders."""
+
+    if (
+        image.name != "img"
+        or str(image.get("alt") or "").strip() != "undefined"
+        or str(image.get("title") or "").strip() != "undefined"
+        or image.get("vsbhref") != "vurl"
+    ):
+        return False
+
+    try:
+        video = urlsplit(str(image.get("vurl") or "").strip())
+    except ValueError:
+        return False
+    return (
+        _is_vsb_local_image_path(str(image.get("src") or ""))
+        and _is_vsb_local_image_path(str(image.get("orisrc") or ""))
+        and not video.scheme
+        and not video.netloc
+        and video.path.lower().startswith("/_vsl/")
+    )
+
+
+def vsb_undefined_image_urls(html: str, base_url: str) -> set[str]:
+    """Return URLs for VSB images carrying the paired placeholder labels."""
+
+    if "undefined" not in html:
+        return set()
+    soup = BeautifulSoup(html, "html.parser")
+    return {
+        url
+        for image in soup.find_all("img")
+        if is_vsb_undefined_image(image)
+        and (url := normalize_url(str(image.get("src") or ""), base_url))
+    }
+
+
 class _ArticleConverter(MarkdownConverter):
     def __init__(self, *, table_paragraphs: set[int], **options):
         super().__init__(**options)
@@ -2062,6 +2113,11 @@ def _prepare_soup(
     strip_selectors: tuple[str, ...],
 ) -> BeautifulSoup:
     soup = BeautifulSoup(_restore_escaped_tags(html), "html.parser")
+    if "undefined" in html:
+        for image in soup.find_all("img"):
+            if is_vsb_undefined_image(image):
+                image.attrs.pop("alt", None)
+                image.attrs.pop("title", None)
     if re.search(r"(?i)(?:_fcksavedurl|oldsrc)\s*=", html):
         _strip_broken_wcm_document_fields(soup, base_url)
         _restore_wcm_download_icons(soup, base_url)
