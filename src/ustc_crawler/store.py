@@ -70,6 +70,8 @@ from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_lis
 from .sync.models import MAX_OBJECT_SIZE, TombstonePublication
 from .sync.outbox import IngestionOutbox
 
+_HTTP_LISTING_TWIN_NOTE = "incremental skip: verified HTTP/HTTPS listing twin -> "
+
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
@@ -852,6 +854,51 @@ class Store:
                 ORDER BY priority DESC, depth=0 DESC, fetched_at, depth, discovered_at{limit_sql}""",
             params,
         ).fetchall()
+
+    def verified_http_listing_twins(self, pending_urls: Iterable[str]) -> set[str]:
+        """Return pending HTTP rows with a verified, identical HTTPS listing twin.
+
+        Matching is deliberately byte-for-byte after the scheme: both captures
+        must be successful public current listings for the same source, with
+        matching crawl context and a non-empty identical body digest.
+        """
+        candidates = sorted({url for url in pending_urls if url.startswith("http://")})
+        duplicates: set[str] = set()
+        for urls in batched(candidates, 500):
+            marks = ",".join("?" for _ in urls)
+            rows = self._core.execute(
+                f"""SELECT p.url
+                    FROM pages p
+                    JOIN pages q ON q.url='https:' || substr(p.url, 6)
+                      AND q.source_id=p.source_id
+                    JOIN frontier pf ON pf.url=p.url AND pf.source_id=p.source_id
+                    JOIN frontier qf ON qf.url=q.url AND qf.source_id=q.source_id
+                    WHERE p.url IN ({marks})
+                      AND pf.status='pending' AND qf.status='pending'
+                      AND (COALESCE(pf.last_error,'')=''
+                        OR pf.last_error LIKE ?)
+                      AND COALESCE(qf.last_error,'')=''
+                      AND pf.depth=qf.depth AND p.depth=q.depth AND p.depth<=3
+                      AND p.status=200 AND q.status=200
+                      AND p.access_mode='public' AND q.access_mode='public'
+                      AND NOT p.blocked_by_robots AND NOT q.blocked_by_robots
+                      AND p.page_kind IN ('news_listing','feed')
+                      AND q.page_kind IN ('news_listing','feed')
+                      AND COALESCE(p.discovered_from,'')=COALESCE(q.discovered_from,'')
+                      AND p.sha256 IS NOT NULL AND p.sha256!='' AND p.sha256=q.sha256""",
+                [*urls, f"{_HTTP_LISTING_TWIN_NOTE}%"],
+            )
+            duplicates.update(row["url"] for row in rows if not is_archive_listing(row["url"]))
+        return duplicates
+
+    def defer_verified_http_listing_twin(self, url: str, https_url: str) -> None:
+        """Keep a verified protocol alias for recovery without spending a request."""
+        self._core.execute(
+            """UPDATE frontier SET status='filtered',last_error=?
+               WHERE url=? AND status='pending'""",
+            (_HTTP_LISTING_TWIN_NOTE + https_url, url),
+        )
+        self._core.commit()
 
     def mark_filtered(self, url: str, reason: str, *, processing: bool = False) -> None:
         self._core.execute(

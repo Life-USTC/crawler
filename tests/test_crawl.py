@@ -207,6 +207,184 @@ class IncrementalResetTests(unittest.TestCase):
         self.assertEqual(statuses[urls["stale_seed"][0]], "error")
 
 
+class VerifiedProtocolListingTwinTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = SourceConfig(
+            id="news",
+            name="测试新闻",
+            organization_level="university",
+            seed_urls=["https://news.example.test/"],
+            allowed_hosts=["news.example.test"],
+        )
+        self.crawler = AsyncCrawler(
+            CrawlOptions(
+                db_path=str(self.root / "crawler.sqlite"),
+                data_dir=str(self.root / "data"),
+                incremental=True,
+                news_first=True,
+            )
+        )
+        self.crawler.store.add_source(self.source)
+        self.crawler.sources = {"news": self.source}
+        self.crawler.configured_sources = {"news": self.source}
+
+    async def asyncTearDown(self) -> None:
+        await self.crawler.close()
+
+    def _capture_listing(
+        self,
+        url: str,
+        *,
+        body: str = "<html><body>当前栏目</body></html>",
+        page_kind: str = "news_listing",
+        access_mode: str = "public",
+        blocked: bool = False,
+        depth: int = 2,
+        parent: str = "https://news.example.test/channel.htm",
+        source_id: str = "news",
+    ) -> None:
+        self.crawler.store.enqueue(url, source_id, depth, parent, 500)
+        self.crawler.store.save_page(
+            PageDocument(
+                requested_url=url,
+                final_url=url,
+                status=200,
+                content_type="text/html",
+                fetched_at="2026-12-22T12:00:00+08:00",
+                title="当前栏目",
+                canonical_url=url,
+                html=body,
+                links=[],
+                images=[],
+                blocked_by_robots=blocked,
+                page_kind=page_kind,
+                access_mode=access_mode,
+            ),
+            source_id,
+            depth,
+            parent,
+        )
+        self.crawler.store.mark_done(url)
+
+    async def test_verified_twin_queues_https_once_and_keeps_http_for_recovery(self) -> None:
+        http_url = "http://news.example.test/list1.htm?type=current"
+        https_url = "https://news.example.test/list1.htm?type=current"
+        middle_url = "https://news.example.test/middle.htm"
+        self._capture_listing(http_url)
+        self._capture_listing(https_url)
+        self._capture_listing(middle_url, body="<html><body>另一个栏目</body></html>")
+        store_core(self.crawler.store).executemany(
+            "UPDATE frontier SET fetched_at=? WHERE url=?",
+            [
+                ("2020-01-01T00:00:00Z", http_url),
+                ("2021-01-01T00:00:00Z", middle_url),
+                ("2022-01-01T00:00:00Z", https_url),
+            ],
+        )
+        store_core(self.crawler.store).commit()
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+
+        await self.crawler._seed_queue()
+
+        queued = [self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())]
+        self.assertEqual(queued, [https_url, middle_url])
+        rows = {
+            row["url"]: (row["status"], row["last_error"])
+            for row in store_core(self.crawler.store).execute(
+                "SELECT url,status,last_error FROM frontier WHERE url IN (?,?)",
+                (http_url, https_url),
+            )
+        }
+        self.assertEqual(rows[http_url][0], "filtered")
+        self.assertIn("verified HTTP/HTTPS listing twin", rows[http_url][1])
+        self.assertEqual(rows[https_url], ("pending", ""))
+
+        self.crawler.store.mark_done(https_url)
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+        await self.crawler._seed_queue()
+        refreshed = {self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())}
+        self.assertEqual(refreshed, {https_url, middle_url})
+
+        self.crawler.store.mark_done(https_url, "HTTP 503")
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+        await self.crawler._seed_queue()
+        retried = {self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())}
+        self.assertEqual(retried, {http_url, https_url, middle_url})
+
+    async def test_changed_or_missing_digest_does_not_coalesce(self) -> None:
+        changed_http = "http://news.example.test/changed.htm"
+        changed_https = "https://news.example.test/changed.htm"
+        missing_http = "http://news.example.test/missing.htm"
+        missing_https = "https://news.example.test/missing.htm"
+        self._capture_listing(changed_http, body="<p>old version</p>")
+        self._capture_listing(changed_https, body="<p>new version</p>")
+        self._capture_listing(missing_http)
+        self._capture_listing(missing_https)
+        store_core(self.crawler.store).execute(
+            "UPDATE pages SET sha256='' WHERE url=?", (missing_http,)
+        )
+        store_core(self.crawler.store).commit()
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+
+        duplicates = self.crawler.store.verified_http_listing_twins(
+            [changed_http, changed_https, missing_http, missing_https]
+        )
+
+        self.assertEqual(duplicates, set())
+
+    async def test_nonpublic_blocked_archival_or_different_context_is_not_coalesced(self) -> None:
+        pairs = [
+            ("private", {"access_mode": "restricted"}),
+            ("blocked", {"blocked": True}),
+            ("archive", {"url": "http://news.example.test/archive/list2.htm"}),
+            ("not-listing", {"page_kind": "page"}),
+        ]
+        http_urls = []
+        for label, options in pairs:
+            http_url = options.pop("url", f"http://news.example.test/{label}.htm")
+            https_url = "https:" + http_url[5:]
+            self._capture_listing(http_url, **options)
+            self._capture_listing(https_url, **options)
+            http_urls.append(http_url)
+
+        context_http = "http://news.example.test/context.htm"
+        context_https = "https://news.example.test/context.htm"
+        self._capture_listing(context_http, parent="https://news.example.test/other.htm")
+        self._capture_listing(context_https)
+        http_urls.append(context_http)
+
+        query_http = "http://news.example.test/query.htm?channel=a"
+        self._capture_listing(query_http)
+        self._capture_listing("https://news.example.test/query.htm?channel=b")
+        http_urls.append(query_http)
+
+        page_one_http = "http://news.example.test/list.htm"
+        self._capture_listing(page_one_http)
+        self._capture_listing("https://news.example.test/list1.htm")
+        http_urls.append(page_one_http)
+
+        other_source = SourceConfig(
+            id="other",
+            name="另一个来源",
+            organization_level="university",
+            seed_urls=["https://news.example.test/"],
+            allowed_hosts=["news.example.test"],
+        )
+        self.crawler.store.add_source(other_source)
+        source_http = "http://news.example.test/source.htm"
+        self._capture_listing(source_http)
+        self._capture_listing("https://news.example.test/source.htm", source_id="other")
+        http_urls.append(source_http)
+        self.crawler.store.reset_seeds_and_listings({"news": set(), "other": set()})
+
+        duplicates = self.crawler.store.verified_http_listing_twins(http_urls)
+
+        self.assertEqual(duplicates, set())
+
+
 class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.temp_dir = TemporaryDirectory()
