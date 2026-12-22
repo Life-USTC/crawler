@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -30,6 +30,13 @@ _CONTEXT_INSTRUCTION = re.compile(
 )
 _GROUP = re.compile(r"[0-9]{3,4}(?: *[（(][0-9]{1,2}[）)])?")
 _RAR_CAPTION = re.compile(r"/userfiles/files/([^/\\]{1,60})\.(rar)", re.I)
+_CODED_CAPTION = re.compile(r"[a-f\d_-]{16,}|[a-z]?\d[\d_()（） -]*|(?:fujian|wechatimg)\d+", re.I)
+_CAPTION_INSTRUCTION = re.compile(
+    r"^(?:请|点击|立即|下载|查看|详见|附件|文件|click\b|download\b|"
+    r"(?:模板|材料|template|document|file)$)",
+    re.I,
+)
+_TEMPLATE_CAPTION = re.compile(r"(?:\(模板\)|（模板）)$")
 _FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"}, {".zip"}, {".rar"})
 
 
@@ -130,10 +137,7 @@ def _list_item(link: Tag) -> Tag | None:
     return li
 
 
-def _safe_link_name(link: Tag, suffix: str) -> str | None:
-    if link.find("a"):
-        return None
-    label = " ".join(link.get_text(" ", strip=True).split())
+def _safe_filename(label: str, suffix: str) -> str | None:
     extension = Path(label).suffix
     if extension:
         if extension.lower() != suffix.lower():
@@ -150,6 +154,50 @@ def _safe_link_name(link: Tag, suffix: str) -> str | None:
     ):
         return None
     return stem + suffix
+
+
+def _safe_link_name(link: Tag, suffix: str) -> str | None:
+    if link.find("a"):
+        return None
+    label = " ".join(link.get_text(" ", strip=True).split())
+    return _safe_filename(label, suffix)
+
+
+def _exact_caption_filename(link: Tag, url: str, suffix: str) -> str | None:
+    suffix_key = suffix.lower()
+    if (
+        not any(suffix_key in family for family in _FAMILIES)
+        or link.find_parent(("a", "dd", "dl", "dt", "li", "ol", "table", "td", "th", "tr", "ul"))
+        or link.find(("a", "img", "script", "style"))
+        or link.has_attr("hidden")
+        or link.get("aria-hidden") == "true"
+        or Path(urlsplit(url).path).suffix.lower() != suffix_key
+    ):
+        return None
+    # Adjacent editor spans carry formatting. Keep the author's actual
+    # spaces instead of introducing separators between those inline spans.
+    label = link.get_text().strip()
+    extension = Path(label).suffix
+    if not extension:
+        template = _TEMPLATE_CAPTION.search(label)
+        if (
+            suffix_key not in {".doc", ".docx"}
+            or template is None
+            or not any(c.isalpha() for c in label[: template.start()])
+        ):
+            return None
+    if link.has_attr("title") and link["title"] != label:
+        return None
+    if link.has_attr("sudyfile-attr"):
+        match = _TITLE.fullmatch(str(link["sudyfile-attr"]).strip())
+        if not match or label != f"{match[1]}.{match[2]}":
+            return None
+    # Reject generated upload IDs even when a CMS copied them into the caption.
+    # A space before the extension is padding, unlike spaces within the title.
+    stem = label.removesuffix(extension).rstrip(" ")
+    if _CODED_CAPTION.fullmatch(stem) or _CAPTION_INSTRUCTION.match(stem):
+        return None
+    return _safe_filename(stem + extension, suffix)
 
 
 def _contextual_filename(link: Tag, suffix: str) -> str | None:
@@ -360,13 +408,7 @@ def attachment_titles(
     appendices = article.raw_metadata.get(VSB_APPENDIX_TITLES)
     if not isinstance(appendices, dict):
         appendices = {}
-    if (
-        not appendices
-        and "sudyfile-attr" not in article.body_html
-        and "/userfiles/files/" not in article.body_html
-        and not re.search(r"<(?:dl|li)\b", article.body_html, re.I)
-        and not re.search(r"<table\b", article.body_html, re.I)
-    ):
+    if not appendices and not re.search(r"<a\b", article.body_html, re.I):
         return {}
     by_url: dict[str, set[str]] = defaultdict(set)
     appendix_urls: set[str] = set()
@@ -390,6 +432,7 @@ def attachment_titles(
     # Competing file titles or descriptive labels on another link to these
     # same bytes take precedence over the editor's fallback.
     choices: dict[str, set[str | None]] = defaultdict(set)
+    captions: dict[str, set[str | None]] = defaultdict(set)
     contextual_digests: set[str] = set()
     version_names_by_table: dict[int, dict[int, str]] = {}
     soup = BeautifulSoup(article.body_html, "html.parser")
@@ -402,14 +445,15 @@ def attachment_titles(
         if not url or not owners or len(owners) != 1:
             continue
         digest = next(iter(owners))
-        if digest not in suffixes:
+        suffix = suffixes.get(digest)
+        if suffix is None:
             continue
         if (
             link.get("title")
             or link.has_attr("sudyfile-attr")
             or link.get_text(strip=True).startswith("/userfiles/files/")
         ):
-            choices[digest].add(_filename(link, article.title, suffixes[digest]))
+            name = _filename(link, article.title, suffix)
         else:
             versioned = None
             if table := link.find_parent("table"):
@@ -419,12 +463,14 @@ def attachment_titles(
                         table, base, by_url, suffixes
                     )
                 versioned = version_names_by_table[table_id].get(id(link))
-            contextual = versioned or _contextual_filename(link, suffixes[digest])
-            if contextual:
-                choices[digest].add(contextual)
+            name = versioned or _contextual_filename(link, suffix)
+            if name:
                 contextual_digests.add(digest)
-            elif (label := link.get_text(strip=True)) and not _GENERIC.fullmatch(label):
-                choices[digest].add(None)
+            elif not (label := link.get_text(strip=True)) or _GENERIC.fullmatch(label):
+                continue
+        choices[digest].add(name)
+        if not name and not appendices:
+            captions[digest].add(_exact_caption_filename(link, url, suffix))
 
     for url, labels in appendices.items():
         if url not in appendix_urls or not isinstance(labels, list) or len(by_url[url]) != 1:
@@ -450,7 +496,29 @@ def attachment_titles(
         contextual = digests & contextual_digests
         if len(digests) > 1 and contextual:
             duplicate_contexts.update(contextual)
-    return {digest: name for digest, name in resolved.items() if digest not in duplicate_contexts}
+    resolved = {
+        digest: name for digest, name in resolved.items() if digest not in duplicate_contexts
+    }
+
+    # A body caption is a fallback only. Keep existing title decisions and
+    # require agreement on every descriptive link to these bytes.
+    reserved = {name.casefold() for name in resolved.values()} | {
+        obj.filename.casefold()
+        for obj in objects
+        if obj.kind == "asset" and obj.filename and obj.sha256 not in suffixes
+    }
+    final_captions = {
+        digest: name
+        for digest, names in captions.items()
+        if choices[digest] == {None} and len(names) == 1 and (name := next(iter(names)))
+    }
+    caption_counts = Counter(name.casefold() for name in final_captions.values())
+    resolved.update(
+        (digest, name)
+        for digest, name in final_captions.items()
+        if name.casefold() not in reserved and caption_counts[name.casefold()] == 1
+    )
+    return resolved
 
 
 def vsb_appendix_sort_orders(

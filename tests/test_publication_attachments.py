@@ -1955,6 +1955,8 @@ def test_context_titles_reject_instruction_text_when_dt_has_only_linked_version(
     [
         '<ul><li>交流院校</li><li><a href="/files/guide.pdf">指南.pdf</a></li></ul>',
         '<div><dt>课程培养方案</dt><dd><a href="/files/guide.pdf">指南.pdf</a></dd></div>',
+        '<div><dt><a href="/files/guide.pdf">课程培养方案.pdf</a></dt></div>',
+        '<div><td><a href="/files/guide.pdf">课程培养方案.pdf</a></td></div>',
         '<dl><dt><a href="/files/title.pdf">课程培养方案</a></dt><dd><a href="/files/guide.pdf">指南.pdf</a></dd></dl>',
         '<dl><dt>课程培养方案</dt><dd><a href="/files/guide.pdf">下载</a><a href="/files/other.pdf">下载</a></dd></dl>',
         '<dl><dt>课程培养方案</dt><dd><a href="/files/guide.pdf">同名指南.pdf</a><a href="/files/other.pdf">同名指南.pdf</a></dd></dl>',
@@ -2287,6 +2289,144 @@ def test_rar_upload_caption_can_name_only_the_verified_archive(tmp_path, label, 
     )
     [archive] = [x for x in files if x.kind == "asset"]
     assert archive.filename == (expected or path.name)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "caption", "editor_title", "expected"),
+    [
+        (".rar", "MBA学位申请提交材料(模板).rar", "MBA学位申请提交材料(模板).rar", True),
+        (".rar", "MBA学位申请提交材料(模板).rar", None, True),
+        (".doc", "2020年硕士研究生招生考试复习大纲（模板）", None, True),
+        (".rar", "申请表.RAR", None, True),
+        (".pdf", "中国科学技术大学超级计算中心收费标准（试行）-2022-07-15.pdf", None, True),
+        (".zip", "培训资料.zip", None, True),
+        (".xls", "复试人员名单.xls", None, True),
+        (".ppt", "实验室介绍.ppt", None, True),
+        (".doc", "三一海外宣传资料 .doc", None, True),
+        (".doc", "p20141015_42131321.doc", None, False),
+        (".doc", "d20140326_132322222.doc", None, False),
+        (".doc", "fujian12.doc", None, False),
+        (".pdf", "WechatIMG33.pdf", None, False),
+        (".pdf", "2025年报.doc", None, False),
+        (".rar", "提交申请材料.rar", "另一个标题.rar", False),
+        (".rar", "提交申请材料.rar", "../提交申请材料.rar", False),
+        (".rar", "提交申请材料.zip", None, False),
+        (".rar", "提交申请材料", None, False),
+        (".rar", "点击下载.rar", None, False),
+        (".rar", "Click here.rar", None, False),
+        (".rar", "模板.rar", None, False),
+        (".rar", "模板 .rar", None, False),
+        (".rar", "目录/申请表.rar", None, False),
+        (".rar", "申请表.exe.rar", None, False),
+        (".rar", "申请表\u202e.rar", None, False),
+        (".doc", "复习大纲", None, False),
+        (".doc", "2020（模板）", None, False),
+        (".doc", "复习大纲（模板）.docx", None, False),
+    ],
+)
+def test_verified_caption_names_survive_without_markdown(
+    tmp_path, suffix, caption, editor_title, expected
+):
+    url = ROOT + f"files/7f727818-fd75-42d5-9023-082e4291e79b{suffix}"
+    editor = f""" sudyfile-attr="{{'title':'{escape(editor_title)}'}}" """ if editor_title else ""
+    anchor = f'<a href="{url}"{editor}>{escape(caption)}</a>'
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", anchor + "</article>"), "text/html", "news"
+    ).article
+    office = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1document"
+    payload, mime = {
+        ".rar": (_rar4(), "application/vnd.rar"),
+        ".zip": (_zip_file(), "application/zip"),
+        ".pdf": (b"%PDF-report", "application/pdf"),
+        ".doc": (office, "application/msword"),
+        ".xls": (office, "application/vnd.ms-excel"),
+        ".ppt": (office, "application/vnd.ms-powerpoint"),
+    }[suffix]
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / (digest + suffix)
+    path.write_bytes(payload)
+    article.body_markdown = ""
+
+    publication, local = spool_publication(article, tmp_path, asset_paths={url: (path, mime)})
+    [item] = [obj for obj in publication.objects if obj.kind == "asset"]
+    [archived] = [obj for obj in local if obj.kind == "asset"]
+    filename = Path(caption).stem.rstrip() + suffix
+    assert item.filename == (filename if expected else path.name)
+    assert (item.source_url, item.sha256, item.size, item.content_type) == (
+        url,
+        digest,
+        len(payload),
+        mime,
+    )
+    assert archived.local_path == str(path)
+    assert not any(obj.kind == "body_markdown" for obj in publication.objects)
+
+
+@pytest.mark.parametrize(
+    ("case", "keeps_caption"),
+    [
+        ("same-bytes-agree", True),
+        ("split-editor-spans", True),
+        ("authored-span-space", True),
+        ("same-bytes-conflict", False),
+        ("same-bytes-conflicting-metadata", False),
+        ("duplicate-basename", False),
+        ("existing-basename", False),
+        ("normalized-url-collision", False),
+        ("mismatched-source-extension", False),
+        ("nested-anchor", False),
+        ("uncorroborated-title", False),
+    ],
+)
+def test_exact_caption_respects_attachment_identity_and_other_names(tmp_path, case, keeps_caption):
+    url = ROOT + ("files/first.zip" if case == "mismatched-source-extension" else "files/first.rar")
+    alias = (
+        url + "?utm_source=example"
+        if case == "normalized-url-collision"
+        else ROOT + "files/second.rar"
+    )
+    caption = "正式申请资料.rar"
+    payload = _rar4()
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / (digest + ".rar")
+    path.write_bytes(payload)
+    mime = "application/vnd.rar"
+    paths = {url: (path, mime)}
+    first = f'<a href="{url}">{caption}</a>'
+    second = ""
+    if case.startswith("same-bytes"):
+        paths[alias] = (path, mime)
+        label = "另一名称.rar" if case == "same-bytes-conflict" else caption
+        attributes = ' title="另一名称.rar"' if case == "same-bytes-conflicting-metadata" else ""
+        second = f'<a href="{alias}"{attributes}>{label}</a>'
+    elif case in {"duplicate-basename", "existing-basename", "normalized-url-collision"}:
+        data = _rar4(files=2)
+        distinct = tmp_path / (
+            caption if case == "existing-basename" else hashlib.sha256(data).hexdigest() + ".rar"
+        )
+        distinct.write_bytes(data)
+        paths[alias] = (distinct, mime)
+        second = f'<a href="{alias}">{caption}</a>'
+    elif case in {"split-editor-spans", "authored-span-space"}:
+        lead = "正式 " if case == "authored-span-space" else "正式"
+        caption = lead + "申请资料.rar"
+        first = f'<a href="{url}"><span>{lead}</span><span>申请资料</span><span>.rar</span></a>'
+    elif case == "nested-anchor":
+        first = f'<a href="{url}">{caption}<a href="{alias}">附件</a></a>'
+    elif case == "uncorroborated-title":
+        first = f'<a href="{url}" title="另一名称.rar">{caption}</a>'
+    article = extract_page(
+        URL,
+        _html(urls=[]).replace("</article>", first + second + "</article>"),
+        "text/html",
+        "news",
+    ).article
+
+    publication, _ = spool_publication(article, tmp_path, asset_paths=paths)
+    objects = {obj.sha256: obj for obj in publication.objects if obj.kind == "asset"}
+    assert objects[digest].filename == (caption if keeps_caption else path.name)
+    if case in {"duplicate-basename", "existing-basename", "normalized-url-collision"}:
+        assert objects[hashlib.sha256(data).hexdigest()].filename == distinct.name
 
 
 def test_webplus_fallback_ignores_ambiguous_unsafe_or_unrelated_names(tmp_path):
