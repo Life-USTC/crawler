@@ -70,6 +70,9 @@ from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_lis
 from .sync.models import MAX_OBJECT_SIZE, TombstonePublication
 from .sync.outbox import IngestionOutbox
 
+_HTTP_LISTING_TWIN_NOTE = "incremental skip: verified HTTP/HTTPS listing twin -> "
+_HTTP_LISTING_TWIN_RECHECK_SECONDS = 7 * 24 * 60 * 60
+
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
@@ -853,6 +856,59 @@ class Store:
             params,
         ).fetchall()
 
+    def verified_http_listing_twins(self, pending_urls: Iterable[str]) -> dict[str, bool]:
+        """Return HTTP aliases with a verified HTTPS twin and prior-merge status.
+
+        Matching is deliberately byte-for-byte after the scheme: both captures
+        must be successful public current listings for the same source, with
+        matching crawl context and a non-empty identical body digest. HTTP
+        captures are rechecked after seven days so an old match cannot hide a
+        later change on the HTTP endpoint.
+        """
+        candidates = sorted({url for url in pending_urls if url.startswith("http://")})
+        duplicates: dict[str, bool] = {}
+        for urls in batched(candidates, 500):
+            marks = ",".join("?" for _ in urls)
+            rows = self._core.execute(
+                f"""SELECT p.url,pf.last_error
+                    FROM pages p
+                    JOIN pages q ON q.url='https:' || substr(p.url, 6)
+                      AND q.source_id=p.source_id
+                    JOIN frontier pf ON pf.url=p.url AND pf.source_id=p.source_id
+                    JOIN frontier qf ON qf.url=q.url AND qf.source_id=q.source_id
+                    WHERE p.url IN ({marks})
+                      AND pf.status='pending' AND qf.status='pending'
+                      AND (COALESCE(pf.last_error,'')=''
+                        OR pf.last_error LIKE ?)
+                      AND COALESCE(qf.last_error,'')=''
+                      AND pf.depth=qf.depth AND p.depth=q.depth AND p.depth<=3
+                      AND p.status=200 AND q.status=200
+                      AND p.access_mode='public' AND q.access_mode='public'
+                      AND NOT p.blocked_by_robots AND NOT q.blocked_by_robots
+                      AND p.page_kind IN ('news_listing','feed')
+                      AND q.page_kind IN ('news_listing','feed')
+                      AND COALESCE(p.discovered_from,'')=COALESCE(q.discovered_from,'')
+                      AND unixepoch(p.fetched_at) BETWEEN
+                          unixepoch('now') - ? AND unixepoch('now')
+                      AND p.sha256 IS NOT NULL AND p.sha256!='' AND p.sha256=q.sha256""",
+                [*urls, f"{_HTTP_LISTING_TWIN_NOTE}%", _HTTP_LISTING_TWIN_RECHECK_SECONDS],
+            )
+            for row in rows:
+                if not is_archive_listing(row["url"]):
+                    duplicates[row["url"]] = str(row["last_error"] or "").startswith(
+                        _HTTP_LISTING_TWIN_NOTE
+                    )
+        return duplicates
+
+    def defer_verified_http_listing_twin(self, url: str, https_url: str) -> None:
+        """Keep a verified protocol alias for recovery without spending a request."""
+        self._core.execute(
+            """UPDATE frontier SET status='filtered',last_error=?
+               WHERE url=? AND status='pending'""",
+            (_HTTP_LISTING_TWIN_NOTE + https_url, url),
+        )
+        self._core.commit()
+
     def mark_filtered(self, url: str, reason: str, *, processing: bool = False) -> None:
         self._core.execute(
             "UPDATE frontier SET status='filtered', last_error=?, fetched_at=? WHERE url=? AND status=?",
@@ -931,11 +987,18 @@ class Store:
         self._core.commit()
 
     def mark_done(self, url: str, error: str = "") -> None:
+        last_error = self._frontier_reason(url, error) if error else ""
         self._core.execute(
-            "UPDATE frontier SET status=?, last_error=?, fetched_at=? WHERE url=?",
+            """UPDATE frontier SET status=?,
+               last_error=CASE WHEN ? THEN ?
+                 WHEN url LIKE 'http://%' AND last_error LIKE ? THEN last_error
+                 ELSE '' END,
+               fetched_at=? WHERE url=?""",
             (
                 "error" if error else "done",
-                self._frontier_reason(url, error) if error else "",
+                bool(error),
+                last_error,
+                f"{_HTTP_LISTING_TWIN_NOTE}%",
                 utc_now(),
                 url,
             ),

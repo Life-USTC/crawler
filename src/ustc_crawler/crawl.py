@@ -770,6 +770,44 @@ class AsyncCrawler:
 
     async def _seed_queue(self) -> None:
         rows = self.store.pending()
+        if self.options.incremental:
+            protocol_listing_twins = self.store.verified_http_listing_twins(
+                row["url"] for row in rows if row["source_id"] in self.sources
+            )
+            rows_by_url = {row["url"]: row for row in rows}
+            aliases = {
+                url: "https:" + url[5:]
+                for url in protocol_listing_twins
+                if "https:" + url[5:] in rows_by_url
+            }
+            promoted_aliases = {
+                url: canonical
+                for url, canonical in aliases.items()
+                if not protocol_listing_twins[url]
+            }
+            canonical_urls = set(promoted_aliases.values())
+            for url, canonical in aliases.items():
+                self.enqueued.add(url)
+                self.store.defer_verified_http_listing_twin(url, canonical)
+            if aliases:
+                compacted = []
+                placed: set[str] = set()
+                for row in rows:
+                    url = row["url"]
+                    if url in promoted_aliases:
+                        canonical = promoted_aliases[url]
+                        if canonical not in placed:
+                            compacted.append(rows_by_url[canonical])
+                            placed.add(canonical)
+                        continue
+                    if url in aliases:
+                        continue
+                    if url in canonical_urls and url in placed:
+                        continue
+                    if url in canonical_urls:
+                        placed.add(url)
+                    compacted.append(row)
+                rows = compacted
         if self.recovery_documents:
             # Give the selected documents first access to the existing shared allowance.
             rows.sort(key=lambda row: row["url"] not in self.recovery_documents)
