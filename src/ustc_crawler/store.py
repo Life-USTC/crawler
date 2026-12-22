@@ -71,6 +71,7 @@ from .sync.models import MAX_OBJECT_SIZE, TombstonePublication
 from .sync.outbox import IngestionOutbox
 
 _HTTP_LISTING_TWIN_NOTE = "incremental skip: verified HTTP/HTTPS listing twin -> "
+_HTTP_LISTING_TWIN_RECHECK_SECONDS = 7 * 24 * 60 * 60
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -855,19 +856,21 @@ class Store:
             params,
         ).fetchall()
 
-    def verified_http_listing_twins(self, pending_urls: Iterable[str]) -> set[str]:
-        """Return pending HTTP rows with a verified, identical HTTPS listing twin.
+    def verified_http_listing_twins(self, pending_urls: Iterable[str]) -> dict[str, bool]:
+        """Return HTTP aliases with a verified HTTPS twin and prior-merge status.
 
         Matching is deliberately byte-for-byte after the scheme: both captures
         must be successful public current listings for the same source, with
-        matching crawl context and a non-empty identical body digest.
+        matching crawl context and a non-empty identical body digest. HTTP
+        captures are rechecked after seven days so an old match cannot hide a
+        later change on the HTTP endpoint.
         """
         candidates = sorted({url for url in pending_urls if url.startswith("http://")})
-        duplicates: set[str] = set()
+        duplicates: dict[str, bool] = {}
         for urls in batched(candidates, 500):
             marks = ",".join("?" for _ in urls)
             rows = self._core.execute(
-                f"""SELECT p.url
+                f"""SELECT p.url,pf.last_error
                     FROM pages p
                     JOIN pages q ON q.url='https:' || substr(p.url, 6)
                       AND q.source_id=p.source_id
@@ -885,10 +888,16 @@ class Store:
                       AND p.page_kind IN ('news_listing','feed')
                       AND q.page_kind IN ('news_listing','feed')
                       AND COALESCE(p.discovered_from,'')=COALESCE(q.discovered_from,'')
+                      AND unixepoch(p.fetched_at) BETWEEN
+                          unixepoch('now') - ? AND unixepoch('now')
                       AND p.sha256 IS NOT NULL AND p.sha256!='' AND p.sha256=q.sha256""",
-                [*urls, f"{_HTTP_LISTING_TWIN_NOTE}%"],
+                [*urls, f"{_HTTP_LISTING_TWIN_NOTE}%", _HTTP_LISTING_TWIN_RECHECK_SECONDS],
             )
-            duplicates.update(row["url"] for row in rows if not is_archive_listing(row["url"]))
+            for row in rows:
+                if not is_archive_listing(row["url"]):
+                    duplicates[row["url"]] = str(row["last_error"] or "").startswith(
+                        _HTTP_LISTING_TWIN_NOTE
+                    )
         return duplicates
 
     def defer_verified_http_listing_twin(self, url: str, https_url: str) -> None:
@@ -978,11 +987,18 @@ class Store:
         self._core.commit()
 
     def mark_done(self, url: str, error: str = "") -> None:
+        last_error = self._frontier_reason(url, error) if error else ""
         self._core.execute(
-            "UPDATE frontier SET status=?, last_error=?, fetched_at=? WHERE url=?",
+            """UPDATE frontier SET status=?,
+               last_error=CASE WHEN ? THEN ?
+                 WHEN url LIKE 'http://%' AND last_error LIKE ? THEN last_error
+                 ELSE '' END,
+               fetched_at=? WHERE url=?""",
             (
                 "error" if error else "done",
-                self._frontier_reason(url, error) if error else "",
+                bool(error),
+                last_error,
+                f"{_HTTP_LISTING_TWIN_NOTE}%",
                 utc_now(),
                 url,
             ),

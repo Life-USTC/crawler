@@ -780,7 +780,12 @@ class AsyncCrawler:
                 for url in protocol_listing_twins
                 if "https:" + url[5:] in rows_by_url
             }
-            canonical_urls = set(aliases.values())
+            promoted_aliases = {
+                url: canonical
+                for url, canonical in aliases.items()
+                if not protocol_listing_twins[url]
+            }
+            canonical_urls = set(promoted_aliases.values())
             for url, canonical in aliases.items():
                 self.enqueued.add(url)
                 self.store.defer_verified_http_listing_twin(url, canonical)
@@ -789,11 +794,13 @@ class AsyncCrawler:
                 placed: set[str] = set()
                 for row in rows:
                     url = row["url"]
-                    if url in aliases:
-                        canonical = aliases[url]
+                    if url in promoted_aliases:
+                        canonical = promoted_aliases[url]
                         if canonical not in placed:
                             compacted.append(rows_by_url[canonical])
                             placed.add(canonical)
+                        continue
+                    if url in aliases:
                         continue
                     if url in canonical_urls and url in placed:
                         continue

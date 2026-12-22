@@ -305,8 +305,8 @@ class VerifiedProtocolListingTwinTests(unittest.IsolatedAsyncioTestCase):
         self.crawler.store.mark_done(https_url)
         self.crawler.store.reset_seeds_and_listings({"news": set()})
         await self.crawler._seed_queue()
-        refreshed = {self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())}
-        self.assertEqual(refreshed, {https_url, middle_url})
+        refreshed = [self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())]
+        self.assertEqual(refreshed, [middle_url, https_url])
 
         self.crawler.store.mark_done(https_url, "HTTP 503")
         self.crawler.store.reset_seeds_and_listings({"news": set()})
@@ -333,7 +333,122 @@ class VerifiedProtocolListingTwinTests(unittest.IsolatedAsyncioTestCase):
             [changed_http, changed_https, missing_http, missing_https]
         )
 
-        self.assertEqual(duplicates, set())
+        self.assertEqual(duplicates, {})
+
+    async def test_old_http_capture_is_rechecked_and_recent_match_keeps_its_marker(self) -> None:
+        http_url = "http://news.example.test/recheck.htm"
+        https_url = "https://news.example.test/recheck.htm"
+        self._capture_listing(http_url)
+        self._capture_listing(https_url)
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+        self.crawler.store.defer_verified_http_listing_twin(http_url, https_url)
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+        store_core(self.crawler.store).execute(
+            "UPDATE pages SET fetched_at='2000-01-01T00:00:00Z' WHERE url=?", (http_url,)
+        )
+        store_core(self.crawler.store).commit()
+
+        await self.crawler._seed_queue()
+
+        queued = {self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())}
+        self.assertEqual(queued, {http_url, https_url})
+        now = datetime.now(UTC).isoformat()
+        store_core(self.crawler.store).execute(
+            "UPDATE pages SET fetched_at=? WHERE url IN (?,?)", (now, http_url, https_url)
+        )
+        store_core(self.crawler.store).commit()
+        self.crawler.store.mark_done(http_url)
+        self.crawler.store.mark_done(https_url)
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+
+        duplicates = self.crawler.store.verified_http_listing_twins([http_url, https_url])
+
+        self.assertEqual(duplicates, {http_url: True})
+
+    async def test_small_budget_keeps_independent_columns_rotating_after_first_merge(self) -> None:
+        http_url = "http://news.example.test/list1.htm"
+        https_url = "https://news.example.test/list1.htm"
+        independent = [
+            "https://news.example.test/column-a.htm",
+            "https://news.example.test/column-b.htm",
+            "https://news.example.test/column-c.htm",
+        ]
+        self._capture_listing(http_url)
+        self._capture_listing(https_url)
+        for index, url in enumerate(independent):
+            self._capture_listing(url, body=f"<p>栏目 {index}</p>")
+        store_core(self.crawler.store).executemany(
+            "UPDATE frontier SET fetched_at=? WHERE url=?",
+            [
+                ("2020-01-01T00:00:00Z", http_url),
+                ("2021-01-01T00:00:00Z", independent[0]),
+                ("2022-01-01T00:00:00Z", independent[1]),
+                ("2023-01-01T00:00:00Z", https_url),
+                ("2024-01-01T00:00:00Z", independent[2]),
+            ],
+        )
+        store_core(self.crawler.store).commit()
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+
+        await self.crawler._seed_queue()
+        first_round = [
+            self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())
+        ]
+        self.assertEqual(first_round, [https_url, *independent])
+        for url in first_round[:2]:  # Existing per-source budget is two requests.
+            self.crawler.store.mark_done(url)
+
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+        await self.crawler._seed_queue()
+        second_round = [
+            self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())
+        ]
+
+        self.assertEqual(second_round[:2], independent[1:])
+
+    async def test_403_on_age_recheck_stays_out_of_later_refreshes(self) -> None:
+        http_url = "http://news.example.test/recheck-403.htm"
+        https_url = "https://news.example.test/recheck-403.htm"
+        self._capture_listing(http_url)
+        self._capture_listing(https_url)
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+        self.crawler.store.defer_verified_http_listing_twin(http_url, https_url)
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+        store_core(self.crawler.store).execute(
+            "UPDATE pages SET fetched_at='2000-01-01T00:00:00Z' WHERE url=?", (http_url,)
+        )
+        store_core(self.crawler.store).commit()
+
+        await self.crawler._seed_queue()
+        while not self.crawler.queue.empty():
+            self.crawler.queue.get_nowait()
+        self.crawler.store.save_page(
+            PageDocument(
+                requested_url=http_url,
+                final_url=http_url,
+                status=403,
+                content_type="text/html",
+                fetched_at="2026-12-22T12:00:00+08:00",
+                title="",
+                canonical_url=http_url,
+                html="",
+                links=[],
+                images=[],
+                page_kind="inaccessible",
+                access_mode="restricted",
+            ),
+            "news",
+            2,
+            "https://news.example.test/channel.htm",
+        )
+        self.crawler.store.mark_done(http_url, "HTTP 403")
+        self.crawler.store.mark_done(https_url)
+        self.crawler.store.reset_seeds_and_listings({"news": set()})
+
+        await self.crawler._seed_queue()
+
+        queued = {self.crawler.queue.get_nowait()[2] for _ in range(self.crawler.queue.qsize())}
+        self.assertEqual(queued, {https_url})
 
     async def test_nonpublic_blocked_archival_or_different_context_is_not_coalesced(self) -> None:
         pairs = [
@@ -355,6 +470,11 @@ class VerifiedProtocolListingTwinTests(unittest.IsolatedAsyncioTestCase):
         self._capture_listing(context_http, parent="https://news.example.test/other.htm")
         self._capture_listing(context_https)
         http_urls.append(context_http)
+
+        depth_http = "http://news.example.test/depth.htm"
+        self._capture_listing(depth_http, depth=2)
+        self._capture_listing("https://news.example.test/depth.htm", depth=3)
+        http_urls.append(depth_http)
 
         query_http = "http://news.example.test/query.htm?channel=a"
         self._capture_listing(query_http)
@@ -382,7 +502,7 @@ class VerifiedProtocolListingTwinTests(unittest.IsolatedAsyncioTestCase):
 
         duplicates = self.crawler.store.verified_http_listing_twins(http_urls)
 
-        self.assertEqual(duplicates, set())
+        self.assertEqual(duplicates, {})
 
 
 class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
