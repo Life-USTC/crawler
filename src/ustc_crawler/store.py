@@ -10,11 +10,14 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
+from io import BytesIO
 from itertools import batched
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any
 from urllib.parse import urlsplit
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile
+from zlib import error as ZlibError
 
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -32,6 +35,7 @@ from .canonicalize import (
     looks_like_asset,
     looks_like_binary,
     normalize_url,
+    same_origin,
 )
 from .db import ALEMBIC_HEAD, Database, upgrade_database
 from .db.assets import PublicAsset, article_assets, downloaded_documents, public_article_assets
@@ -67,16 +71,52 @@ from .publication import (
     classify_publication,
 )
 from .routing import SMILE_SOURCE_ID, is_smile_word_form, source_id_for_url
-from .scoring import MIN_ARTICLE_LINK_SIGNAL, article_link_count, is_archive_listing, url_priority
+from .scoring import (
+    MIN_ARTICLE_LINK_SIGNAL,
+    article_link_count,
+    is_archive_listing,
+    score_page,
+    url_priority,
+)
 from .sync.models import MAX_OBJECT_SIZE, TombstonePublication
 from .sync.outbox import IngestionOutbox
 
 _HTTP_LISTING_TWIN_NOTE = "incremental skip: verified HTTP/HTTPS listing twin -> "
 _HTTP_LISTING_TWIN_RECHECK_SECONDS = 7 * 24 * 60 * 60
+_OPEN_XML_MIME_PREFIX = "application/vnd.openxmlformats-officedocument."
 
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _verified_legacy_office_mime(url: str, declared: str, body: bytes) -> str:
+    # Probe independently of old Office labels, which may be wrong even when the ZIP is valid.
+    mime = download_media_type(url, "application/octet-stream", body)
+    if not mime.startswith(_OPEN_XML_MIME_PREFIX) or (
+        download_media_type(url, declared, body) != mime
+    ):
+        return ""
+    try:
+        with ZipFile(BytesIO(body)) as package:
+            members = package.infolist()
+            if (
+                len({member.filename for member in members}) != len(members)
+                or sum(member.file_size for member in members) > MAX_OBJECT_SIZE
+                or any(member.compress_type not in {ZIP_STORED, ZIP_DEFLATED} for member in members)
+            ):
+                return ""
+            return mime if package.testzip() is None else ""
+    except (
+        BadZipFile,
+        EOFError,
+        NotImplementedError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        ZlibError,
+    ):
+        return ""
 
 
 def _canonical_url_rank(url: str) -> tuple[int, str]:
@@ -1206,7 +1246,9 @@ class Store:
         score_reasons: list[str] | None = None,
         error: str = "",
         refresh_publications: bool = False,
+        backfill_fetched_at: str | None = None,
     ) -> Path | None:
+        """Archive bytes and only replace an older public error when backfilling."""
         digest = sha256_bytes(body) if body else ""
         local_path: Path | None = None
         error = error or ("empty response body" if not body else "")
@@ -1224,7 +1266,7 @@ class Store:
             local_path.parent.mkdir(parents=True, exist_ok=True)
             if not local_path.exists():
                 _atomic_write_bytes(local_path, body)
-        self._core.execute(
+        result = self._core.execute(
             """INSERT INTO assets(url,source_url,local_path,mime_type,sha256,size,status,error,fetched_at,
                page_kind,access_mode,value_score,score_reasons)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -1232,7 +1274,12 @@ class Store:
                local_path=excluded.local_path,mime_type=excluded.mime_type,sha256=excluded.sha256,
                size=excluded.size,status=excluded.status,error=excluded.error,fetched_at=excluded.fetched_at,
                page_kind=excluded.page_kind,access_mode=excluded.access_mode,value_score=excluded.value_score,
-               score_reasons=excluded.score_reasons""",
+               score_reasons=excluded.score_reasons
+               WHERE ? IS NULL OR (
+                   assets.status='error' AND assets.access_mode='public'
+                   AND excluded.status='ok' AND excluded.access_mode='public'
+                   AND julianday(assets.fetched_at)<=julianday(?)
+               )""",
             (
                 url,
                 source_url,
@@ -1242,21 +1289,23 @@ class Store:
                 len(body),
                 status,
                 error,
-                utc_now(),
+                backfill_fetched_at or utc_now(),
                 "document",
                 access_mode,
                 value_score,
                 json.dumps(score_reasons or [], ensure_ascii=False),
+                backfill_fetched_at,
+                backfill_fetched_at,
             ),
         )
-        if refresh_publications:
+        if refresh_publications and result.rowcount:
             # The document and the work it creates must survive a restart together.
             self._core.execute(
                 "UPDATE article_assets SET pending=? WHERE asset_url=?",
                 (int(status == "ok" and access_mode == "public"), url),
             )
         self._core.commit()
-        return local_path
+        return local_path if result.rowcount else None
 
     def _save_prepared_asset_file(
         self,
@@ -2778,20 +2827,43 @@ class Store:
         self._core.commit()
         return {"scored": scored, "indexable": indexable, "duplicates": len(duplicate_rows)}
 
-    def backfill_assets_from_pages(self) -> dict[str, int]:
-        """Normalize legacy document responses into the assets inventory."""
-        from .scoring import document_asset_url
-
+    def backfill_assets_from_pages(self, *, urls: set[str] | None = None) -> dict[str, int]:
+        """Normalize legacy document responses, optionally limited to exact requested URLs."""
         scanned = 0
         saved = 0
+        if urls is not None and not urls:
+            return {"scanned": scanned, "saved": saved}
+        url_filter = " AND p.url IN (SELECT value FROM json_each(?))" if urls is not None else ""
+        params = (json.dumps(sorted(urls)),) if urls is not None else ()
         for row in self._core.execute(
-            """SELECT url,final_url,discovered_from,raw_path,sha256,content_type,access_mode,value_score,score_reasons
-               FROM pages WHERE status=200 AND raw_path IS NOT NULL AND raw_path != ''"""
+            f"""SELECT p.url,p.final_url,p.discovered_from,p.raw_path,p.sha256,p.content_type,
+                      p.access_mode,p.value_score,p.score_reasons,p.page_kind,p.blocked_by_robots,
+                      p.error,p.fetched_at,s.discovery_only,a.url AS existing_asset
+               FROM pages p
+               LEFT JOIN assets a ON a.url=p.url
+               LEFT JOIN sources s ON s.id=p.source_id
+               WHERE p.status=200 AND p.raw_path IS NOT NULL AND p.raw_path != ''
+                 AND (a.url IS NULL OR p.page_kind='feed' OR (
+                     a.status='error' AND a.access_mode='public'
+                     AND julianday(a.fetched_at)<=julianday(p.fetched_at)
+                 )){url_filter}""",
+            params,
         ).fetchall():
-            target = row["final_url"] or row["url"]
-            content_type = (row["content_type"] or "").lower()
+            url = row["url"]
+            target = row["final_url"] or url
+            content_type = (row["content_type"] or "").partition(";")[0].strip().lower()
             if not document_asset_url(target) or content_type.startswith(
                 ("text/html", "application/xhtml", "text/xml", "application/xml", "application/rss")
+            ):
+                continue
+            is_feed = row["page_kind"] == "feed"
+            if (is_feed or row["existing_asset"]) and (
+                row["access_mode"] != "public"
+                or row["blocked_by_robots"]
+                or row["error"]
+                or row["discovery_only"] != 0
+                or not row["sha256"]
+                or not same_origin(url, target)
             ):
                 continue
             path = archive_file(self.data_dir, row["raw_path"], "pages")
@@ -2803,22 +2875,95 @@ class Store:
                 continue
             if row["sha256"] and sha256_bytes(body) != row["sha256"]:
                 continue
+            if (
+                row["existing_asset"]
+                and not is_feed
+                and (
+                    not body
+                    or document_download_error(url, body)
+                    or (
+                        content_type.startswith(_OPEN_XML_MIME_PREFIX)
+                        and not _verified_legacy_office_mime(url, content_type, body)
+                    )
+                )
+            ):
+                continue
+            mime_type = row["content_type"] or "application/octet-stream"
+            value_score = int(row["value_score"] or 0)
+            classification = None
+            if is_feed:
+                mime_type = _verified_legacy_office_mime(url, content_type, body)
+                if not mime_type:
+                    continue
+                classification = score_page(
+                    url=url,
+                    final_url=target,
+                    title=target.rsplit("/", 1)[-1],
+                    status=200,
+                    content_type=mime_type,
+                    document_link_count=1,
+                )
+                if classification.page_kind != "document" or classification.access_mode != "public":
+                    continue
+                value_score = classification.value_score
+                reasons = classification.score_reasons
+            else:
+                try:
+                    reasons = json.loads(row["score_reasons"] or "[]")
+                except json.JSONDecodeError:
+                    reasons = []
             scanned += 1
-            try:
-                reasons = json.loads(row["score_reasons"] or "[]")
-            except json.JSONDecodeError:
-                reasons = []
+            if classification is not None:
+                scored_reasons = json.dumps(classification.score_reasons, ensure_ascii=False)
+                updated = self._core.execute(
+                    """UPDATE pages SET page_kind='document',value_score=?,value_tier=?,score_reasons=?
+                       WHERE url=? AND page_kind='feed' AND sha256=? AND raw_path=?
+                         AND status=200 AND access_mode='public' AND blocked_by_robots=0
+                         AND coalesce(error,'')=''""",
+                    (
+                        value_score,
+                        classification.value_tier,
+                        scored_reasons,
+                        url,
+                        row["sha256"],
+                        row["raw_path"],
+                    ),
+                )
+                if not updated.rowcount:
+                    self._core.commit()
+                    continue
+                # Recheck under the same SQLite write transaction as the page change.
+                existing_asset = self._core.execute(
+                    "SELECT 1 FROM assets WHERE url=?", (url,)
+                ).fetchone()
+                if existing_asset:
+                    # Only repair a score copied verbatim from this very capture.
+                    self._core.execute(
+                        """UPDATE assets SET value_score=?,score_reasons=? WHERE url=? AND sha256=?
+                           AND status='ok' AND access_mode='public' AND value_score=?
+                           AND score_reasons=?""",
+                        (
+                            value_score,
+                            scored_reasons,
+                            url,
+                            row["sha256"],
+                            row["value_score"],
+                            row["score_reasons"],
+                        ),
+                    )
+                    self._core.commit()
+                    continue
             saved_path = self.save_asset(
-                url=row["url"],
+                url=url,
                 source_url=row["discovered_from"] or "",
                 body=body,
-                mime_type=row["content_type"] or "application/octet-stream",
+                mime_type=mime_type,
                 access_mode=row["access_mode"] or "unknown",
-                value_score=int(row["value_score"] or 0),
+                value_score=value_score,
                 score_reasons=reasons if isinstance(reasons, list) else [],
+                backfill_fetched_at=row["fetched_at"] or "",
             )
-            if saved_path:
-                saved += 1
+            saved += int(saved_path is not None)
         return {"scanned": scanned, "saved": saved}
 
     def retext_article_bodies(self, source_ids: set[str] | None = None) -> dict[str, int]:
