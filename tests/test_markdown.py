@@ -1367,6 +1367,64 @@ class HtmlToMarkdownTests(unittest.TestCase):
             rf"| 课程 | ![场馆\|示意]({local_image_url(url)})第一段 &#10; 末段 |",
         )
 
+    def test_webplus_notice_signature_and_imprint_use_regular_text(self) -> None:
+        markup = (
+            '<div class="wp_articlecontent"><div class="Custom_UnionStyle">'
+            "<pre><code>print('example')</code></pre>"
+            "<pre>　　示例大学文学院</pre>\n<pre>　　二○一六年元月十二日</pre>"
+            "<pre>&nbsp;</pre><pre> </pre>"
+            '<table border="1"><tbody><tr><td width="80"><pre>主题词：课程 通知</pre></td></tr>'
+            "<tr><td><pre>抄 送：各单位</pre></td></tr>"
+            "<tr><td><pre>示例大学文学院&nbsp;2016年1月12日印发</pre></td></tr></tbody></table>"
+            '<p><a href="/manual.pdf">原始说明</a></p></div></div>'
+        )
+        self.assertEqual(
+            html_to_markdown(markup, base_url="https://example.invalid/"),
+            "```\nprint('example')\n```\n\n"
+            "示例大学文学院\n\n二○一六年元月十二日\n\n"
+            "|  |\n| --- |\n| 主题词：课程 通知 |\n| 抄 送：各单位 |\n"
+            "| 示例大学文学院\xa02016年1月12日印发 |\n\n"
+            "[原始说明](https://example.invalid/manual.pdf)",
+        )
+
+    def test_webplus_notice_footer_keeps_unverified_preformatted_content(self) -> None:
+        wrapper = '<div class="wp_articlecontent"><div class="Custom_UnionStyle">{}</div></div>'
+        valid_pair = "<pre>　　示例大学文学院</pre><pre>　　二○一六年六月二十八日</pre>"
+        for unverified in (
+            valid_pair.replace("　　示例", "示例"),
+            valid_pair.replace("年六月", "年"),
+            valid_pair.replace("<pre>", '<pre lang="zh">', 1),
+            valid_pair.replace("示例大学文学院", "<code>示例大学文学院</code>"),
+            valid_pair.replace("</pre><pre>", "</pre>独立文字<pre>"),
+        ):
+            with self.subTest(unverified=unverified):
+                self.assertEqual(html_to_markdown(wrapper.format(unverified)).count("```"), 4)
+        self.assertEqual(html_to_markdown(valid_pair).count("```"), 4)
+        self.assertEqual(
+            html_to_markdown(wrapper.format(valid_pair.replace("文学院", "文学院委员会"))),
+            "示例大学文学院委员会\n\n二○一六年六月二十八日",
+        )
+
+        imprint = (
+            "<table><tr><td><pre>主题词：课程</pre></td></tr>"
+            "<tr><td><pre>抄送：各单位</pre></td></tr>"
+            "<tr><td><pre>示例大学文学院 2016年6月28日印发</pre></td></tr></table>"
+        )
+        for unrelated in (
+            imprint.replace("主题词", "关键词"),
+            imprint.replace("示例大学文学院", "另一个学院"),
+            imprint.replace("<td>", '<td rowspan="2">', 1),
+            imprint.replace("课程", "<code>课程</code>"),
+            imprint.replace("课程", "课程\n另起一行"),
+            imprint.replace("</table>", "<tr><td>附注</td></tr></table>"),
+            "<p>中间内容</p>" + imprint,
+        ):
+            with self.subTest(unrelated=unrelated):
+                self.assertIn(
+                    "``` 抄送：各单位 ```", html_to_markdown(wrapper.format(valid_pair + unrelated))
+                )
+        self.assertIn("``` 抄送：各单位 ```", html_to_markdown(wrapper.format(imprint)))
+
     def test_table_superscript_footnotes_keep_the_source_symbols(self) -> None:
         md = html_to_markdown(
             "<table><tr><th>备注</th><th>引用</th></tr><tr>"

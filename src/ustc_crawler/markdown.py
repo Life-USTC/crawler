@@ -2375,6 +2375,112 @@ def _prepare_soup(
     return soup
 
 
+_NOTICE_PRE_INDENT = re.compile(r"^(?:[ \t\xa0]*\u3000){2}")
+_NOTICE_PRE_SIGNATURE = re.compile(r"[\u3400-\u9fff]{2,40}学院(?:委员会)?")
+_NOTICE_PRE_DATE = re.compile(
+    r"[〇○零一二三四五六七八九]{4}年(?:元|[一二三四五六七八九十]{1,2})月"
+    r"[一二三四五六七八九十]{1,3}日"
+)
+
+
+def _plain_notice_pre(node: Tag | NavigableString | None) -> str | None:
+    if not isinstance(node, Tag) or node.name != "pre" or node.attrs:
+        return None
+    if not node.contents:
+        return ""
+    if len(node.contents) == 1 and type(node.contents[0]) is NavigableString:
+        return str(node.contents[0])
+    return None
+
+
+def _next_notice_footer_node(node: Tag) -> Tag | NavigableString | None:
+    return next(
+        (
+            sibling
+            for sibling in node.next_siblings
+            if type(sibling) is not NavigableString or sibling.strip()
+        ),
+        None,
+    )
+
+
+def _unwrap_notice_imprint(table: Tag, signature: str) -> None:
+    if table.find(lambda tag: tag.name not in {"tbody", "tr", "td", "pre"} or is_hidden(tag)):
+        return
+    rows = table.find_all("tr", limit=4)
+    if len(rows) != 3:
+        return
+    marks = []
+    for row in rows:
+        cells = row.find_all("td", recursive=False, limit=2)
+        if len(cells) != 1 or {"rowspan", "colspan"} & cells[0].attrs.keys():
+            return
+        cell = cells[0]
+        mark = cell.find("pre", recursive=False)
+        if mark is None or any(
+            child is not mark and (type(child) is not NavigableString or child.strip())
+            for child in cell.contents
+        ):
+            return
+        line = (_plain_notice_pre(mark) or "").strip()
+        if not line or "\n" in line or "\r" in line:
+            return
+        marks.append((mark, line))
+    if (
+        re.match(r"主题词\s*[：:]\s*\S", marks[0][1])
+        and re.match(r"抄\s*送\s*[：:]\s*\S", marks[1][1])
+        and marks[2][1].startswith(signature)
+        and re.fullmatch(
+            r"\s*[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日印发",
+            marks[2][1][len(signature) :],
+        )
+    ):
+        for mark, _ in marks:
+            mark.unwrap()
+
+
+def _restore_notice_footer(soup: BeautifulSoup) -> None:
+    """Restore the legacy WebPlus imprint whose padding was encoded with pre tags."""
+    for editor in soup.select(".wp_articlecontent > div.Custom_UnionStyle"):
+        if is_hidden(editor) or editor.find_parent({"a", "table", *_VERBATIM_TAGS}):
+            continue
+        for signature in editor.find_all("pre", recursive=False):
+            first = _plain_notice_pre(signature)
+            if (
+                not first
+                or not _NOTICE_PRE_INDENT.match(first)
+                or not _NOTICE_PRE_SIGNATURE.fullmatch(first.strip())
+            ):
+                continue
+            date = _next_notice_footer_node(signature)
+            second = _plain_notice_pre(date)
+            if (
+                not isinstance(date, Tag)
+                or not second
+                or not _NOTICE_PRE_INDENT.match(second)
+                or not _NOTICE_PRE_DATE.fullmatch(second.strip())
+            ):
+                continue
+            signature.name = date.name = "p"
+            signature.string = first.strip()
+            date.string = second.strip()
+            next_node = _next_notice_footer_node(date)
+            while (
+                isinstance(next_node, Tag)
+                and (text := _plain_notice_pre(next_node)) is not None
+                and not text.strip()
+            ):
+                blank = next_node
+                next_node = _next_notice_footer_node(blank)
+                blank.decompose()
+            if (
+                isinstance(next_node, Tag)
+                and next_node.name == "table"
+                and not is_hidden(next_node)
+            ):
+                _unwrap_notice_imprint(next_node, first.strip())
+
+
 _EMPTY_ATTACHMENT_MEDIA_SUFFIXES = {
     ".avi",
     ".m4a",
@@ -2550,6 +2656,8 @@ def html_to_markdown(
     _join_adjacent_bold(soup)
     _join_editor_bold_spans(soup)
     _join_repeated_table_italics(soup)
+    if "Custom_UnionStyle" in html and "<pre" in html.lower():
+        _restore_notice_footer(soup)
     md = _ArticleConverter(
         heading_style="ATX",
         bullets="-",
