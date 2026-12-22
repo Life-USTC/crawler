@@ -2429,6 +2429,142 @@ def test_exact_caption_respects_attachment_identity_and_other_names(tmp_path, ca
         assert objects[hashlib.sha256(data).hexdigest()].filename == distinct.name
 
 
+@pytest.mark.parametrize(
+    ("title", "caption", "role", "suffix"),
+    [
+        (
+            "关于举办2022年第十五届中国科大-香港城大博士生在线学术论坛的通知",
+            "Attachment.rar",
+            "附件",
+            ".rar",
+        ),
+        (
+            "2020年中国科学技术大学—香港城市大学联合培养博士研究生项目（A类） 报名须知",
+            "申请材料.rar",
+            "申请材料",
+            ".rar",
+        ),
+        ("联合培养博士研究生报名须知", "申请材料.rar", "申请材料", ".RAR"),
+    ],
+)
+def test_single_gradschool_archive_keeps_the_notice_title(tmp_path, title, caption, role, suffix):
+    base = "https://gradschool.ustc.edu.cn"
+    url = f"{base}/static/upload/article/ueditor/2023/abcdef{suffix}"
+    body = f'<a href="{url}" title="{caption}"><span>{caption}</span></a>'
+    source_page = "http://gradschool.ustc.edu.cn/article/2675"
+    article = extract_page(
+        source_page,
+        _html(title=title, urls=[]).replace("</article>", body + "</article>"),
+        "text/html",
+        "gradschool",
+    ).article
+    assert article.url == f"{base}/article/2675"
+    assert article.source_page_url == source_page
+    article.body_markdown = ""
+    data = _rar4()
+    digest = hashlib.sha256(data).hexdigest()
+    path = tmp_path / (digest + suffix)
+    path.write_bytes(data)
+
+    publication, _ = spool_publication(
+        article, tmp_path, asset_paths={url: (path, "application/vnd.rar")}
+    )
+    [asset] = [obj for obj in publication.objects if obj.kind == "asset"]
+    assert asset.filename == title + " - " + role + suffix
+    assert (asset.source_url, asset.sha256, asset.size, asset.content_type) == (
+        url,
+        digest,
+        len(data),
+        "application/vnd.rar",
+    )
+    assert not any(obj.kind == "body_markdown" for obj in publication.objects)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong-source",
+        "wrong-article-host",
+        "wrong-source-page-host",
+        "wrong-source-page-path",
+        "wrong-archive-host",
+        "http-archive-link",
+        "different-upload-path",
+        "another-archived-file",
+        "another-unarchived-file",
+        "same-file-alias",
+        "conflicting-title",
+        "conflicting-caption",
+        "download-metadata",
+        "meaningful-stored-name",
+        "meaningful-caption",
+        "unsafe-notice-title",
+        "mismatched-mime",
+        "non-rar",
+    ],
+)
+def test_gradschool_archive_title_requires_unambiguous_evidence(tmp_path, case):
+    base = "https://gradschool.ustc.edu.cn"
+    upload = f"{base}/static/upload/article/ueditor"
+    if case == "wrong-archive-host":
+        upload = ROOT + "static/upload/article/ueditor"
+    elif case == "different-upload-path":
+        upload = f"{base}/other"
+    suffix = ".zip" if case == "non-rar" else ".rar"
+    url = f"{upload}/abcdef{suffix}"
+    source = "another-source" if case == "wrong-source" else "gradschool"
+    page = URL if case == "wrong-article-host" else f"{base}/article/1234"
+    title = "联合培养博士研究生报名须知"
+    caption = "博士研究生申请指南.rar" if case == "meaningful-caption" else ("申请材料" + suffix)
+    title_attr = "旧版本.rar" if case == "conflicting-title" else caption
+    download = ' download="另一个存档.rar"' if case == "download-metadata" else ""
+    href = url.replace("https:", "http:", 1) if case == "http-archive-link" else url
+    body = f'<a href="{href}" title="{title_attr}"{download}>{caption}</a>'
+    data, mime = (
+        (_zip_file(), "application/zip") if case == "non-rar" else (_rar4(), "application/vnd.rar")
+    )
+    if case == "mismatched-mime":
+        mime = "application/octet-stream"
+    digest = hashlib.sha256(data).hexdigest()
+    filename = "申请指南正式稿.rar" if case == "meaningful-stored-name" else digest + suffix
+    path = tmp_path / filename
+    path.write_bytes(data)
+    paths = {url: (path, mime)}
+    if case in {"another-archived-file", "another-unarchived-file", "same-file-alias"}:
+        other = f"{upload}/second.rar"
+        body += f'<a href="{other}">附件</a>'
+        if case == "another-archived-file":
+            distinct = _rar4(files=2)
+            second_path = tmp_path / (hashlib.sha256(distinct).hexdigest() + ".rar")
+            second_path.write_bytes(distinct)
+            paths[other] = (second_path, mime)
+        elif case == "same-file-alias":
+            paths[other] = (path, mime)
+    elif case == "conflicting-caption":
+        body += f'<a href="{url}" title="正式手册.rar">正式手册.rar</a>'
+    article = extract_page(
+        page,
+        _html(title=title, urls=[]).replace("</article>", body + "</article>"),
+        "text/html",
+        source,
+    ).article
+    if case == "unsafe-notice-title":
+        article.title = "目录/博士项目报名须知"
+    elif case == "wrong-source-page-host":
+        article.source_page_url = ROOT + "article/1234"
+    elif case == "wrong-source-page-path":
+        article.source_page_url = f"{base}/article/5678"
+
+    publication, _ = spool_publication(article, tmp_path, asset_paths=paths)
+    asset = next(obj for obj in publication.objects if obj.sha256 == digest)
+    expected = (
+        filename
+        if case in {"meaningful-stored-name", "conflicting-title", "conflicting-caption"}
+        else caption
+    )
+    assert asset.filename == expected
+
+
 def test_webplus_fallback_ignores_ambiguous_unsafe_or_unrelated_names(tmp_path):
     base = ROOT + "_upload/article/files/"
     paths = {}
