@@ -15,7 +15,7 @@ from ustc_crawler.extract import (
     zhc_rolling_detail_matches,
     zhc_rolling_listing_items,
 )
-from ustc_crawler.markdown import local_image_url
+from ustc_crawler.markdown import image_source_urls, local_image_url
 
 SUZHOU_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_article.html"
 SUZHOU_ENGLISH_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_english_article.html"
@@ -849,6 +849,32 @@ class ExtractTests(unittest.TestCase):
         )
         self.assertIn("/__local/open-day.jpg", page.article.body_html)
         self.assertNotIn("/api/publications/images/", page.article.body_html)
+
+    def test_empty_blocked_ueditor_icon_is_not_registered_but_attachment_is_kept(self) -> None:
+        icon = "http://203.0.113.10:8081/UEditor/dialogs/attachment/fileTypeImages/icon_rar.gif"
+        photo = "https://www.ustc.edu.cn/images/article-photo.jpg"
+        target = "https://gradschool.ustc.edu.cn/static/upload/article/ueditor/form.rar"
+        url = "http://hsss.ustc.edu.cn/2022/0602/c20043a557332/page.htm"
+        html = f"""<html><head><title>研究生招生资料</title></head><body><article>
+        <p><span style="font-size: 18px;">附件：</span><img src="{icon}">
+        <a href="{target}">B类项目招生资料-2022.rar</a></p>
+        <p>活动照片：</p><p><img src="{photo}" alt="现场照片"></p>
+        <p>此处保留正文。</p>
+        </article></body></html>"""
+
+        page = extract_page(url, html, source_id="unit-hsss-ustc-edu-cn")
+
+        self.assertIsNotNone(page.article)
+        assert page.article is not None
+        self.assertEqual([image.url for image in page.article.images], [photo])
+        self.assertEqual(image_source_urls(page.article.body_html, base_url=url), (photo,))
+        self.assertIn(icon, page.article.body_html)
+        self.assertIn(photo, page.article.body_html)
+        self.assertNotIn(local_image_url(icon), page.article.body_markdown)
+        self.assertIn(local_image_url(photo), page.article.body_markdown)
+        self.assertIn("附件：", page.article.body_markdown)
+        self.assertIn(f"[B类项目招生资料-2022.rar]({target})", page.article.body_markdown)
+        self.assertIn(target, page.links)
 
     def test_body_markdown_preserves_repeated_images_and_alt_text(self) -> None:
         html = """

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html as html_module
+import ipaddress
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from posixpath import splitext
@@ -116,6 +117,26 @@ _VSB_PDF_IMAGE = re.compile(
     r"[\"']([^\"']+\.(?:jpe?g|png|gif|webp)(?:\?[^\"']*)?)[\"']", re.IGNORECASE
 )
 _VSB_RASTER_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+_UEDITOR_ATTACHMENT_ICON = re.compile(
+    r"/ueditor/dialogs/attachment/filetypeimages/icon_(?P<kind>doc|pdf|rar|xls)\.gif$", re.I
+)
+_UEDITOR_ICON_SUFFIXES = {
+    "doc": frozenset({".doc", ".docx"}),
+    "pdf": frozenset({".pdf"}),
+    "rar": frozenset({".rar"}),
+    "xls": frozenset({".xls", ".xlsx"}),
+}
+_UEDITOR_ATTACHMENT_PREFIXES = {
+    "附件",
+    "附件:",
+    "附件：",
+    "下载",
+    "下载:",
+    "下载：",
+    "文件",
+    "文件:",
+    "文件：",
+}
 # Some viewers have only the original PDF. Accept the literal viewer call,
 # never expressions, commented examples or other URLs from the script.
 _VSB_PDF_ONLY = re.compile(
@@ -153,6 +174,119 @@ def image_source_candidate(image: Tag) -> str:
     if not raw and image.get("srcset"):
         raw = str(image["srcset"]).split(",", 1)[0].strip().split(" ", 1)[0]
     return str(raw or "")
+
+
+def _ueditor_prefix_text(node: Tag | NavigableString) -> str | None:
+    if isinstance(node, NavigableString):
+        return None if isinstance(node, Comment) else str(node)
+    if node.name != "span" or set(node.attrs) - {"style"} or is_hidden(node):
+        return None
+    parts = [_ueditor_prefix_text(child) for child in node.children]
+    return "".join(parts) if all(part is not None for part in parts) else None
+
+
+def is_legacy_ueditor_attachment_icon(image: Tag, base_url: str) -> bool:
+    """Match an empty UEditor file icon directly before its named document link.
+
+    Only remove icons whose numeric source host and non-default port make the
+    image unavailable to the public image archive. The link remains visible.
+    """
+    raw_source = str(image.get("src") or "")
+    if (
+        image.name != "img"
+        or "filetypeimages/icon_" not in raw_source.casefold()
+        or any(
+            str(image.get(name) or "").strip()
+            for name in ("alt", "title", "aria-label", "data-title", "data-caption", "longdesc")
+        )
+        or any(
+            image.has_attr(name)
+            for name in ("data-src", "data-original", "data-lazy-src", "srcset")
+        )
+        or image.find_parent("a") is not None
+    ):
+        return False
+
+    source = normalize_url(raw_source, base_url)
+    if not source:
+        return False
+    try:
+        parts = urlsplit(source)
+        hostname = parts.hostname
+        port = parts.port
+        if (
+            parts.scheme not in {"http", "https"}
+            or parts.username is not None
+            or parts.password is not None
+            or parts.query
+            or parts.fragment
+            or not hostname
+            or port is None
+            or port == (443 if parts.scheme == "https" else 80)
+        ):
+            return False
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+
+    icon = _UEDITOR_ATTACHMENT_ICON.search(parts.path)
+    if icon is None:
+        return False
+    # Allow only a generic attachment marker before the icon. Other text may be
+    # a caption, so retain the image when it appears in that context.
+    prefix_parts = []
+    for sibling in image.previous_siblings:
+        prefix_part = _ueditor_prefix_text(sibling)
+        if prefix_part is None:
+            return False
+        prefix_parts.append(prefix_part)
+    prefix = "".join(reversed(prefix_parts)).strip()
+    if prefix and prefix not in _UEDITOR_ATTACHMENT_PREFIXES:
+        return False
+
+    # The anchor must be the only content after the icon, avoiding prose after it.
+    anchor = image.next_sibling
+    while (
+        isinstance(anchor, NavigableString)
+        and not isinstance(anchor, Comment)
+        and not str(anchor).strip()
+    ):
+        anchor = anchor.next_sibling
+    if not isinstance(anchor, Tag) or anchor.name != "a" or not anchor.has_attr("href"):
+        return False
+    for sibling in anchor.next_siblings:
+        if (
+            not isinstance(sibling, NavigableString)
+            or isinstance(sibling, Comment)
+            or str(sibling).strip()
+        ):
+            return False
+    if anchor.get("download") is not None or anchor.get("role", "").casefold() == "button":
+        return False
+    if any(
+        any(marker in str(name).casefold() for marker in ("btn", "button", "download", "attach"))
+        for name in anchor.get("class", [])
+    ):
+        return False
+    label = " ".join(anchor.get_text(" ", strip=True).split())
+    if not label or anchor.find(["a", "button", "img", "script", "style"]):
+        return False
+    figure = image.find_parent("figure")
+    if (
+        figure is not None
+        and (caption := figure.find("figcaption"))
+        and caption.get_text(strip=True)
+    ):
+        return False
+
+    target = normalize_url(str(anchor["href"]), base_url)
+    if not target or not document_asset_url(target):
+        return False
+    target_parts = urlsplit(target)
+    suffix = splitext(target_parts.path)[1].casefold()
+    label_suffix = splitext(label)[1].casefold()
+    kind = icon.group("kind").casefold()
+    return suffix in _UEDITOR_ICON_SUFFIXES[kind] and label_suffix == suffix
 
 
 def is_vsb_undefined_image(image: Tag) -> bool:
@@ -2179,6 +2313,10 @@ def _prepare_soup(
     strip_selectors: tuple[str, ...],
 ) -> BeautifulSoup:
     soup = BeautifulSoup(_restore_escaped_tags(html), "html.parser")
+    if "filetypeimages/icon_" in html.casefold():
+        for image in soup.find_all("img"):
+            if is_legacy_ueditor_attachment_icon(image, base_url):
+                image.decompose()
     if "undefined" in html:
         for image in soup.find_all("img"):
             if is_vsb_undefined_image(image):
