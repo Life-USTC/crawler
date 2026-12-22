@@ -623,6 +623,125 @@ class ExtractTests(unittest.TestCase):
             ["https://www.ustc.edu.cn/__local/timetable.jpg"],
         )
 
+    def test_nsrl_empty_read_area_does_not_promote_recommendation_portlet(self) -> None:
+        url = "http://www.nsrl.ustc.edu.cn/2021/0302/c24766a474598/page.htm"
+        html = """
+        <html><head><title>Article detail</title></head><body>
+        <div class="infobox clearfix">
+          <div frag="窗口12" portletmode="simpleNews">
+            <div class="tt"><span>最新推荐</span></div>
+            <div class="con news_text"><div id="wp_news_w12"><ul class="news_list">
+              <li><a href="/2021/0301/c24766a474500/page.htm">Recommended article one</a></li>
+              <li><a href="/2021/0301/c24766a474501/page.htm">Recommended article two</a></li>
+              <li><a href="/2021/0301/c24766a474502/page.htm">Recommended article three</a></li>
+              <li><a href="/2021/0301/c24766a474503/page.htm">Recommended article four</a></li>
+              <li><a href="/2021/0301/c24766a474504/page.htm">Recommended article five</a></li>
+              <li><a href="/2021/0301/c24766a474505/page.htm">Recommended article six</a></li>
+            </ul></div><div class="more"><a href="/list.htm"><img src="/images/more.png" alt="More"></a></div></div>
+          </div>
+          <div class="entry"><div class="read"></div></div>
+        </div>
+        </body></html>
+        """
+
+        page = extract_page(url, html, source_id="unit-www-nsrl-ustc-edu-cn")
+
+        self.assertIsNone(page.article)
+        self.assertEqual(page.images, [])
+        self.assertIn("https://www.nsrl.ustc.edu.cn/2021/0301/c24766a474500/page.htm", page.links)
+        self.assertIn("https://www.nsrl.ustc.edu.cn/list.htm", page.links)
+
+    def test_nsrl_empty_read_guard_preserves_real_body_payloads(self) -> None:
+        url = "https://www.nsrl.ustc.edu.cn/2021/0302/c24766a474598/page.htm"
+        cases = (
+            (
+                '<div class="wp_articlecontent"><h2>Photo report</h2>'
+                '<p><img src="/images/report.jpg" alt="Photo"></p></div>',
+                "https://www.nsrl.ustc.edu.cn/images/report.jpg",
+                None,
+                "Photo report",
+            ),
+            (
+                '<div class="wp_articlecontent"><h2>Document notice</h2>'
+                '<a href="/files/notice.pdf">Notice PDF</a></div>',
+                None,
+                "https://www.nsrl.ustc.edu.cn/files/notice.pdf",
+                "Document notice",
+            ),
+            (
+                '<div class="wp_articlecontent"><img src="/images/album.jpg" alt=""></div>',
+                "https://www.nsrl.ustc.edu.cn/images/album.jpg",
+                None,
+                None,
+            ),
+        )
+        for body, image_url, document_url, heading in cases:
+            with self.subTest(image=image_url, document=document_url):
+                html = f"""
+                <html><head><title>Article detail</title></head><body>
+                <div class="infobox clearfix">
+                  <div frag="窗口12" portletmode="simpleNews">
+                    <div class="tt"><span>最新推荐</span></div>
+                    <div class="con news_text"><div id="wp_news_w12"><a href="/2021/0301/c24766a474500/page.htm">Recommended</a></div>
+                      <div class="more"><a href="/list.htm"><img src="/images/more.png" alt="More"></a></div>
+                    </div>
+                  </div>
+                  <div class="entry"><div class="read">{body}</div></div>
+                </div>
+                </body></html>
+                """
+                page = extract_page(url, html, source_id="unit-www-nsrl-ustc-edu-cn")
+
+                self.assertIsNotNone(page.article)
+                assert page.article is not None
+                if heading:
+                    self.assertIn(heading, page.article.body_markdown)
+                if image_url:
+                    self.assertIn(image_url, [image.url for image in page.article.images])
+                if document_url:
+                    self.assertIn(document_url, page.links)
+
+    def test_nsrl_empty_read_guard_keeps_content_sibling_attachments(self) -> None:
+        url = "https://www.nsrl.ustc.edu.cn/2021/0302/c24766a474598/page.htm"
+        html = """
+        <html><head><title>Article detail</title></head><body><div class="infobox">
+          <div portletmode="simpleNews"><div class="tt">最新推荐</div>
+            <div class="con news_text"><a href="/2021/0301/c24766a474500/page.htm">Recommended</a>
+              <div class="more"><a href="/list.htm"><img src="/images/more.png" alt="More"></a></div>
+            </div>
+          </div>
+          <div class="entry"><div class="read"></div>
+            <div class="attachments"><a href="/files/report.pdf">Report PDF</a></div>
+          </div>
+        </div></body></html>
+        """
+
+        page = extract_page(url, html, source_id="unit-www-nsrl-ustc-edu-cn")
+
+        self.assertIsNotNone(page.article)
+        assert page.article is not None
+        self.assertIn("https://www.nsrl.ustc.edu.cn/files/report.pdf", page.links)
+        self.assertIn("Report PDF", page.article.body_markdown)
+
+    def test_nsrl_empty_read_guard_requires_matching_recommendation_widget(self) -> None:
+        url = "https://www.nsrl.ustc.edu.cn/2021/0302/c24766a474598/page.htm"
+        html = """
+        <html><head><title>Article detail</title></head><body>
+          <div class="entry"><div class="read"></div>
+            <div class="article-copy"><h2>Actual article heading</h2>
+              <p>This separate article content must remain available to extraction.</p>
+            </div>
+          </div>
+        </body></html>
+        """
+
+        page = extract_page(url, html, source_id="unit-www-nsrl-ustc-edu-cn")
+
+        self.assertIsNotNone(page.article)
+        assert page.article is not None
+        self.assertIn("Actual article heading", page.article.body_markdown)
+        self.assertIn("separate article content", page.article.body_text)
+
     def test_legacy_content_in_row_after_empty_placeholder(self) -> None:
         html = """
         <html><head><title>关于学校统一短信平台开通的通知-中国科学技术大学</title></head>

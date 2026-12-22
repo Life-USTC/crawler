@@ -23,6 +23,12 @@ ZHC_SOURCE_ID = "supplemental-zhc"
 _ZHC_LISTING_PATH = re.compile(r"/[a-z0-9_]+/list\.htm")
 _ZHC_ARTICLE_PATH = re.compile(r"/20\d{2}/\d{4}/c\d+a\d+/page\.htm")
 _ZHC_NON_CONTENT_TAGS = {"nav", "aside", "header", "footer", "template", "noscript"}
+NSRL_SOURCE_ID = "unit-www-nsrl-ustc-edu-cn"
+_NSRL_ARTICLE_PATH = re.compile(r"/20\d{2}/\d{4}/c\d+a\d+/page\.htm", re.I)
+_ARTICLE_PAYLOAD_SELECTOR = (
+    "a[href], img, picture, video, audio, source, iframe, object, embed, script, "
+    "[pdfsrc], [swsrc], [vurl], [sudy-wp-src]"
+)
 
 
 class ZHCRollingListingItem(NamedTuple):
@@ -1260,6 +1266,52 @@ def _content_root(soup: BeautifulSoup, base_url: str) -> Tag:
     return soup.body or soup
 
 
+def _empty_nsrl_read_area(soup: BeautifulSoup, url: str, source_id: str) -> Tag | None:
+    """Return the empty VSB reading area on a known NSRL detail shell.
+
+    NSRL can retain its simple-news portlets after the article's reading area
+    has been emptied. Those page-wide recommendations must not become a
+    fallback article; any text, link, media, or embedded payload in the reader
+    keeps the normal extraction path.
+    """
+    if source_id != NSRL_SOURCE_ID:
+        return None
+    try:
+        parts = urlsplit(normalize_url(url))
+    except ValueError:
+        return None
+    if parts.hostname != "www.nsrl.ustc.edu.cn" or not _NSRL_ARTICLE_PATH.fullmatch(parts.path):
+        return None
+    if not any(
+        (heading := widget.select_one(".tt, .tt1")) is not None
+        and heading.get_text(" ", strip=True) == "最新推荐"
+        and widget.select_one(".news_text") is not None
+        and widget.select_one(".more a[href]") is not None
+        for widget in soup.select('[portletmode="simpleNews"]')
+    ):
+        return None
+
+    readers = soup.select(".entry .read")
+    if len(readers) != 1:
+        return None
+    reader = readers[0]
+    if reader.get_text(" ", strip=True) or reader.select_one(_ARTICLE_PAYLOAD_SELECTOR):
+        return None
+    entry = reader.find_parent(class_="entry")
+    if (
+        entry is None
+        or entry.get_text(" ", strip=True)
+        or entry.select_one(_ARTICLE_PAYLOAD_SELECTOR)
+    ):
+        return None
+    # A separately emitted VSB content block is still authoritative even if
+    # the conventional .entry .read wrapper is empty.
+    for content in soup.select(".wp_articlecontent, #wp_articlecontent"):
+        if content.get_text(" ", strip=True) or content.select_one(_ARTICLE_PAYLOAD_SELECTOR):
+            return None
+    return reader
+
+
 def _article_attachment_footer(node: Tag, base_url: str) -> bool:
     # Some WebPlus articles put the application forms in a Bootstrap card
     # footer directly inside the article. The generic footer rule removes
@@ -1806,6 +1858,9 @@ def extract_page(
         or parse_date(_label_value(date_text, r"更新时间|修改时间"))
     )
     root = _content_root(soup, url)
+    empty_nsrl_read = _empty_nsrl_read_area(soup, url, source_id)
+    if empty_nsrl_read is not None:
+        root = empty_nsrl_read
     root_is_fallback = root is soup.body or root is soup
     # VSB puts player metadata on ordinary images too. Their real sources
     # are handled by image extraction, never as embedded documents.
@@ -1877,16 +1932,17 @@ def extract_page(
         if author and len(author) >= 4 and keywords_meta and author in keywords_meta:
             author = ""
     summary = _article_summary(soup, source_id, article_ld.get("description"))
-    images = _image_refs(root, url)
+    images = [] if empty_nsrl_read is not None else _image_refs(root, url)
     known_images = {image.url for image in images}
     for target in image_source_urls(body_html, base_url=url):
         if target not in known_images:
             known_images.add(target)
             images.append(ImageRef(url=target))
-    for target in player_images:
-        if target not in known_images:
-            known_images.add(target)
-            images.append(ImageRef(url=target))
+    if empty_nsrl_read is None:
+        for target in player_images:
+            if target not in known_images:
+                known_images.add(target)
+                images.append(ImageRef(url=target))
     for image in images:
         image.article_url = canonical or url
     links = []
@@ -1986,6 +2042,10 @@ def extract_page(
             and not attachment_shell
             and not listing_url
         )
+    if empty_nsrl_read is not None:
+        # Keep the page's links available for discovery, but never turn its
+        # surrounding recommendation portlet into a content record.
+        is_article = False
     metadata_only = body_text.replace(title, "", 1) if title else body_text
     metadata_only = re.sub(
         r"(?:发布时间|阅读次数|浏览次数|上一篇|下一篇|上一条|下一条|来源|作者)\s*[:：]?",
