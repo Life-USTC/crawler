@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from collections import Counter, defaultdict
+from html import unescape
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -45,6 +46,12 @@ _GRADUATE_UPLOAD = re.compile(
     r"https://gradschool\.ustc\.edu\.cn/static/upload/article/ueditor/[a-z0-9_/-]+\.rar", re.I
 )
 _GRADUATE_ARCHIVE_LABELS = {"Attachment.rar": "附件", "申请材料.rar": "申请材料"}
+_FCK_UPLOAD = re.compile(
+    r"/_upload/article/files/[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{28}/W0[0-9]{20}\.(pdf|doc)",
+    re.I,
+)
+_FCK_FIELDS = {"_fcksavedurl", "a", "href", "oldsrc", "target"}
+_FCK_FILE_TYPES = {"application/pdf": ".pdf", "application/msword": ".doc"}
 _FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"}, {".zip"}, {".rar"})
 
 
@@ -169,6 +176,51 @@ def _safe_link_name(link: Tag, suffix: str) -> str | None:
         return None
     label = " ".join(link.get_text(" ", strip=True).split())
     return _safe_filename(label, suffix)
+
+
+def _fckeditor_filename(link: Tag, suffix: str) -> str | None:
+    attrs = link.attrs
+    href = str(attrs.get("href", ""))
+    saved = str(attrs.get("_fcksavedurl", ""))
+    if (
+        attrs.get("a") != ""
+        or attrs.get("oldsrc") != href
+        or not (upload := _FCK_UPLOAD.fullmatch(href))
+        or "." + upload[1].lower() != suffix.lower()
+        or not re.fullmatch(r"[a-zA-Z]:\\[^/<>\x00-\x1f\x7f]{1,255}", saved)
+        or link.find(True)
+        or link.find_parent(("a", "code", "pre", "script", "style", "template", "noscript"))
+        or any(is_hidden(node) for node in (link, *link.parents))
+    ):
+        return None
+
+    # The saved Windows path is evidence only. Never return its directories.
+    basename = saved.rsplit("\\", 1)[1]
+    if Path(basename).suffix.lower() != suffix.lower():
+        return None
+    fields = attrs.keys() - _FCK_FIELDS
+    endings = [key for key in fields if key.endswith("<")]
+    if len(endings) != 1 or any(attrs[key] != "" for key in fields):
+        return None
+    ending = unescape(endings[0][:-1]).strip()
+    if attrs.get("target") not in {None, "_blank", ending}:
+        return None
+    label = _safe_filename(ending, suffix)
+    saved_name = _safe_filename(basename, suffix)
+    if len(fields) == 1:
+        if label and saved_name and label.casefold() == saved_name.casefold():
+            return saved_name
+        # HTML parsing case-folds attribute names. A conflicting Latin
+        # caption cannot supply its original spelling from the attribute.
+        return label if not re.search(r"[a-z]", Path(ending).stem, re.I) else None
+
+    # Serialized attributes can be reordered. Only the saved basename
+    # supplies word order, and every word must be visible in the broken tag.
+    words = Path(basename).stem.casefold().split()
+    if not saved_name or not words or ending.casefold() != words[-1]:
+        return None
+    prefix = (unescape(key).strip().casefold() for key in fields if key != endings[0])
+    return saved_name if Counter([*prefix, ending.casefold()]) == Counter(words) else None
 
 
 def _exact_caption_filename(link: Tag, url: str, suffix: str) -> str | None:
@@ -533,6 +585,7 @@ def attachment_titles(
     by_url: dict[str, set[str]] = defaultdict(set)
     appendix_urls: set[str] = set()
     suffixes = {}
+    fckeditor_assets: set[str] = set()
     base = article.source_page_url or article.url
     for obj in objects:
         if obj.kind == "asset" and obj.source_url and "@" not in obj.source_url:
@@ -540,7 +593,10 @@ def attachment_titles(
             if appendices and (url := vsb_appendix_url(obj.source_url, base)):
                 appendix_urls.add(url)
             if obj.filename and Path(obj.filename).stem == obj.sha256:
-                suffixes[obj.sha256] = Path(obj.filename).suffix
+                suffix = Path(obj.filename).suffix
+                suffixes[obj.sha256] = suffix
+                if _FCK_FILE_TYPES.get(obj.content_type) == suffix.lower():
+                    fckeditor_assets.add(obj.sha256)
     if not suffixes:
         return {}
     for url, digest in aliases.items():
@@ -553,6 +609,7 @@ def attachment_titles(
     # same bytes take precedence over the editor's fallback.
     choices: dict[str, set[str | None]] = defaultdict(set)
     captions: dict[str, set[str | None]] = defaultdict(set)
+    fckeditor_names: dict[str, set[str | None]] = defaultdict(set)
     contextual_digests: set[str] = set()
     version_names_by_table: dict[int, dict[int, str]] = {}
     soup = BeautifulSoup(article.body_html, "html.parser")
@@ -570,6 +627,12 @@ def attachment_titles(
         suffix = suffixes.get(digest)
         if suffix is None:
             continue
+        if (
+            digest in fckeditor_assets
+            and link.has_attr("_fcksavedurl")
+            and not link.get_text(strip=True)
+        ):
+            fckeditor_names[digest].add(_fckeditor_filename(link, suffix))
         if (
             link.get("title")
             or link.has_attr("sudyfile-attr")
@@ -634,6 +697,11 @@ def attachment_titles(
         for digest, names in captions.items()
         if choices[digest] == {None} and len(names) == 1 and (name := next(iter(names)))
     }
+    final_captions.update(
+        (digest, name)
+        for digest, names in fckeditor_names.items()
+        if not choices[digest] and len(names) == 1 and (name := next(iter(names)))
+    )
     if not aliases and (
         qualified := _graduate_archive_filename(article, base, objects, anchors, final_captions)
     ):
