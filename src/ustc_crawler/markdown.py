@@ -176,6 +176,15 @@ def image_source_candidate(image: Tag) -> str:
     return str(raw or "")
 
 
+def _ueditor_prefix_text(node: Tag | NavigableString) -> str | None:
+    if isinstance(node, NavigableString):
+        return None if isinstance(node, Comment) else str(node)
+    if node.name != "span" or set(node.attrs) - {"style"} or is_hidden(node):
+        return None
+    parts = [_ueditor_prefix_text(child) for child in node.children]
+    return "".join(parts) if all(part is not None for part in parts) else None
+
+
 def is_legacy_ueditor_attachment_icon(image: Tag, base_url: str) -> bool:
     """Match an empty UEditor file icon directly before its named document link.
 
@@ -225,12 +234,13 @@ def is_legacy_ueditor_attachment_icon(image: Tag, base_url: str) -> bool:
         return False
     # Allow only a generic attachment marker before the icon. Other text may be
     # a caption, so retain the image when it appears in that context.
-    prefix_nodes = []
+    prefix_parts = []
     for sibling in image.previous_siblings:
-        if not isinstance(sibling, NavigableString) or isinstance(sibling, Comment):
+        prefix_part = _ueditor_prefix_text(sibling)
+        if prefix_part is None:
             return False
-        prefix_nodes.append(sibling)
-    prefix = "".join(str(node) for node in reversed(prefix_nodes)).strip()
+        prefix_parts.append(prefix_part)
+    prefix = "".join(reversed(prefix_parts)).strip()
     if prefix and prefix not in _UEDITOR_ATTACHMENT_PREFIXES:
         return False
 

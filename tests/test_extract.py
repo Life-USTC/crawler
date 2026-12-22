@@ -856,7 +856,8 @@ class ExtractTests(unittest.TestCase):
         target = "https://gradschool.ustc.edu.cn/static/upload/article/ueditor/form.rar"
         url = "http://hsss.ustc.edu.cn/2022/0602/c20043a557332/page.htm"
         html = f"""<html><head><title>研究生招生资料</title></head><body><article>
-        <p>附件：<img src="{icon}"> <a href="{target}">B类项目招生资料-2022.rar</a></p>
+        <p><span style="font-size: 18px;">附件：</span><img src="{icon}">
+        <a href="{target}">B类项目招生资料-2022.rar</a></p>
         <p>活动照片：</p><p><img src="{photo}" alt="现场照片"></p>
         <p>此处保留正文。</p>
         </article></body></html>"""

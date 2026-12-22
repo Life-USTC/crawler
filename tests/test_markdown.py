@@ -1859,7 +1859,10 @@ class HtmlToMarkdownTests(unittest.TestCase):
         base = "https://hsss.ustc.edu.cn/2022/0602/c20043a557332/page.htm"
         icon = "http://203.0.113.10:8081/UEditor/dialogs/attachment/fileTypeImages/icon_rar.gif"
         target = "https://gradschool.ustc.edu.cn/static/upload/article/ueditor/a.rar"
-        html = f'<p>附件：<img src="{icon}"> <a href="{target}">B类项目招生资料-2022.rar</a></p>'
+        html = (
+            f'<p><span style="font-size: 18px;">附件：</span><img src="{icon}"> '
+            f'<a href="{target}">B类项目招生资料-2022.rar</a></p>'
+        )
         sources = {image_source_hash(icon): icon}
 
         self.assertFalse(image_source_urls(html, base_url=base))
@@ -1906,6 +1909,15 @@ class HtmlToMarkdownTests(unittest.TestCase):
             ),
             "caption_before_icon": (
                 f'说明：<img src="{blocked_icon}"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "rich_meaningful_prefix": (
+                f'<span style="font-size: 18px;">相关资料：</span><img src="{blocked_icon}"> '
+                '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
+            ),
+            "linked_prefix": (
+                '<a href="https://hsss.ustc.edu.cn/more">附件：</a> '
+                f'<img src="{blocked_icon}"> '
                 '<a href="https://gradschool.ustc.edu.cn/forms/a.rar">A.rar</a>'
             ),
             "figure_caption": (
