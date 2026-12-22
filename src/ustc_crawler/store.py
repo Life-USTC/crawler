@@ -8,7 +8,7 @@ import os
 import tempfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from functools import cache
 from itertools import batched
 from pathlib import Path
@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from .archive_paths import archive_file, archive_path
 from .canonicalize import (
     asset_path_for_suffix,
+    document_asset_url,
     document_download_error,
     document_download_file_error,
     download_media_type,
@@ -672,7 +673,7 @@ class Store:
         rows = self._core.execute(
             f"""SELECT p.source_id,p.url,unixepoch(p.fetched_at) AS attempted
                 FROM pages p JOIN frontier f ON f.url=p.url
-                WHERE p.source_id IN ({marks}) AND f.status='pending'
+                WHERE p.source_id IN ({marks}) AND f.status='pending' AND f.source_id=p.source_id
                   AND p.depth <= 3 AND p.status=200 AND p.access_mode='public'
                   AND p.page_kind IN ('news_listing','feed')""",
             tuple(sorted(source_ids)),
@@ -684,6 +685,31 @@ class Store:
             attempted = row["attempted"] or 0
             source_id = row["source_id"]
             attempts[source_id] = min(attempts.get(source_id, attempted), attempted)
+        return attempts
+
+    def recent_secondary_page_attempts(self, source_ids: set[str], since: int) -> dict[str, int]:
+        """Find recent page requests without counting document-only recovery."""
+        if not source_ids:
+            return {}
+        marks = ",".join("?" for _ in source_ids)
+        # The source/time index stores the ISO timestamp, including its local
+        # offset. Widen the index range by one date, then compare UTC seconds.
+        first_day = datetime.fromtimestamp(since, UTC).date() - timedelta(days=1)
+        rows = self._core.execute(
+            f"""SELECT source_id,url,final_url,unixepoch(fetched_at) AS attempted
+                FROM pages WHERE source_id IN ({marks})
+                  AND fetched_at >= ? AND page_kind <> 'document'""",
+            (*sorted(source_ids), first_day.isoformat()),
+        ).fetchall()
+        attempts: dict[str, int] = {}
+        for row in rows:
+            attempted = row["attempted"]
+            if attempted is None or attempted < since:
+                continue
+            if document_asset_url(row["url"]) or document_asset_url(row["final_url"] or ""):
+                continue
+            source_id = row["source_id"]
+            attempts[source_id] = max(attempts.get(source_id, 0), attempted)
         return attempts
 
     def pending_public_documents(self, source_ids: set[str]) -> list[RowMapping]:

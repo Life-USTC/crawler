@@ -317,7 +317,8 @@ class AsyncCrawler:
         if secondary:
             primary, _ = load_config(self.options.config_path)
             primary_ids = {source.id for source in primary if not source.discovery_only}
-            now = time.time()
+            secondary_ids = eligible_sources.keys() - primary_ids
+            now = int(time.time())
             owners = {}
             for source in eligible_sources.values():
                 if source.id in primary_ids:
@@ -329,26 +330,39 @@ class AsyncCrawler:
                     if self._source_for_url(url) == source:
                         owners[url] = source.id
 
-            due = []
             attempts = self.store.last_seed_attempts(owners)
-            pending = self.store.pending_listing_attempts(set(attempts))
-            for source_id, last_attempt in attempts.items():
-                last_attempt = min(last_attempt, pending.get(source_id, last_attempt))
+            pending = self.store.pending_listing_attempts(secondary_ids)
+            ready_since = {}
+            for source_id in attempts.keys() | pending.keys():
+                last_due_check = min(attempts.get(source_id, now), pending.get(source_id, now))
                 interval = (
                     DISCOVERY_CRAWL_INTERVAL_SECONDS
                     if eligible_sources[source_id].discovery_only
                     else SECONDARY_CRAWL_INTERVAL_SECONDS
                 )
-                if now - last_attempt >= interval:
-                    due.append((last_attempt, source_id, last_attempt + interval))
-            normal = [source_id for _, source_id, _ in sorted(due)[:secondary]]
-            candidates = set(eligible_sources).difference(primary_ids, normal[: secondary - 1])
+                if last_due_check + interval <= now:
+                    ready_since[source_id] = last_due_check + interval
+
+            visited = self.store.recent_secondary_page_attempts(
+                set(ready_since), now - DISCOVERY_CRAWL_INTERVAL_SECONDS
+            )
+            # Old pending listings keep a source eligible, even when another
+            # page from that source already used a recent crawl opportunity.
+            due = sorted(
+                (max(attempts.get(source_id, 0), visited.get(source_id, 0)), source_id)
+                for source_id in ready_since
+            )
+            normal = [source_id for _, source_id in due[:secondary]]
+            candidates = secondary_ids.difference(normal[: secondary - 1])
             if recovery := self._secondary_document_recovery(candidates):
                 source_id, urls, waiting_since = recovery
-                # With one slot, compare when discovery and document work became
-                # due. With more slots, leave the other slots to normal discovery.
-                next_discovery = min((ready for _, _, ready in due), default=float("inf"))
-                if secondary > 1 or waiting_since < next_discovery:
+                next_normal_wait = float("inf")
+                if due:
+                    last_visit, next_source = due[0]
+                    next_normal_wait = max(last_visit, ready_since[next_source])
+                # With one slot, compare recovery with the next normal source,
+                # taking into account when that source last used a request.
+                if secondary > 1 or waiting_since < next_normal_wait:
                     self.recovery_source = source_id
                     self.recovery_documents = urls
                     normal = [*normal[: secondary - 1], source_id]

@@ -1,11 +1,11 @@
 import asyncio
 import json
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from tests.support import store_core
-from ustc_crawler.crawl import AsyncCrawler, CrawlOptions
+from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, run_crawl
 from ustc_crawler.models import FetchResponse, PageDocument, SourceConfig
 
 
@@ -282,6 +282,128 @@ def test_secondary_source_continues_overdue_current_channels_after_seed_check(
             await crawler.close()
 
     asyncio.run(run())
+
+
+def test_secondary_crawl_rotates_after_real_requests_with_overdue_listings(
+    make_store, make_source_config, monkeypatch, tmp_path
+):
+    def source(name, *, with_seed=True, discovery_only=False):
+        host = f"{name}.example.test"
+        return make_source_config(
+            id=name,
+            allowed_hosts=[host],
+            seed_urls=[f"https://{host}/"] if with_seed else [],
+            discovery_only=discovery_only,
+        )
+
+    recent, first, second = [source(name) for name in ("a-recent", "b-first", "c-second")]
+    seedless = source("d-seedless", with_seed=False)
+    discovery = source("e-discovery", discovery_only=True)
+    dormant = source("f-dormant", with_seed=False)
+    primary = source("primary")
+    supplemental = [recent, first, second, seedless, discovery, dormant]
+    store = make_store([primary, *supplemental])
+    units = tmp_path / "units.json"
+    units.write_text('{"units":[]}', encoding="utf-8")
+    now = datetime(2026, 12, 23, tzinfo=UTC)
+    observed_at = now
+
+    class CrawlClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return observed_at.astimezone(tz)
+
+    monkeypatch.setattr("ustc_crawler.crawl.time.time", lambda: observed_at.timestamp())
+    monkeypatch.setattr("ustc_crawler.crawl.datetime", CrawlClock)
+    monkeypatch.setattr("ustc_crawler.store.utc_now", lambda: observed_at.isoformat())
+    monkeypatch.setattr(
+        "ustc_crawler.crawl.load_config",
+        lambda path, include_supplemental=False: (
+            [primary, *supplemental] if include_supplemental else [primary],
+            "",
+        ),
+    )
+
+    def capture(config, url, *, page_kind="news_listing", status=200):
+        store.enqueue(url, config.id, 2, "", 300)
+        store.save_page(
+            PageDocument(
+                requested_url=url,
+                final_url=url,
+                status=status,
+                content_type="text/html",
+                fetched_at=observed_at.isoformat(),
+                title="",
+                canonical_url=url,
+                html="",
+                links=[],
+                images=[],
+                page_kind=page_kind,
+                access_mode="public",
+            ),
+            config.id,
+            2,
+        )
+
+    for config, age in ((recent, 1), (first, 96), (second, 96), (discovery, 144)):
+        observed_at = now - timedelta(hours=age)
+        seed = config.seed_urls[0]
+        store.enqueue(seed, config.id)
+        store.mark_done(seed)
+    # If the attachment-only request counted as a visit, this source would
+    # lose its tie with the other equally old seed.
+    observed_at = now - timedelta(seconds=1)
+    failed_pdf = first.seed_urls[0] + "form.pdf"
+    capture(first, failed_pdf, page_kind="error", status=503)
+    store.mark_done(failed_pdf, "HTTP 503")
+
+    observed_at = now - timedelta(days=12)
+    capture(recent, recent.seed_urls[0] + "112/list.htm")
+    for channel in (201, 202):
+        capture(seedless, f"https://{seedless.allowed_hosts[0]}/{channel}/list.htm")
+    observed_at = now - timedelta(days=6)
+    capture(discovery, discovery.seed_urls[0] + "312/list.htm")
+    observed_at = now - timedelta(days=30)
+    capture(dormant, f"https://{dormant.allowed_hosts[0]}/410/list18.htm")
+
+    requested = []
+
+    async def fetch(self, url, **kwargs):
+        requested.append(url)
+        return FetchResponse(
+            requested_url=url,
+            final_url=url,
+            status=503,
+            content_type="text/html",
+            headers={},
+            body=b"",
+            error="HTTP 503",
+        )
+
+    monkeypatch.setattr("ustc_crawler.crawl.Fetcher.fetch", fetch)
+    options = CrawlOptions(
+        db_path=str(store.db_path),
+        data_dir=str(store.data_dir),
+        units_path=str(units),
+        incremental=True,
+        news_first=False,
+        secondary_sources=1,
+        max_pages=1,
+        max_pages_per_source=1,
+        concurrency=1,
+        delay=0,
+    )
+    for cycle, expected in enumerate((seedless, first, second, recent, seedless)):
+        observed_at = now + timedelta(minutes=cycle)
+        result = run_crawl(options)
+        assert result["secondary_sources"] == [expected.id]
+        assert result["processed"] == 1
+        assert requested[-1].startswith(f"https://{expected.allowed_hosts[0]}/")
+        if expected in (first, second, recent):
+            # The sitemap consumes the only request. Its failed attempt
+            # still advances the source even though its seed stays pending.
+            assert requested[-1].endswith("sitemap.xml")
+            assert store.last_seed_attempt(expected.id, expected.seed_urls) < now.timestamp()
 
 
 def test_listing_evidence_counts_distinct_article_paths_not_navigation_or_host_names():
