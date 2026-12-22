@@ -948,6 +948,73 @@ class HtmlToMarkdownTests(unittest.TestCase):
                 for label in ("相册", "说明", "作者"):
                     self.assertIn(label, md)
 
+    def test_trailing_nested_items_restore_readable_tables_and_bulletin_content(self) -> None:
+        base = "https://example.org/"
+        photo = base + "photo.jpg"
+        items = (
+            '<a href="/start">简介</a>',
+            "报名条件",
+            "准备资料",
+            "填报时间",
+            "<table><tr><td>列甲</td><td>列乙</td></tr>"
+            "<tr><td>第一栏</td><td>第二栏</td></tr></table>"
+            "<h2>操作说明</h2><p><img src='/photo.jpg' alt='截图'></p>"
+            "<ul><li>内项一</li><li>内项二</li></ul>"
+            "<table><tr><td rowspan='2'>说明</td><td>甲</td></tr><tr><td>乙</td></tr></table>"
+            "<p><a href='/guide.pdf'>指引</a></p>",
+        )
+        html = "<ol>" + "".join(f"<li>{item}" for item in items) + "</li>" * len(items) + "</ol>"
+        md = html_to_markdown(
+            html,
+            base_url=base,
+            image_sources={image_source_hash(photo): photo},
+            strict_image_sources=True,
+        )
+        body = BeautifulSoup(MarkdownIt().enable("table").render(md), "html.parser")
+        root = body.find("ol")
+        bullets = root.find_all("li", recursive=False)
+        self.assertEqual(
+            [bullet.get_text(strip=True) for bullet in bullets[:-1]],
+            ["简介", "报名条件", "准备资料", "填报时间"],
+        )
+        self.assertEqual(
+            [cell.get_text() for cell in bullets[-1].select("table td")],
+            ["列甲", "列乙", "第一栏", "第二栏", "说明", "甲", "乙", ""],
+        )
+        self.assertEqual(
+            [node.get_text() for node in bullets[-1].select("ul > li")], ["内项一", "内项二"]
+        )
+        self.assertEqual(bullets[-1].find("h2").get_text(), "操作说明")
+        self.assertEqual(
+            [node.get("href") or node.get("src") for node in body.select("a, img")],
+            [base + "start", local_image_url(photo), base + "guide.pdf"],
+        )
+        self.assertIsNone(body.find("pre"))
+
+    def test_keep_real_nested_lists_and_ambiguous_item_boundaries(self) -> None:
+        examples = (
+            (
+                '<ol start="4"><li>外项<ul><li>内项</li></ul></li><li>后项</li></ol>',
+                "4. 外项\n   - 内项\n5. 后项",
+            ),
+            (
+                "<ol><li>前段<li>中段</li><p>尾注</p></li><li>后项</li></ol>",
+                "1. 前段- 中段\n\n   尾注\n2. 后项",
+            ),
+            (
+                "<ul><li>前段<li>中段</li><li>后段</li></li></ul>",
+                "- 前段- 中段\n  - 后段",
+            ),
+            ('<ul><li>前段<li class="hint">中段</li></li></ul>', "- 前段- 中段"),
+            (
+                "<pre><code><ol><li>示例<li>仍是示例</li></li></ol></code></pre>",
+                "```\n1. 示例- 仍是示例\n```",
+            ),
+        )
+        for html, expected in examples:
+            with self.subTest(html=html):
+                self.assertEqual(html_to_markdown(html), expected)
+
     def test_table_code_stays_code(self) -> None:
         url = "https://example.ustc.edu.cn/photo.jpg"
         md = html_to_markdown(

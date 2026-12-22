@@ -866,6 +866,29 @@ def _absolutize_images(
             image.decompose()
 
 
+def _repair_nested_list_items(soup: BeautifulSoup) -> None:
+    """Restore sibling items saved as a chain of direct li children."""
+    for item in soup.find_all("li"):
+        parent = item.parent
+        if parent is None or parent.name != "li" or parent.attrs or item.attrs:
+            continue
+        group = parent.parent
+        if (
+            group is None
+            or group.name not in {"ol", "ul"}
+            or group.attrs
+            or parent.find_parent(["a", "table", *_VERBATIM_TAGS])
+            or parent.find("li", recursive=False) is not item
+            or any(
+                isinstance(sibling, Tag) or (not isinstance(sibling, Comment) and sibling.strip())
+                for sibling in item.next_siblings
+            )
+        ):
+            continue
+        # With a single trailing item, moving it keeps article content in order.
+        parent.insert_after(item)
+
+
 def _prepare_image_tables(soup: BeautifulSoup) -> None:
     """Keep image cells out of code fences and indented code blocks."""
     for table in soup.find_all("table"):
@@ -1774,6 +1797,7 @@ def html_to_markdown(
         base_url=base_url,
         strip_selectors=strip_selectors,
     )
+    _repair_nested_list_items(soup)
     if base_url:
         if "/webpic/" in html:
             _unwrap_migrated_icons(soup)
