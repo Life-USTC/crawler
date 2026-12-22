@@ -769,6 +769,67 @@ class Store:
             attempts[source_id] = max(attempts.get(source_id, 0), attempted)
         return attempts
 
+    def recent_publication_channels(self, seed_urls: set[str], now: datetime) -> dict[str, int]:
+        """Find public channels directly linked by seeds with verified recent articles."""
+        start = now - timedelta(days=14)
+        evidence = {}
+        for seeds in batched(sorted(seed_urls), 500):
+            marks = ",".join("?" for _ in seeds)
+            rows = self._core.execute(
+                f"""SELECT entry.source_url AS seed,home.final_url AS seed_target,channel.url,
+                           unixepoch(channel.fetched_at) AS checked,article.url AS article_url
+                    FROM links entry
+                    CROSS JOIN pages home ON home.url=entry.source_url
+                      AND home.source_id=entry.source_id
+                    CROSS JOIN pages channel ON channel.url=entry.target_url
+                      AND channel.source_id=entry.source_id
+                    CROSS JOIN links post ON post.source_url=channel.url
+                      AND post.source_id=channel.source_id
+                    CROSS JOIN articles article ON article.url=post.target_url
+                      AND article.source_id=channel.source_id
+                    CROSS JOIN pages detail ON
+                      detail.url=COALESCE(NULLIF(article.source_page_url,''),article.url)
+                      AND detail.source_id=article.source_id
+                    WHERE entry.source_url IN ({marks})
+                      AND home.status=200 AND home.access_mode='public' AND NOT home.blocked_by_robots
+                      AND channel.status=200 AND channel.access_mode='public'
+                      AND NOT channel.blocked_by_robots AND channel.final_url=channel.url
+                      AND channel.depth<=3 AND channel.page_kind IN ('news_listing','feed')
+                      AND article.publication_type IN ('news','notice')
+                      AND detail.status=200 AND detail.access_mode='public'
+                      AND NOT detail.blocked_by_robots AND detail.final_url=article.url
+                      AND detail.page_kind IN ('news_article','article')
+                      AND unixepoch(post.discovered_at) BETWEEN ? AND ?
+                      AND unixepoch(article.first_seen) BETWEEN ? AND ?
+                      AND date(article.published_at,'+8 hours') BETWEEN ? AND ?
+                      AND (length(article.published_at)=10 OR unixepoch(article.published_at)<=?)""",
+                (
+                    *seeds,
+                    int(start.timestamp()),
+                    int(now.timestamp()),
+                    int(start.timestamp()),
+                    int(now.timestamp()),
+                    start.date().isoformat(),
+                    now.date().isoformat(),
+                    int(now.timestamp()),
+                ),
+            ).fetchall()
+            for row in rows:
+                url = row["url"]
+                if (
+                    url not in evidence
+                    and row["checked"] is not None
+                    and normalize_url(url) == url
+                    and normalize_url(row["seed_target"] or "")
+                    and normalize_url(row["article_url"]) == row["article_url"]
+                    and not is_archive_listing(url)
+                    and same_origin(url, row["seed"])
+                    and same_origin(url, row["seed_target"] or "")
+                    and same_origin(url, row["article_url"])
+                ):
+                    evidence[url] = row["checked"]
+        return evidence
+
     def pending_public_documents(self, source_ids: set[str]) -> list[RowMapping]:
         """Find unfinished downloads that can justify another secondary visit."""
         if not source_ids:

@@ -88,6 +88,7 @@ MIN_DUPLICATE_BODY_BYTES = 2048
 MIN_DEDUP_BODY_TEXT_CHARS = 200
 SECONDARY_CRAWL_INTERVAL_SECONDS = 24 * 60 * 60
 DISCOVERY_CRAWL_INTERVAL_SECONDS = 7 * SECONDARY_CRAWL_INTERVAL_SECONDS
+type CrawlQueueItem = tuple[int, int, str, str, int, str]
 
 
 def _attachment_slots(limit: int) -> int:
@@ -265,9 +266,7 @@ class AsyncCrawler:
             spill_directory=Path(options.data_dir) / ".downloads",
             retain_large_videos=True,
         )
-        self.queue: asyncio.PriorityQueue[tuple[int, int, str, str, int, str]] = (
-            asyncio.PriorityQueue()
-        )
+        self.queue: asyncio.PriorityQueue[CrawlQueueItem] = asyncio.PriorityQueue()
         self.enqueued: set[str] = set()
         self._queue_sequence = 0
         self._promoted_documents: Counter[str] = Counter()
@@ -739,16 +738,13 @@ class AsyncCrawler:
             if source.id in self.sources:
                 if refresh:
                     self._queued_zhc_refreshes[url] = refresh
-                await self._queue_url(
-                    url,
-                    source,
-                    depth,
-                    parent,
-                    priority,
-                    linked_document=linked_document,
+                await self.queue.put(
+                    self._queue_item(
+                        url, source, depth, parent, priority, linked_document=linked_document
+                    )
                 )
 
-    async def _queue_url(
+    def _queue_item(
         self,
         url: str,
         source: SourceConfig,
@@ -757,7 +753,7 @@ class AsyncCrawler:
         priority: int,
         *,
         linked_document: bool,
-    ) -> None:
+    ) -> CrawlQueueItem:
         # Both the starting queue and newly accepted articles draw from one
         # allowance. Keep this temporary boost out of the persisted frontier.
         total = self.options.max_pages
@@ -780,7 +776,59 @@ class AsyncCrawler:
             priority = MAX_URL_PRIORITY + 1
             self._promoted_documents[source.id] += 1
         self._queue_sequence += 1
-        await self.queue.put((-priority, self._queue_sequence, url, source.id, depth, parent))
+        return -priority, self._queue_sequence, url, source.id, depth, parent
+
+    def _reserve_secondary_channels(self, items: list[CrawlQueueItem]) -> list[CrawlQueueItem]:
+        if not self.options.incremental or not self.options.secondary_sources or not items:
+            return items
+        budget = self.options.max_pages_per_source or self.options.max_pages
+        if self.options.max_pages:
+            budget = min(budget, self.options.max_pages // len(self.sources))
+        allowance = min(2, budget // 6)
+        if not allowance:
+            return items
+
+        seeds = {
+            source.id: {normalize_url(seed) for seed in source.seed_urls if seed}
+            for source in self.sources.values()
+            if not source.discovery_only and source.id != self.recovery_source
+        }
+        by_source: dict[str, list[CrawlQueueItem]] = {}
+        for item in items:
+            if item[3] in seeds:
+                by_source.setdefault(item[3], []).append(item)
+        sources_with_backlog = {
+            source_id for source_id, queued in by_source.items() if len(queued) > budget
+        }
+        seed_urls = {url for source_id in sources_with_backlog for url in seeds[source_id]}
+        recent = self.store.recent_publication_channels(seed_urls, datetime.now(SHANGHAI))
+        if not recent:
+            return items
+
+        promoted: dict[str, int] = {}
+        for source_id in sorted(sources_with_backlog):
+            order = sorted(by_source[source_id])
+            candidates = sorted(
+                (recent[url], url)
+                for _, _, url, _, _, _ in order[budget:]
+                if url in recent and url not in seeds[source_id]
+            )[:allowance]
+            if not candidates:
+                continue
+            # Keep the first scheduled seed ahead of these channels. Reserved
+            # documents still have a strictly higher priority.
+            for priority, _, url, _, _, _ in order[:budget]:
+                if url in seeds[source_id] and priority >= -MAX_URL_PRIORITY:
+                    promoted[url] = len(promoted)
+                    break
+            for _, url in candidates:
+                promoted[url] = len(promoted)
+        return [
+            (-MAX_URL_PRIORITY, promoted[item[2]] - len(promoted), *item[2:])
+            if item[2] in promoted
+            else item
+            for item in items
+        ]
 
     async def _seed_queue(self) -> None:
         rows = self.store.pending()
@@ -827,6 +875,7 @@ class AsyncCrawler:
             rows.sort(key=lambda row: row["url"] not in self.recovery_documents)
         # Use the same ordered frontier for deduplication and queueing. Workers
         # start after this pass, so every pending URL is known before discovery.
+        starting = []
         for row in rows:
             if row["source_id"] in self.sources:
                 self.enqueued.add(row["url"])
@@ -950,14 +999,18 @@ class AsyncCrawler:
                 self.store.set_frontier_priority(row["url"], priority)
             if refresh:
                 self._queued_zhc_refreshes[row["url"]] = refresh
-            await self._queue_url(
-                row["url"],
-                owner,
-                row["depth"],
-                row["discovered_from"] or "",
-                priority,
-                linked_document=linked_document,
+            starting.append(
+                self._queue_item(
+                    row["url"],
+                    owner,
+                    row["depth"],
+                    row["discovered_from"] or "",
+                    priority,
+                    linked_document=linked_document,
+                )
             )
+        for item in self._reserve_secondary_channels(starting):
+            await self.queue.put(item)
 
     async def _process(self, url: str, source_id: str, depth: int, parent: str) -> None:
         source = self.sources[source_id]
