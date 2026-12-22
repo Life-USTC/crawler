@@ -1039,6 +1039,45 @@ class ExtractTests(unittest.TestCase):
         self.assertIn("https://news.ustc.edu.cn/__local/news.mp4", page.links)
         self.assertIn("https://news.ustc.edu.cn/files/news.pdf", page.links)
 
+    def test_vsb_poster_pair_placeholder_labels_are_missing_only_for_verified_shape(self) -> None:
+        html = """<html><head><title>图片通知</title></head><body>
+        <div class="v_news_content"><p>普通文字 undefined 仍应保留。</p>
+        <table><tr><td><img src="/__local/poster.jpg" orisrc="/__local/original.jpg"
+        vurl="/_vsl/abcdef/01234567/12345" vsbhref="vurl"
+        alt="undefined" title="undefined"></td><td>图片说明</td></tr></table>
+        <p><img src="/__local/real.jpg" orisrc="/__local/real-original.jpg"
+        vurl="/_vsl/abcdef/01234567/23456" vsbhref="vurl"
+        alt="校园现场" title="现场照片"></p>
+        <p><img src="/__local/ordinary.jpg" alt="undefined" title="undefined"></p>
+        <p><script name="_videourl" vurl="/__local/clip.mp4?e=.mp4">showVsbVideo()</script></p>
+        </div></body></html>"""
+        url = "https://www.ustc.edu.cn/info/1364/21951.htm"
+        page = extract_page(url, html)
+        assert page.article is not None
+
+        images = {image.url.rsplit("/", 1)[-1]: image for image in page.article.images}
+        poster = images["poster.jpg"]
+        self.assertEqual((poster.alt, poster.title), ("", ""))
+        self.assertEqual(
+            (images["real.jpg"].alt, images["real.jpg"].title), ("校园现场", "现场照片")
+        )
+        self.assertEqual(
+            (images["ordinary.jpg"].alt, images["ordinary.jpg"].title), ("undefined", "undefined")
+        )
+        self.assertIn('alt="undefined"', page.article.body_html)
+        self.assertIn('title="undefined"', page.article.body_html)
+        root = "https://www.ustc.edu.cn"
+        poster_url = local_image_url(root + "/__local/poster.jpg")
+        ordinary_url = local_image_url(root + "/__local/ordinary.jpg")
+        self.assertIn(f"![]({poster_url})", page.article.body_markdown)
+        self.assertNotIn(f"![undefined]({poster_url})", page.article.body_markdown)
+        self.assertIn(f'![undefined]({ordinary_url} "undefined")', page.article.body_markdown)
+        self.assertIn("普通文字 undefined", page.article.body_markdown)
+        self.assertIn("图片说明", page.article.body_markdown)
+        self.assertIn(
+            "[视频](https://www.ustc.edu.cn/__local/clip.mp4?e=.mp4)", page.article.body_markdown
+        )
+
     def test_video_only_article_container_is_kept_as_an_asset_link(self) -> None:
         html = """
         <html><head><title>校友访谈-中国科学技术大学教育基金会</title></head><body>

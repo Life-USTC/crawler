@@ -1798,6 +1798,48 @@ class HtmlToMarkdownTests(unittest.TestCase):
             (source_url,),
         )
 
+    def test_only_verified_vsb_poster_placeholder_pair_is_removed_in_tables(self) -> None:
+        base = "https://www.ustc.edu.cn/info/1364/21951.htm"
+        sources = [
+            "https://www.ustc.edu.cn/__local/poster.jpg",
+            "https://www.ustc.edu.cn/__local/real.jpg",
+            "https://www.ustc.edu.cn/__local/valid-title.jpg",
+            "https://www.ustc.edu.cn/__local/ordinary.jpg",
+            "https://www.ustc.edu.cn/__local/malformed.jpg",
+        ]
+        images = {image_source_hash(url): url for url in sources}
+        html = """<p>正文中的 undefined 应保留。</p><table><tr>
+        <td><img src="/__local/poster.jpg" orisrc="/__local/original.jpg"
+        vurl="/_vsl/abcdef/01234567/12345" vsbhref="vurl"
+        alt="undefined" title="undefined"></td><td>图片说明</td>
+        <td><img src="/__local/real.jpg" orisrc="/__local/real-original.jpg"
+        vurl="/_vsl/abcdef/01234567/23456" vsbhref="vurl"
+        alt="现场照片" title="校园活动"></td>
+        <td><img src="/__local/valid-title.jpg" orisrc="/__local/valid-original.jpg"
+        vurl="/_vsl/abcdef/01234567/34567" vsbhref="vurl"
+        alt="Undefined" title="数学讲座"></td>
+        <td><img src="/__local/ordinary.jpg" alt="undefined" title="undefined"></td>
+        <td><img src="/__local/malformed.jpg" orisrc="/__local/original.jpg"
+        vurl="https://[invalid" vsbhref="vurl" alt="undefined" title="undefined"></td>
+        </tr></table>"""
+
+        md = html_to_markdown(html, base_url=base, image_sources=images, strict_image_sources=True)
+        poster = local_image_url(sources[0])
+        real = local_image_url(sources[1])
+        valid_title = local_image_url(sources[2])
+        ordinary = local_image_url(sources[3])
+        malformed = local_image_url(sources[4])
+
+        self.assertIn(f"![]({poster})", md)
+        self.assertNotIn(f"![undefined]({poster})", md)
+        self.assertIn(f'![现场照片]({real} "校园活动")', md)
+        self.assertIn(f'![Undefined]({valid_title} "数学讲座")', md)
+        self.assertIn(f'![undefined]({ordinary} "undefined")', md)
+        self.assertIn(f'![undefined]({malformed} "undefined")', md)
+        self.assertIn("正文中的 undefined", md)
+        self.assertIn("图片说明", md)
+        self.assertIn("|", md)
+
     def test_pdf_player_renders_attachment_link(self) -> None:
         html = (
             "<div class='wp_articlecontent'><p>"

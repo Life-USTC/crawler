@@ -27,6 +27,7 @@ from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, _is_xml, run_crawl
 from ustc_crawler.db.models import Article, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.http import Fetcher
+from ustc_crawler.markdown import local_image_url
 from ustc_crawler.models import FetchResponse, ImageRef, PageDocument
 from ustc_crawler.routing import SMILE_SOURCE_ID, is_smile_word_form
 from ustc_crawler.store import Store, article_bundle_path
@@ -1018,6 +1019,70 @@ def test_explicit_markdown_rebuild_refreshes_saved_image_sources(make_store):
     assert [img.url for img in snapshot.article.images] == [ROOT + "body.jpg"]
     assert "/api/publications/images/" in snapshot.article.body_markdown
     assert store.rebuild_markdown()["enqueued"] == 0
+
+
+def test_saved_vsb_placeholder_pair_rebuilds_clean_markdown_and_image_metadata(make_store):
+    store = make_store()
+    html = _html(urls=[]).replace(
+        "</article>",
+        '<figure><img src="/__local/poster.jpg" orisrc="/__local/original.jpg" '
+        'vurl="/_vsl/abcdef/01234567/12345" vsbhref="vurl" '
+        'alt="undefined" title="undefined"><figcaption>原始图片说明</figcaption></figure>'
+        '<p><img src="/__local/titled.jpg" orisrc="/__local/titled-original.jpg" '
+        'vurl="/_vsl/abcdef/01234567/23456" vsbhref="vurl" '
+        'alt="undefined" title="undefined"></p>'
+        "</article>",
+    )
+    article = extract_page(URL, html, "text/html", "news").article
+    assert article is not None
+    image_url = ROOT + "__local/poster.jpg"
+    article.images = [
+        ImageRef(
+            image_url,
+            alt="undefined",
+            title="undefined",
+            caption="原始图片说明",
+            article_url=article.url,
+        ),
+        ImageRef(
+            ROOT + "__local/titled.jpg",
+            alt="Undefined",
+            title="数学讲座",
+            caption="讲座现场",
+            article_url=article.url,
+        ),
+    ]
+    article.body_markdown = (
+        f"![undefined]({local_image_url(image_url)}) "
+        f"![undefined]({local_image_url(ROOT + '__local/titled.jpg')})"
+    )
+    store.save_article_and_enqueue_for_sync(article, document_urls=set())
+    _batch(store, "before-rebuild")
+    IngestionOutbox(store.database).mark_batch("before-rebuild", status="acked")
+
+    assert store.rebuild_markdown()["errors"] == 0
+    snapshot = store.sync_article_snapshot_page()[0].article
+    assert snapshot.body_markdown
+    assert "undefined" not in snapshot.body_markdown
+    assert 'alt="undefined"' in snapshot.body_html
+    assert 'title="undefined"' in snapshot.body_html
+    assert [(image.alt, image.title, image.caption) for image in snapshot.images] == [
+        ("", "", "原始图片说明"),
+        ("Undefined", "数学讲座", "讲座现场"),
+    ]
+    item = _batch(store, "after-rebuild").items[0]
+    metadata_by_url = {
+        item.image_sources[key]: value.model_dump(by_alias=True)
+        for key, value in item.image_metadata.items()
+    }
+    assert metadata_by_url == {
+        image_url: {"altText": None, "title": None, "caption": "原始图片说明"},
+        ROOT + "__local/titled.jpg": {
+            "altText": "Undefined",
+            "title": "数学讲座",
+            "caption": "讲座现场",
+        },
+    }
 
 
 def test_document_streams_keep_32_mib_inline_and_accept_larger_files(
