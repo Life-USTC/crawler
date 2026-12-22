@@ -8,6 +8,8 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlencode
+from zipfile import ZipFile
 
 from bs4 import NavigableString
 from markdown_it import MarkdownIt
@@ -484,6 +486,44 @@ class IngestionProtocolTests(unittest.TestCase):
                 },
             )
             self.assertNotIn("attachmentAliases", ambiguous.raw_metadata or {})
+
+    def test_graduate_viewer_keeps_the_docx_type_with_an_old_doc_label(self) -> None:
+        target = "https://gradschool.ustc.edu.cn/static/upload/article/ueditor/2021/form.docx"
+        query = urlencode({"src": target, "wdOrigin": "BROWSELINK"})
+        viewer = f"https://view.officeapps.live.com/op/view.aspx?{query}"
+        label = "课程申请表.doc"
+        article = replace(
+            self._classifier_article(
+                "https://gradschool.ustc.edu.cn/2021/0301/c10001a10002/page.htm",
+                "课程申请",
+            ),
+            source_id="gradschool",
+            body_html=f'<p><a href="{escape(viewer)}">{label}</a></p>',
+            body_text=label,
+            body_markdown=f"[{label}]({viewer})",
+        )
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            document = root / "archived.doc"
+            with ZipFile(document, "w") as package:
+                package.writestr("[Content_Types].xml", "<Types/>")
+                package.writestr("word/document.xml", "<document/>")
+
+            publication, objects = spool_publication(
+                article,
+                root,
+                asset_paths={target: (document, "application/octet-stream")},
+            )
+            asset = next(item for item in objects if item.kind == "asset")
+            self.assertEqual(publication.raw_metadata["attachmentAliases"], {viewer: asset.sha256})
+            self.assertEqual(asset.source_url, target)
+            self.assertEqual(asset.filename, "archived.docx")
+            self.assertEqual(
+                asset.content_type,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+            markdown = next(item for item in objects if item.kind == "body_markdown")
+            self.assertEqual(Path(markdown.local_path).read_text(), article.body_markdown)
 
     def test_publication_rejects_unregistered_markdown_image_destination(self) -> None:
         article = ArticleDocument(
