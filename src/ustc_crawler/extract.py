@@ -17,6 +17,7 @@ from .canonicalize import document_asset_url, normalize_url, office_viewer_docum
 from .markdown import (
     embedded_media,
     html_to_markdown,
+    image_source_candidate,
     image_source_hash,
     image_source_urls,
     is_vsb_undefined_image,
@@ -1604,18 +1605,7 @@ def _image_refs(root: Tag, page_url: str) -> list[ImageRef]:
     result: list[ImageRef] = []
     seen: set[str] = set()
     for image in root.find_all("img"):
-        raw = (
-            image.get("data-src")
-            or image.get("data-original")
-            or image.get("data-lazy-src")
-            or image.get("src")
-        )
-        raw = raw or (
-            image.get("srcset", "").split(",", 1)[0].strip().split(" ", 1)[0]
-            if image.get("srcset")
-            else ""
-        )
-        url = normalize_url(raw, page_url)
+        url = normalize_url(image_source_candidate(image), page_url)
         if not url or url in seen:
             continue
         seen.add(url)

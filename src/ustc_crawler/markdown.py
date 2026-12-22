@@ -6,6 +6,7 @@ import hashlib
 import html as html_module
 import re
 from collections.abc import Iterable, Iterator, Mapping
+from posixpath import splitext
 from string import punctuation
 from unicodedata import category
 from urllib.parse import quote, unquote, urlsplit
@@ -114,6 +115,7 @@ _COUNTER_LINE = re.compile(r"^[\s\d|｜:：/.\-]*(查看|访问次数|分享至)
 _VSB_PDF_IMAGE = re.compile(
     r"[\"']([^\"']+\.(?:jpe?g|png|gif|webp)(?:\?[^\"']*)?)[\"']", re.IGNORECASE
 )
+_VSB_RASTER_SUFFIXES = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 # Some viewers have only the original PDF. Accept the literal viewer call,
 # never expressions, commented examples or other URLs from the script.
 _VSB_PDF_ONLY = re.compile(
@@ -140,55 +142,75 @@ def local_image_url(url: str) -> str:
     return f"{IMAGE_PROXY_PREFIX}{image_source_hash(url)}"
 
 
-def _is_vsb_local_image_path(raw: str) -> bool:
-    try:
-        parsed = urlsplit(raw.strip())
-    except ValueError:
-        return False
-    return (
-        not parsed.scheme
-        and not parsed.netloc
-        and parsed.path.lower().startswith("/__local/")
-        and parsed.path.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"))
+def image_source_candidate(image: Tag) -> str:
+    """Return the effective raw image URL, including lazy-loading fallbacks."""
+    raw = (
+        image.get("data-src")
+        or image.get("data-original")
+        or image.get("data-lazy-src")
+        or image.get("src")
     )
+    if not raw and image.get("srcset"):
+        raw = str(image["srcset"]).split(",", 1)[0].strip().split(" ", 1)[0]
+    return str(raw or "")
 
 
 def is_vsb_undefined_image(image: Tag) -> bool:
-    """Match the VSB poster images whose paired labels are JS placeholders."""
+    """Match VSB images whose raw attributes identify JavaScript placeholders."""
 
+    title = image.get("title")
     if (
         image.name != "img"
         or str(image.get("alt") or "").strip() != "undefined"
-        or str(image.get("title") or "").strip() != "undefined"
+        or (title is not None and str(title).strip() != "undefined")
         or image.get("vsbhref") != "vurl"
     ):
         return False
 
+    urls = tuple(str(image.get(attr) or "").strip() for attr in ("src", "orisrc", "vurl"))
+    if any(url.startswith("//") for url in urls):
+        return False
     try:
-        video = urlsplit(str(image.get("vurl") or "").strip())
+        src, original, video = (urlsplit(url) for url in urls)
     except ValueError:
         return False
-    return (
-        _is_vsb_local_image_path(str(image.get("src") or ""))
-        and _is_vsb_local_image_path(str(image.get("orisrc") or ""))
-        and not video.scheme
-        and not video.netloc
-        and video.path.lower().startswith("/_vsl/")
-    )
+    src_path, original_path = src.path.lower(), original.path.lower()
+    suffix = splitext(src_path)[1]
+    if (
+        any(url.scheme or url.netloc for url in (src, original, video))
+        or not src_path.startswith(("/__local/", "/_upload/article/images/"))
+        or suffix not in _VSB_RASTER_SUFFIXES
+        or not original_path.startswith("/__local/")
+        or splitext(original_path)[1] not in _VSB_RASTER_SUFFIXES
+        or not video.path.lower().startswith("/_vsl/")
+    ):
+        return False
+    if title is not None and src_path.startswith("/__local/"):
+        return True
+    if any(image.get(attr) for attr in ("data-src", "data-original", "data-lazy-src", "srcset")):
+        return False
+    # Without a second placeholder label, require the VSB URL to identify the same raster type.
+    return title is not None or (video.query == f"e={suffix}" and not video.fragment)
 
 
 def vsb_undefined_image_urls(html: str, base_url: str) -> set[str]:
-    """Return URLs for VSB images carrying the paired placeholder labels."""
+    """Return URLs whose occurrences in the source all carry VSB placeholders."""
 
     if "undefined" not in html:
         return set()
     soup = BeautifulSoup(html, "html.parser")
-    return {
-        url
-        for image in soup.find_all("img")
-        if is_vsb_undefined_image(image)
-        and (url := normalize_url(str(image.get("src") or ""), base_url))
+    images = soup.find_all("img")
+    matching = [image for image in images if is_vsb_undefined_image(image)]
+    if not matching:
+        return set()
+    placeholders = {
+        url for image in matching if (url := normalize_url(str(image.get("src") or ""), base_url))
     }
+    for image in images:
+        url = normalize_url(image_source_candidate(image), base_url)
+        if url in placeholders and not is_vsb_undefined_image(image):
+            placeholders.remove(url)
+    return placeholders
 
 
 class _ArticleConverter(MarkdownConverter):
@@ -2200,15 +2222,7 @@ def image_source_urls(
     result: list[str] = []
     seen: set[str] = set()
     for image in soup.find_all("img"):
-        raw = (
-            image.get("data-src")
-            or image.get("data-original")
-            or image.get("data-lazy-src")
-            or image.get("src")
-        )
-        if not raw and image.get("srcset"):
-            raw = str(image["srcset"]).split(",", 1)[0].strip().split(" ", 1)[0]
-        source_url = normalize_url(str(raw or ""), base_url)
+        source_url = normalize_url(image_source_candidate(image), base_url)
         if source_url and source_url not in seen:
             seen.add(source_url)
             result.append(source_url)

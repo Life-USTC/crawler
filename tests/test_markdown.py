@@ -1897,6 +1897,37 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertIn("图片说明", md)
         self.assertIn("|", md)
 
+    def test_vsb_upload_labels_remain_unless_raw_attributes_confirm_placeholders(self) -> None:
+        base = "https://zsb.ustc.edu.cn/2024/0115/c35540a628386/page.htm"
+        upload = "/_upload/article/images/ab/cd/photo.jpg"
+        local = "/__local/photo.jpg"
+        cases = (
+            (upload, "", 'title="undefined"', ""),
+            (upload, "?e=.jpg", "", ""),
+            (local, "?e=.jpg", "", ""),
+            (upload, "", "", "undefined"),
+            (upload, "?e=.png", "", "undefined"),
+            (upload, "?e=.mp4", "", "undefined"),
+            (upload, "?e=.jpg&amp;e=.jpg", "", "undefined"),
+            (upload, "?e=.jpg&amp;other=1", "", "undefined"),
+            (upload, "?e=.jpg", 'title=""', "undefined"),
+            (upload, "?e=.jpg", 'title="photo.jpg"', "undefined"),
+            (upload, "?e=.jpg", 'data-src="/actual.jpg"', "undefined"),
+            (f"https://zsb.ustc.edu.cn{upload}", "?e=.jpg", "", "undefined"),
+        )
+        for src, query, attrs, expected_alt in cases:
+            with self.subTest(src=src, query=query, attrs=attrs):
+                html = (
+                    f'<img src="{src}" orisrc="/__local/original.jpg" '
+                    f'vurl="/_vsl/photo{query}" vsbhref="vurl" alt="undefined" {attrs}>'
+                )
+                md = html_to_markdown(html, base_url=base)
+                self.assertTrue(md.startswith(f"![{expected_alt}]("), md)
+                if 'title="photo.jpg"' in attrs:
+                    self.assertIn(' "photo.jpg")', md)
+                if "data-src" in attrs:
+                    self.assertIn("/actual.jpg)", md)
+
     def test_pdf_player_renders_attachment_link(self) -> None:
         html = (
             "<div class='wp_articlecontent'><p>"
