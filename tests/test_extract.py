@@ -850,6 +850,31 @@ class ExtractTests(unittest.TestCase):
         self.assertIn("/__local/open-day.jpg", page.article.body_html)
         self.assertNotIn("/api/publications/images/", page.article.body_html)
 
+    def test_bwc_ueditor_spacer_is_not_registered_or_rendered(self) -> None:
+        spacer = (
+            "https://bwc.ustc.edu.cn/2026/0921/c5670a754089/"
+            "ueditor/themes/default/images/spacer.gif"
+        )
+        map_url = "https://maps.ustc.edu.cn/embed/campus-map.png"
+        html = f"""
+        <html><head><title>安全提示</title></head><body><div class="v_news_content">
+        <p>现发布校园安全提示，请师生留意相关事项并按要求做好防范。</p>
+        <p>附件加载位置：<img src="{spacer}" title="正在上传...">请继续阅读。</p>
+        <p><img src="{map_url}" alt="校园地图"></p>
+        <p><a href="/files/guide.pdf">安全指南 PDF</a></p>
+        </div></body></html>
+        """
+
+        page = extract_page("https://bwc.ustc.edu.cn/2026/0921/c5670a754089/page.htm", html)
+        self.assertIsNotNone(page.article)
+        assert page.article is not None
+        self.assertEqual([image.url for image in page.article.images], [map_url])
+        self.assertIn("校园安全提示", page.article.body_markdown)
+        self.assertIn("![校园地图](" + local_image_url(map_url) + ")", page.article.body_markdown)
+        self.assertIn("安全指南 PDF", page.article.body_markdown)
+        self.assertNotIn("正在上传...", page.article.body_markdown)
+        self.assertIn(spacer, page.article.body_html)
+
     def test_empty_blocked_ueditor_icon_is_not_registered_but_attachment_is_kept(self) -> None:
         icon = "http://203.0.113.10:8081/UEditor/dialogs/attachment/fileTypeImages/icon_rar.gif"
         photo = "https://www.ustc.edu.cn/images/article-photo.jpg"
