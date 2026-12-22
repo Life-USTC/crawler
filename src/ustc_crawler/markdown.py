@@ -2381,6 +2381,13 @@ _NOTICE_PRE_DATE = re.compile(
     r"[〇○零一二三四五六七八九]{4}年(?:元|[一二三四五六七八九十]{1,2})月"
     r"[一二三四五六七八九十]{1,3}日"
 )
+_NOTICE_APPOINTMENT_LINES = (
+    r"[\u3400-\u9fff、，]{1,28}党总支[\u3400-\u9fff、，]{1,28}：",
+    r"经[\u3400-\u9fff]{1,28}党委会议研究，同意[\u3400-\u9fff]{1,32}选举结果：",
+    r"[\u3400-\u9fff]{1,24}任[\u3400-\u9fff]{1,30}书记。",
+    r"特此通知。",
+    r"中共[\u3400-\u9fff]{2,20}大学",
+)
 
 
 def _plain_notice_pre(node: Tag | NavigableString | None) -> str | None:
@@ -2402,6 +2409,65 @@ def _next_notice_footer_node(node: Tag) -> Tag | NavigableString | None:
         ),
         None,
     )
+
+
+def _restore_notice_attachment(node: Tag) -> bool:
+    # The live FCKeditor href and its oldsrc must agree on the original local
+    # Word path. The stale _fcksavedurl is not a download destination.
+    if node.name != "pre" or node.attrs or len(node.contents) != 2:
+        return False
+    prefix, link = node.contents
+    if (
+        type(prefix) is not NavigableString
+        or prefix.strip() != "附："
+        or not isinstance(link, Tag)
+        or link.name != "a"
+        or len(link.contents) != 1
+        or type(link.contents[0]) is not NavigableString
+        or not re.fullmatch(r"关于[\u3400-\u9fff]{1,32}任职的通知", link.contents[0].strip())
+        or is_hidden(link)
+        or _next_notice_footer_node(node) is not None
+    ):
+        return False
+    href = link.get("href", "")
+    if href != link.get("oldsrc") or not re.fullmatch(
+        r"/_upload/article/files/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9][a-zA-Z0-9_.-]*\.doc",
+        href,
+    ):
+        return False
+    node.name = "p"
+    return True
+
+
+def _restore_appointment_notice_text(signature: Tag) -> None:
+    # All five lines must belong to one notice. Leave any excerpts or mixed
+    # markup intact, even when the terminal attachment was recognizable.
+    prefix = [
+        node
+        for node in reversed(list(signature.previous_siblings))
+        if type(node) is not NavigableString or node.strip()
+    ]
+    if len(prefix) not in {6, 7}:
+        return
+    lines = [_plain_notice_pre(node) for node in prefix]
+    if any(line is None for line in lines):
+        return
+    body = [
+        (node, line.strip())
+        for node, line in zip(prefix, lines, strict=True)
+        if line and line.strip()
+    ]
+    if len(body) != len(_NOTICE_APPOINTMENT_LINES) or not all(
+        re.fullmatch(pattern, line)
+        for pattern, (_, line) in zip(_NOTICE_APPOINTMENT_LINES, body, strict=True)
+    ):
+        return
+    for node, line in zip(prefix, lines, strict=True):
+        if line and line.strip():
+            node.name = "p"
+            node.string = line.strip()
+        else:
+            node.decompose()
 
 
 def _unwrap_notice_imprint(table: Tag, signature: str) -> None:
@@ -2479,6 +2545,12 @@ def _restore_notice_footer(soup: BeautifulSoup) -> None:
                 and not is_hidden(next_node)
             ):
                 _unwrap_notice_imprint(next_node, first.strip())
+            if (
+                isinstance(next_node, Tag)
+                and first.strip().endswith("学院委员会")
+                and _restore_notice_attachment(next_node)
+            ):
+                _restore_appointment_notice_text(signature)
 
 
 _EMPTY_ATTACHMENT_MEDIA_SUFFIXES = {
@@ -2636,6 +2708,8 @@ def html_to_markdown(
     if "ke-insertfile" in html:
         _restore_empty_attachment_links(soup, base_url)
     _repair_nested_list_items(soup)
+    if "Custom_UnionStyle" in html and "<pre" in html.lower():
+        _restore_notice_footer(soup)
     if base_url:
         if "/webpic/" in html:
             _unwrap_migrated_icons(soup)
@@ -2656,8 +2730,6 @@ def html_to_markdown(
     _join_adjacent_bold(soup)
     _join_editor_bold_spans(soup)
     _join_repeated_table_italics(soup)
-    if "Custom_UnionStyle" in html and "<pre" in html.lower():
-        _restore_notice_footer(soup)
     md = _ArticleConverter(
         heading_style="ATX",
         bullets="-",

@@ -1425,6 +1425,61 @@ class HtmlToMarkdownTests(unittest.TestCase):
                 )
         self.assertIn("``` 抄送：各单位 ```", html_to_markdown(wrapper.format(imprint)))
 
+    def test_webplus_appointment_notice_preserves_its_terminal_attachment(self) -> None:
+        wrapper = '<div class="wp_articlecontent"><div class="Custom_UnionStyle">{}</div></div>'
+        signed = (
+            "<pre>　　示例学院委员会</pre><pre>　　二○一六年六月二十八日</pre><pre>&nbsp;</pre>"
+        )
+        notice = (
+            "<pre>&nbsp;</pre><pre>各党总支，各系、部：</pre>"
+            "<pre>　　经学院党委会议研究，同意支部选举结果：</pre>"
+            "<pre>　　某某同志任支部书记。</pre><pre>　　特此通知。</pre>"
+            "<pre>&nbsp;</pre><pre>　　中共示例大学</pre>"
+        )
+        attachment = (
+            '<pre>附：<a href="/_upload/article/files/12/notice.doc" '
+            'oldsrc="/_upload/article/files/12/notice.doc" '
+            '_fcksavedurl="https://stale.example.invalid/different.doc">关于某某同志任职的通知</a></pre>'
+        )
+        expected_link = "[关于某某同志任职的通知](https://example.ustc.edu.cn/_upload/article/files/12/notice.doc)"
+
+        def convert(body: str) -> str:
+            return html_to_markdown(
+                wrapper.format(body), base_url="http://example.ustc.edu.cn/notice.htm"
+            )
+
+        self.assertEqual(
+            convert(notice + signed + attachment),
+            "各党总支，各系、部：\n\n经学院党委会议研究，同意支部选举结果：\n\n"
+            "某某同志任支部书记。\n\n特此通知。\n\n中共示例大学\n\n"
+            "示例学院委员会\n\n二○一六年六月二十八日\n\n附：" + expected_link,
+        )
+        for different_attachment in (
+            attachment.replace(
+                'oldsrc="/_upload/article/files/12/notice.doc"', 'oldsrc="/different.doc"'
+            ),
+            attachment.replace(
+                "_upload/article/files/12/notice.doc", "_upload/article/files/../notice.doc"
+            ),
+            attachment.replace("notice.doc", "notice.doc?next=1"),
+            attachment.replace('href="/_upload', 'href="https://foreign.invalid/_upload'),
+            attachment.replace("关于某某同志任职的通知", "<strong>关于某某同志任职的通知</strong>"),
+            attachment.replace("</a></pre>", "</a>附加内容</pre>"),
+            attachment + "<p>后续正文</p>",
+        ):
+            with self.subTest(different_attachment=different_attachment):
+                md = convert(notice + signed + different_attachment)
+                self.assertIn("```\n各党总支，各系、部：\n```", md)
+                self.assertNotIn("](https://", md)
+        for other_body in (
+            notice.replace("某某同志任支部书记。", "<code>某某同志任支部书记。</code>"),
+            notice.replace("特此通知。", "测试代码。"),
+            notice.replace("特此通知。", "特此通知。\n另一行"),
+        ):
+            md = convert(other_body + signed + attachment)
+            self.assertIn(expected_link, md)
+            self.assertIn("```\n各党总支，各系、部：\n```", md)
+
     def test_table_superscript_footnotes_keep_the_source_symbols(self) -> None:
         md = html_to_markdown(
             "<table><tr><th>备注</th><th>引用</th></tr><tr>"
