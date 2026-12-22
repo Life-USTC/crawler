@@ -217,9 +217,11 @@ def test_reindex_and_image_archive_use_selected_directory(moved_archive):
     assert Path(store.media_paths_for_article(URL)[IMAGE][0]).read_bytes() == PNG
     assert Path(store.media_snapshot(IMAGE)["local_path"]).read_bytes() == PNG
     with closing(sqlite3.connect(store.db_path)) as db:
-        assert cached(db, store.data_dir, IMAGE) == PNG
+        with cached(db, store.data_dir, IMAGE) as stream:
+            assert stream.read() == PNG
     images = local_images(store.db_path, store.data_dir, "news")
-    assert images[hashlib.sha256(IMAGE.encode()).hexdigest()].verified_body() == PNG
+    with images[hashlib.sha256(IMAGE.encode()).hexdigest()].open_verified() as stream:
+        assert stream.read() == PNG
     with closing(DashboardStore(store.db_path, store.data_dir)) as dashboard:
         assert DOCUMENT in dashboard.article_attachments({"url": URL})
 

@@ -6,13 +6,15 @@ import fcntl
 import hashlib
 import ipaddress
 import json
+import mmap
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import time
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
@@ -98,7 +100,7 @@ class ImageBucket:
             raise OriginError("existing_invalid")
         return True
 
-    def put(self, digest: str, body: bytes, mime: str) -> str:
+    def put(self, digest: str, body: bytes | mmap.mmap, mime: str) -> str:
         if not HASH.fullmatch(digest) or not 0 < len(body) <= MAX_BYTES or mime not in RASTER_TYPES:
             raise ValueError("Invalid image upload")
         try:
@@ -106,6 +108,7 @@ class ImageBucket:
                 Bucket=BUCKET,
                 Key=PREFIX + digest,
                 Body=body,
+                ContentLength=len(body),
                 ContentType=mime,
                 IfNoneMatch="*",
                 ContentMD5=base64.b64encode(
@@ -140,6 +143,21 @@ def initialize(db):
             ts INTEGER NOT NULL, host TEXT NOT NULL, stage TEXT NOT NULL, outcome TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS r2_time ON r2_events(ts);
     """)
+
+    # Cursor 3 stores the last applied size ceiling. A higher limit makes a prior
+    # "too_large" result eligible once, without cancelling host cooldowns.
+    with db:
+        raised = db.execute(
+            """INSERT INTO r2_cursor VALUES (3, ?)
+               ON CONFLICT(id) DO UPDATE SET last_row=excluded.last_row
+               WHERE last_row < excluded.last_row""",
+            (MAX_BYTES,),
+        )
+        if raised.rowcount:
+            db.execute(
+                "UPDATE result SET retry_at=0 WHERE server=? AND status='too_large'",
+                (SERVER,),
+            )
 
 
 def enqueue(crawler, db):
@@ -308,9 +326,9 @@ class OriginError(Exception):
         self.retry_at = retry_at
 
 
-def _jpeg_end(body: bytes) -> int | None:
+def _jpeg_end(body: bytes | mmap.mmap) -> int | None:
     """Find the main frame's EOI, matching the publication server's framing check."""
-    if not body.startswith(b"\xff\xd8"):
+    if body[:2] != b"\xff\xd8":
         return None
     size = len(body)
     pos = 2
@@ -351,8 +369,8 @@ def _jpeg_end(body: bytes) -> int | None:
     return None
 
 
-def raster_type(body: bytes) -> str:
-    if body.startswith(b"\xff\xd8\xff"):
+def raster_type(body: bytes | mmap.mmap) -> str:
+    if body[:3] == b"\xff\xd8\xff":
         if _jpeg_end(body) is None:
             raise OriginError("invalid_image")
         return "image/jpeg"
@@ -367,7 +385,7 @@ def raster_type(body: bytes) -> str:
         b"MM\0+\0\x08\0\0": "tiff",
     }
     for prefix, name in signatures.items():
-        if body.startswith(prefix):
+        if body[: len(prefix)] == prefix:
             return "image/" + name
     if body[:4] == b"RIFF" and body[8:14] == b"WEBPVP":
         return "image/webp"
@@ -431,17 +449,22 @@ def download(url, host):
                     )
                 if response.status_code != 200:
                     raise OriginError(f"origin_http_{response.status_code}")
-                length = response.headers.get("Content-Length", "0")
-                if not length.isdecimal() or len(length) > 16 or int(length) > MAX_BYTES:
+                length = response.headers.get("Content-Length")
+                if length is not None and (
+                    not length.isdecimal() or len(length) > 16 or int(length) > MAX_BYTES
+                ):
                     raise OriginError("too_large")
-                data = bytearray()
+                size = 0
                 if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                     raise OriginError("unexpected_encoding")
                 for piece in response.iter_raw(chunk_size=65536):
-                    if len(data) + len(piece) > MAX_BYTES:
+                    size += len(piece)
+                    if size > MAX_BYTES:
                         raise OriginError("too_large")
-                    data.extend(piece)
-                return bytes(data)
+                    yield piece
+                if length is not None and int(length) != size:
+                    raise OriginError("length_mismatch")
+                return
     raise OriginError("origin_redirect_limit")
 
 
@@ -450,8 +473,42 @@ def cached(crawler, root, url):
         "SELECT local_path,size,sha256 FROM media WHERE url=? AND status='ok'", (url,)
     ).fetchone()
     if row and row[0] and row[1] and 0 < row[1] <= MAX_BYTES and row[2]:
-        return LocalImage(archive_path(root, row[0]), row[1], row[2], "", root).verified_body()
-    return None
+        return LocalImage(archive_path(root, row[0]), row[1], row[2], "", root).open_verified()
+    return nullcontext()
+
+
+def prepare_spool(crawler, root, url, host, spool):
+    """Publish only complete transfers to the durable retry queue."""
+    tmp = spool.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    try:
+        with tmp.open("xb") as output, cached(crawler, root, url) as local:
+            if local is not None:
+                shutil.copyfileobj(local, output)
+            else:
+                for chunk in download(url, host):
+                    output.write(chunk)
+        tmp.replace(spool)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def put_spool(bucket, spool, digest):
+    # A file mapping supports the JPEG frame scan and S3's seekable reader
+    # without a second copy of the complete image in the Python heap.
+    if spool.is_symlink() or not spool.is_file():
+        raise OriginError("invalid_image")
+    with spool.open("rb") as file:
+        size = os.fstat(file.fileno()).st_size
+        if not size:
+            raise OriginError("invalid_image")
+        if size > MAX_BYTES:
+            raise OriginError("too_large")
+        if size <= 1024 * 1024:
+            body = file.read(size)
+            return bucket.put(digest, body, raster_type(body))
+        with mmap.mmap(file.fileno(), size, access=mmap.ACCESS_READ) as mapped:
+            return bucket.put(digest, mapped, raster_type(mapped))
 
 
 def record(db, digest, host, stage, outcome, status, retry_at=0):
@@ -476,22 +533,14 @@ def archive_one(bucket, db, crawler, root, job):
             result = "already_archived"
         else:
             stage = "origin"
-            from_spool = spool.exists()
-            body = spool.read_bytes() if from_spool else cached(crawler, root, url)
-            if body is None:
-                body = download(url, host)
-            try:
-                mime = raster_type(body)
-            except OriginError:
-                if from_spool:
-                    spool.unlink(missing_ok=True)
-                raise
             if not spool.exists():
-                tmp = spool.with_suffix(".tmp")
-                tmp.write_bytes(body)
-                tmp.replace(spool)
+                prepare_spool(crawler, root, url, host, spool)
             stage = "put"
-            result = bucket.put(digest, body, mime)
+            try:
+                result = put_spool(bucket, spool, digest)
+            except OriginError:
+                spool.unlink(missing_ok=True)
+                raise
     except (OriginError, httpx.HTTPError, httpx.InvalidURL, socket.gaierror, UnicodeError) as exc:
         reason = (
             exc.reason

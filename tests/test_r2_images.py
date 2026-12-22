@@ -1,10 +1,12 @@
+import base64
 import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 
+import httpx
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 
@@ -62,7 +64,7 @@ def test_retry_upload_keeps_bytes_and_skips_origin(tmp_path, monkeypatch):
         images.initialize(db)
         db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
         (tmp_path / "r2-spool").mkdir()
-        download = Mock(return_value=PNG)
+        download = Mock(return_value=[PNG])
         monkeypatch.setattr(images, "download", download)
         bucket = Mock()
         bucket.exists.return_value = False
@@ -149,7 +151,7 @@ def test_direct_writer_never_uploads_a_partial_jpeg(tmp_path, monkeypatch, sourc
     partial = JPEG[:-2]
     bucket = Mock()
     bucket.exists.return_value = False
-    download = Mock(return_value=partial)
+    download = Mock(return_value=[partial])
     monkeypatch.setattr(images, "download", download)
     with closing(sqlite3.connect(":memory:")) as db:
         images.initialize(db)
@@ -171,7 +173,7 @@ def test_direct_writer_never_uploads_a_partial_jpeg(tmp_path, monkeypatch, sourc
         if source == "local":
             assert (root / "photo.jpg").read_bytes() == partial
             db.execute("DELETE FROM media")
-        download.return_value = JPEG
+        download.return_value = [JPEG]
         bucket.put.return_value = "archived"
         assert images.archive_one(bucket, db, db, root, job) == "archived"
         bucket.put.assert_called_once_with(DIGEST, JPEG, "image/jpeg")
@@ -435,7 +437,7 @@ def test_process_skips_new_and_legacy_ip_hosts_without_blocking_dns_jobs(tmp_pat
     bucket = Mock()
     bucket.exists.return_value = False
     bucket.put.return_value = "archived"
-    download = Mock(return_value=PNG)
+    download = Mock(return_value=[PNG])
     monkeypatch.setattr(images, "ImageBucket", lambda _: bucket)
     monkeypatch.setattr(images, "download", download)
 
@@ -488,7 +490,7 @@ def test_process_refills_after_429_cools_a_host(tmp_path, monkeypatch):
     bucket.exists.return_value = False
     bucket.put.return_value = "archived"
     deadline = images.time.time() + 3600
-    download = Mock(side_effect=[images.OriginError("origin_http_429", deadline), PNG])
+    download = Mock(side_effect=[images.OriginError("origin_http_429", deadline), [PNG]])
     monkeypatch.setattr(images, "ImageBucket", lambda _: bucket)
     monkeypatch.setattr(images, "download", download)
     monkeypatch.setattr(images.time, "sleep", lambda _: None)
@@ -524,7 +526,7 @@ def test_process_does_not_sleep_then_start_after_budget_expired(tmp_path, monkey
     bucket = Mock()
     bucket.exists.return_value = False
     bucket.put.return_value = "archived"
-    download = Mock(return_value=PNG)
+    download = Mock(return_value=[PNG])
     sleep = Mock()
     monkeypatch.setattr(images, "ImageBucket", lambda _: bucket)
     monkeypatch.setattr(images, "download", download)
@@ -535,3 +537,108 @@ def test_process_does_not_sleep_then_start_after_budget_expired(tmp_path, monkey
     assert bucket.put.call_count == 1
     assert download.call_count == 1
     sleep.assert_not_called()
+
+
+def test_large_raster_at_limit_streams_to_one_conditional_upload(tmp_path):
+    # Minimal marker bytes at either end of a sparse file exercise the full scan.
+    assert images.MAX_BYTES == 64 * 1024**2
+    path = tmp_path / DIGEST
+    with path.open("wb") as f:
+        f.write(JPEG[:-2])
+        f.seek(images.MAX_BYTES - 2)
+        f.write(JPEG[-2:])
+    bucket = object.__new__(images.ImageBucket)
+    bucket.s3 = Mock()
+
+    def upload(**kwargs):
+        stream = kwargs["Body"]
+        assert not isinstance(stream, bytes)
+        assert stream.tell() == 0
+        checksum = hashlib.md5(usedforsecurity=False)
+        for block in iter(lambda: stream.read(65536), b""):
+            checksum.update(block)
+        assert stream.tell() == kwargs["ContentLength"] == images.MAX_BYTES
+        assert base64.b64encode(checksum.digest()).decode() == kwargs["ContentMD5"]
+        assert kwargs["IfNoneMatch"] == "*" and kwargs["ContentType"] == "image/jpeg"
+
+    bucket.s3.put_object.side_effect = upload
+    assert images.put_spool(bucket, path, DIGEST) == "archived"
+    with path.open("r+b") as f:
+        f.truncate(images.MAX_BYTES - 1)
+    with pytest.raises(images.OriginError, match="invalid_image"):
+        images.put_spool(bucket, path, DIGEST)
+    with path.open("r+b") as f:
+        f.truncate(images.MAX_BYTES + 1)
+    with pytest.raises(images.OriginError, match="too_large"):
+        images.put_spool(bucket, path, DIGEST)
+    bucket.s3.put_object.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("length", "reason"),
+    [(None, "too_large"), ("65537", "too_large"), ("18", "length_mismatch")],
+)
+def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypatch, length, reason):
+    monkeypatch.setattr(images, "MAX_BYTES", 65536)
+    monkeypatch.setattr(
+        images.socket, "getaddrinfo", lambda *args, **kwargs: [(None,) * 4 + (("1.1.1.1", 443),)]
+    )
+    headers = {"Content-Length": length} if length else {}
+    client = Mock()
+    client.__enter__ = Mock(return_value=client)
+    client.__exit__ = Mock(return_value=False)
+
+    class Chunks(httpx.SyncByteStream):
+        def __iter__(self):
+            if length == "65537":
+                pytest.fail("the oversized declared length should be rejected before reading")
+            yield PNG
+            if length is None:
+                yield b"A" * 65536
+
+    response = httpx.Response(200, headers=headers, stream=Chunks())
+    client.stream.return_value = nullcontext(response)
+    monkeypatch.setattr(images.httpx, "Client", lambda **kwargs: client)
+    bucket = Mock()
+    bucket.exists.return_value = False
+    (tmp_path / "r2-spool").mkdir()
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        assert (
+            images.archive_one(bucket, db, db, tmp_path, (DIGEST, URL, "news.example.org", 0))
+            == reason
+        )
+    bucket.put.assert_not_called()
+    assert not list((tmp_path / "r2-spool").iterdir())
+
+
+def test_size_retry_is_once_scoped_and_honors_cooldown():
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        db.execute("UPDATE r2_cursor SET last_row=? WHERE id=3", (10 * 1024**2,))
+        host = "news.example.org"
+        db.execute("INSERT INTO r2_sources VALUES(?,?,?,?,?)", (DIGEST, URL, host, "2025", 1))
+        db.execute(
+            "INSERT INTO origin_cooldown VALUES (?,?,unixepoch()+3600)", (images.SERVER, host)
+        )
+        for server, key, status in [
+            (images.SERVER, DIGEST, "too_large"),
+            (images.SERVER, "other", "origin_http_403"),
+            ("other-server", DIGEST, "too_large"),
+        ]:
+            db.execute("INSERT INTO result VALUES(?,?,?,9999999999,?)", (server, key, status, host))
+        images.initialize(db)
+        assert db.execute("SELECT server,hash FROM result WHERE retry_at=0").fetchall() == [
+            (images.SERVER, DIGEST)
+        ]
+
+        def due():
+            return list(images._candidates(db, "historical", 1, float("inf"), 10))
+
+        assert not due()
+        db.execute("DELETE FROM origin_cooldown")
+        assert due() == [(DIGEST, URL, host, 1)]
+        db.execute("UPDATE result SET retry_at=9999999999")
+        images.initialize(db)
+        assert not due()
