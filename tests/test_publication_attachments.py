@@ -1021,21 +1021,30 @@ def test_explicit_markdown_rebuild_refreshes_saved_image_sources(make_store):
     assert store.rebuild_markdown()["enqueued"] == 0
 
 
-def test_saved_vsb_placeholder_pair_rebuilds_clean_markdown_and_image_metadata(make_store):
+def test_saved_vsb_placeholders_rebuild_clean_markdown_and_image_metadata(make_store):
     store = make_store()
     html = _html(urls=[]).replace(
         "</article>",
-        '<figure><img src="/__local/poster.jpg" orisrc="/__local/original.jpg" '
+        '<figure><img src="/_upload/article/images/poster.jpg" orisrc="/__local/original.jpg" '
         'vurl="/_vsl/abcdef/01234567/12345" vsbhref="vurl" '
         'alt="undefined" title="undefined"><figcaption>原始图片说明</figcaption></figure>'
+        '<figure><img src="/_upload/article/images/news.png" orisrc="/__local/news.png" '
+        'vurl="/_vsl/abcdef/01234567/34567?e=.png" vsbhref="vurl" '
+        'alt="undefined"><figcaption>新闻原图</figcaption></figure>'
         '<p><img src="/__local/titled.jpg" orisrc="/__local/titled-original.jpg" '
         'vurl="/_vsl/abcdef/01234567/23456" vsbhref="vurl" '
         'alt="undefined" title="undefined"></p>'
+        '<p><img src="/_upload/article/images/shared.jpg" orisrc="/__local/shared.jpg" '
+        'vurl="/_vsl/abcdef/01234567/45678?e=.jpg" vsbhref="vurl" alt="undefined"></p>'
+        '<p><img src="/placeholder.jpg" data-src="/_upload/article/images/shared.jpg" '
+        'alt="现场照片" title="活动现场"></p>'
         "</article>",
     )
     article = extract_page(URL, html, "text/html", "news").article
     assert article is not None
-    image_url = ROOT + "__local/poster.jpg"
+    image_url = ROOT + "_upload/article/images/poster.jpg"
+    news_url = ROOT + "_upload/article/images/news.png"
+    shared_url = ROOT + "_upload/article/images/shared.jpg"
     article.images = [
         ImageRef(
             image_url,
@@ -1045,31 +1054,47 @@ def test_saved_vsb_placeholder_pair_rebuilds_clean_markdown_and_image_metadata(m
             article_url=article.url,
         ),
         ImageRef(
+            news_url,
+            alt="undefined",
+            caption="新闻原图",
+            article_url=article.url,
+        ),
+        ImageRef(
             ROOT + "__local/titled.jpg",
-            alt="Undefined",
+            alt="undefined",
             title="数学讲座",
             caption="讲座现场",
             article_url=article.url,
         ),
+        ImageRef(shared_url, alt="undefined", article_url=article.url),
     ]
     article.body_markdown = (
         f"![undefined]({local_image_url(image_url)}) "
+        f"![undefined]({local_image_url(news_url)}) "
         f"![undefined]({local_image_url(ROOT + '__local/titled.jpg')})"
     )
+    expected_metadata = [
+        ("", "", "原始图片说明"),
+        ("", "", "新闻原图"),
+        ("undefined", "数学讲座", "讲座现场"),
+        ("undefined", "", ""),
+    ]
     store.save_article_and_enqueue_for_sync(article, document_urls=set())
+    saved = store.sync_article_snapshot_page()[0].article
+    assert [(image.alt, image.title, image.caption) for image in saved.images] == expected_metadata
     _batch(store, "before-rebuild")
     IngestionOutbox(store.database).mark_batch("before-rebuild", status="acked")
 
     assert store.rebuild_markdown()["errors"] == 0
     snapshot = store.sync_article_snapshot_page()[0].article
-    assert snapshot.body_markdown
+    assert f"![]({local_image_url(image_url)})" in snapshot.body_markdown
+    assert f"![]({local_image_url(news_url)})" in snapshot.body_markdown
+    assert f'![现场照片]({local_image_url(shared_url)} "活动现场")' in snapshot.body_markdown
     assert "undefined" not in snapshot.body_markdown
-    assert 'alt="undefined"' in snapshot.body_html
-    assert 'title="undefined"' in snapshot.body_html
-    assert [(image.alt, image.title, image.caption) for image in snapshot.images] == [
-        ("", "", "原始图片说明"),
-        ("Undefined", "数学讲座", "讲座现场"),
-    ]
+    assert snapshot.body_html == article.body_html
+    assert [
+        (image.alt, image.title, image.caption) for image in snapshot.images
+    ] == expected_metadata
     item = _batch(store, "after-rebuild").items[0]
     metadata_by_url = {
         item.image_sources[key]: value.model_dump(by_alias=True)
@@ -1077,11 +1102,13 @@ def test_saved_vsb_placeholder_pair_rebuilds_clean_markdown_and_image_metadata(m
     }
     assert metadata_by_url == {
         image_url: {"altText": None, "title": None, "caption": "原始图片说明"},
+        news_url: {"altText": None, "title": None, "caption": "新闻原图"},
         ROOT + "__local/titled.jpg": {
-            "altText": "Undefined",
+            "altText": "undefined",
             "title": "数学讲座",
             "caption": "讲座现场",
         },
+        shared_url: {"altText": "undefined", "title": None, "caption": None},
     }
 
 

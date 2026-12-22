@@ -232,7 +232,7 @@ def _clear_vsb_placeholder_labels(image: ImageRef, placeholder_urls: set[str]) -
     if (
         image.url not in placeholder_urls
         or image.alt.strip() != "undefined"
-        or image.title.strip() != "undefined"
+        or image.title.strip() not in {"", "undefined"}
     ):
         return image
     return replace(image, alt="", title="")
