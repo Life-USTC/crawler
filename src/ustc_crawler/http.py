@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import tempfile
 import time
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -20,6 +22,19 @@ USER_AGENT = (
 )
 INLINE_BODY_LIMIT = 32 * 1024 * 1024
 MAX_LARGE_DOWNLOADS = 2
+RANGE_SIZE = 8 * 1024 * 1024
+MAX_RANGE_PARTS = 256
+RANGE_PART_RETRIES = 1
+
+
+@dataclass(frozen=True)
+class _RangeRecovery:
+    final_url: str
+    content_type: str
+    total: int
+    validator_name: str
+    validator: str
+    headers: dict[str, str]
 
 
 def _retry_after_seconds(value: str | None) -> float:
@@ -40,20 +55,38 @@ def _retry_after_seconds(value: str | None) -> float:
     return min(max((date - datetime.now(UTC)).total_seconds(), 0.0), 30.0)
 
 
+def _bounded_content_length(value: str, limit: int) -> int | None:
+    if not value.isascii() or not value.isdigit():
+        return None
+    digits = value.lstrip("0") or "0"
+    maximum = str(limit)
+    if len(digits) > len(maximum) or (len(digits) == len(maximum) and digits > maximum):
+        return limit + 1
+    return int(digits)
+
+
 class HostRateLimiter:
     def __init__(self, delay: float) -> None:
         self.delay = max(0.0, delay)
         self._last_request: dict[str, float] = defaultdict(float)
+        self._not_before: dict[str, float] = defaultdict(float)
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def wait(self, host: str) -> None:
         lock = self._locks.setdefault(host, asyncio.Lock())
         async with lock:
-            now = time.monotonic()
-            wait_for = self.delay - (now - self._last_request[host])
-            if wait_for > 0:
+            while True:
+                now = time.monotonic()
+                wait_for = max(
+                    self.delay - (now - self._last_request[host]), self._not_before[host] - now
+                )
+                if wait_for <= 0:
+                    self._last_request[host] = now
+                    return
                 await asyncio.sleep(wait_for)
-            self._last_request[host] = time.monotonic()
+
+    def defer(self, host: str, seconds: float) -> None:
+        self._not_before[host] = max(self._not_before[host], time.monotonic() + seconds)
 
 
 class Fetcher:
@@ -110,9 +143,17 @@ class Fetcher:
             temporary: Path | None = None
             stream = None
             keep_temporary = False
+            recovery: _RangeRecovery | None = None
+            retry_full = False
+            recover_ranges = False
+            failure: FetchResponse | None = None
             try:
                 async with self.client.stream("GET", url) as response:
                     content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+                    if response.status_code == 429:
+                        cooldown = _retry_after_seconds(response.headers.get("retry-after"))
+                        if cooldown:
+                            self.rate_limiter.defer(host, cooldown)
                     if response.status_code in {429, 500, 502, 503, 504} and attempt < self.retries:
                         wait_for = _retry_after_seconds(response.headers.get("retry-after"))
                         await asyncio.sleep(wait_for or 2**attempt)
@@ -122,8 +163,8 @@ class Fetcher:
                     content_length = response.headers.get("content-length", "")
                     content_encoded = response.headers.get("content-encoding", "identity").lower()
                     expected_size = (
-                        int(content_length)
-                        if content_length.isdigit() and content_encoded in {"", "identity"}
+                        _bounded_content_length(content_length, limit)
+                        if content_encoded in {"", "identity"}
                         else None
                     )
                     if expected_size is not None and expected_size > limit:
@@ -136,6 +177,9 @@ class Fetcher:
                             body=b"",
                             error=f"body exceeds {limit} bytes",
                         )
+                    recovery = self._range_recovery_candidate(
+                        response, content_type, expected_size, limit
+                    )
                     async for chunk in response.aiter_bytes():
                         size += len(chunk)
                         if size > limit:
@@ -167,6 +211,24 @@ class Fetcher:
                         else:
                             await _write_file(stream, chunk)
                     if expected_size is not None and size != expected_size:
+                        if recovery is not None and attempt < self.retries:
+                            retry_full = True
+                        elif recovery is not None:
+                            recover_ranges = True
+                        else:
+                            failure = FetchResponse(
+                                requested_url=url,
+                                final_url=str(response.url),
+                                status=response.status_code,
+                                content_type=content_type,
+                                headers=dict(response.headers),
+                                body=b"" if temporary else b"".join(chunks),
+                                error=f"incomplete body: expected {expected_size}, received {size}",
+                            )
+                    else:
+                        if stream is not None:
+                            await _flush_file(stream)
+                            keep_temporary = True
                         return FetchResponse(
                             requested_url=url,
                             final_url=str(response.url),
@@ -174,26 +236,35 @@ class Fetcher:
                             content_type=content_type,
                             headers=dict(response.headers),
                             body=b"" if temporary else b"".join(chunks),
-                            error=f"incomplete body: expected {expected_size}, received {size}",
+                            body_path=str(temporary) if temporary else "",
                         )
-                    if stream is not None:
-                        await _flush_file(stream)
-                        keep_temporary = True
-                    return FetchResponse(
-                        requested_url=url,
-                        final_url=str(response.url),
-                        status=response.status_code,
-                        content_type=content_type,
-                        headers=dict(response.headers),
-                        body=b"" if temporary else b"".join(chunks),
-                        body_path=str(temporary) if temporary else "",
-                    )
-            except (httpx.HTTPError, UnicodeError, OSError) as exc:
+            except httpx.TransportError as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
-                if attempt < self.retries:
-                    await asyncio.sleep(2**attempt)
+                retry_full = attempt < self.retries
+                recover_ranges = recovery is not None and not retry_full
+            except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+                retry_full = recover_ranges = False
+                last_error = f"{type(exc).__name__}: {exc}"
             finally:
                 await _cleanup_download(stream, temporary, keep=keep_temporary)
+
+            if recover_ranges and recovery is not None:
+                return await self._recover_ranges(url, recovery, limit)
+            if retry_full:
+                await asyncio.sleep(2**attempt)
+                continue
+            if failure is not None:
+                return failure
+            if last_error:
+                return FetchResponse(
+                    requested_url=url,
+                    final_url=recovery.final_url if recovery else url,
+                    status=0,
+                    content_type=recovery.content_type if recovery else "",
+                    headers=recovery.headers if recovery else {},
+                    body=b"",
+                    error=last_error,
+                )
         return FetchResponse(
             requested_url=url,
             final_url=url,
@@ -203,6 +274,211 @@ class Fetcher:
             body=b"",
             error=last_error or "request failed",
         )
+
+    def _range_recovery_candidate(
+        self,
+        response: httpx.Response,
+        content_type: str,
+        expected_size: int | None,
+        limit: int,
+    ) -> _RangeRecovery | None:
+        if (
+            self.spill_directory is None
+            or response.status_code != 200
+            or expected_size is None
+            or not INLINE_BODY_LIMIT < expected_size <= limit
+        ):
+            return None
+        final_url = str(response.url)
+        parts = urlsplit(final_url)
+        if (
+            parts.scheme not in {"http", "https"}
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or not content_type
+        ):
+            return None
+        etag = response.headers.get("etag", "").strip()
+        if re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]*"', etag):
+            validator_name, validator = "etag", etag
+        else:
+            last_modified = response.headers.get("last-modified", "").strip()
+            try:
+                parsed = parsedate_to_datetime(last_modified)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                return None
+            validator_name, validator = "last-modified", last_modified
+        return _RangeRecovery(
+            final_url=final_url,
+            content_type=content_type,
+            total=expected_size,
+            validator_name=validator_name,
+            validator=validator,
+            headers=dict(response.headers),
+        )
+
+    async def _recover_ranges(
+        self, requested_url: str, recovery: _RangeRecovery, limit: int
+    ) -> FetchResponse:
+        failure_status = 0
+        failure = "range recovery failed"
+        parts = (recovery.total + RANGE_SIZE - 1) // RANGE_SIZE
+        host = (urlsplit(recovery.final_url).hostname or "").lower()
+        if (
+            not host
+            or self.spill_directory is None
+            or parts > MAX_RANGE_PARTS
+            or recovery.total > limit
+        ):
+            return self._range_failure(
+                requested_url, recovery, 0, "range recovery exceeds its bounded limits"
+            )
+
+        try:
+            self.spill_directory.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix="download-", dir=self.spill_directory)
+            temporary = Path(name)
+            try:
+                stream = os.fdopen(fd, "wb")
+            except BaseException:
+                os.close(fd)
+                temporary.unlink(missing_ok=True)
+                raise
+        except OSError as exc:
+            return self._range_failure(requested_url, recovery, 0, f"{type(exc).__name__}: {exc}")
+
+        keep_temporary = False
+        try:
+            for start in range(0, recovery.total, RANGE_SIZE):
+                end = min(start + RANGE_SIZE, recovery.total) - 1
+                part_size = end - start + 1
+                part_headers = {
+                    "Range": f"bytes={start}-{end}",
+                    "If-Range": recovery.validator,
+                    "Accept-Encoding": "identity",
+                }
+                received = False
+                for part_attempt in range(RANGE_PART_RETRIES + 1):
+                    await self.rate_limiter.wait(host)
+                    payload = bytearray()
+                    try:
+                        async with self.client.stream(
+                            "GET",
+                            recovery.final_url,
+                            headers=part_headers,
+                            follow_redirects=False,
+                        ) as response:
+                            failure_status = response.status_code
+                            if response.status_code == 429:
+                                cooldown = _retry_after_seconds(response.headers.get("retry-after"))
+                                if cooldown:
+                                    self.rate_limiter.defer(host, cooldown)
+                            if (
+                                response.status_code in {500, 502, 503, 504}
+                                and part_attempt < RANGE_PART_RETRIES
+                            ):
+                                cooldown = _retry_after_seconds(response.headers.get("retry-after"))
+                                if cooldown:
+                                    self.rate_limiter.defer(host, cooldown)
+                                await asyncio.sleep(cooldown or 2**part_attempt)
+                                continue
+                            failure = _range_response_error(
+                                response, recovery, start, end, part_size
+                            )
+                            if failure:
+                                return self._range_failure(
+                                    requested_url, recovery, failure_status, failure
+                                )
+                            async for chunk in response.aiter_bytes():
+                                if len(payload) + len(chunk) > part_size:
+                                    failure = "range recovery part exceeded its declared length"
+                                    return self._range_failure(
+                                        requested_url, recovery, failure_status, failure
+                                    )
+                                payload.extend(chunk)
+                        if len(payload) != part_size:
+                            failure = "range recovery part was incomplete"
+                            return self._range_failure(
+                                requested_url, recovery, failure_status, failure
+                            )
+                        await _write_file(stream, bytes(payload))
+                        received = True
+                        break
+                    except httpx.TransportError as exc:
+                        failure = f"{type(exc).__name__}: {exc}"
+                        if part_attempt < RANGE_PART_RETRIES:
+                            await asyncio.sleep(2**part_attempt)
+                    except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+                        return self._range_failure(
+                            requested_url,
+                            recovery,
+                            failure_status,
+                            f"{type(exc).__name__}: {exc}",
+                        )
+                if not received:
+                    return self._range_failure(requested_url, recovery, failure_status, failure)
+            await _flush_file(stream)
+            keep_temporary = True
+            headers = dict(recovery.headers)
+            headers["content-length"] = str(recovery.total)
+            return FetchResponse(
+                requested_url=requested_url,
+                final_url=recovery.final_url,
+                status=200,
+                content_type=recovery.content_type,
+                headers=headers,
+                body=b"",
+                body_path=str(temporary),
+            )
+        except OSError as exc:
+            return self._range_failure(
+                requested_url, recovery, failure_status, f"{type(exc).__name__}: {exc}"
+            )
+        finally:
+            await _cleanup_download(stream, temporary, keep=keep_temporary)
+
+    @staticmethod
+    def _range_failure(
+        requested_url: str, recovery: _RangeRecovery, status: int, error: str
+    ) -> FetchResponse:
+        return FetchResponse(
+            requested_url=requested_url,
+            final_url=recovery.final_url,
+            status=status,
+            content_type=recovery.content_type,
+            headers=recovery.headers,
+            body=b"",
+            error=error,
+        )
+
+
+def _range_response_error(
+    response: httpx.Response,
+    recovery: _RangeRecovery,
+    start: int,
+    end: int,
+    part_size: int,
+) -> str:
+    if response.status_code != 206:
+        return f"range recovery expected 206, got {response.status_code}"
+    if str(response.url) != recovery.final_url:
+        return "range recovery URL changed"
+    if response.headers.get("content-encoding", "identity").lower() not in {"", "identity"}:
+        return "range recovery returned an encoded body"
+    content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
+    if content_type != recovery.content_type:
+        return "range recovery content type changed"
+    if response.headers.get(recovery.validator_name, "").strip() != recovery.validator:
+        return "range recovery validator changed"
+    match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("content-range", ""))
+    if not match or match.groups() != (str(start), str(end), str(recovery.total)):
+        return "range recovery Content-Range did not match the requested part"
+    if response.headers.get("content-length", "") != str(part_size):
+        return "range recovery Content-Length did not match the requested part"
+    return ""
 
 
 async def _write_file(stream, chunk: bytes) -> None:
