@@ -2375,6 +2375,184 @@ def _prepare_soup(
     return soup
 
 
+_NOTICE_PRE_INDENT = re.compile(r"^(?:[ \t\xa0]*\u3000){2}")
+_NOTICE_PRE_SIGNATURE = re.compile(r"[\u3400-\u9fff]{2,40}学院(?:委员会)?")
+_NOTICE_PRE_DATE = re.compile(
+    r"[〇○零一二三四五六七八九]{4}年(?:元|[一二三四五六七八九十]{1,2})月"
+    r"[一二三四五六七八九十]{1,3}日"
+)
+_NOTICE_APPOINTMENT_LINES = (
+    r"[\u3400-\u9fff、，]{1,28}党总支[\u3400-\u9fff、，]{1,28}：",
+    r"经[\u3400-\u9fff]{1,28}党委会议研究，同意[\u3400-\u9fff]{1,32}选举结果：",
+    r"[\u3400-\u9fff]{1,24}任[\u3400-\u9fff]{1,30}书记。",
+    r"特此通知。",
+    r"中共[\u3400-\u9fff]{2,20}大学",
+)
+
+
+def _plain_notice_pre(node: Tag | NavigableString | None) -> str | None:
+    if not isinstance(node, Tag) or node.name != "pre" or node.attrs:
+        return None
+    if not node.contents:
+        return ""
+    if len(node.contents) == 1 and type(node.contents[0]) is NavigableString:
+        return str(node.contents[0])
+    return None
+
+
+def _next_notice_footer_node(node: Tag) -> Tag | NavigableString | None:
+    return next(
+        (
+            sibling
+            for sibling in node.next_siblings
+            if type(sibling) is not NavigableString or sibling.strip()
+        ),
+        None,
+    )
+
+
+def _restore_notice_attachment(node: Tag) -> bool:
+    # The live FCKeditor href and its oldsrc must agree on the original local
+    # Word path. The stale _fcksavedurl is not a download destination.
+    if node.name != "pre" or node.attrs or len(node.contents) != 2:
+        return False
+    prefix, link = node.contents
+    if (
+        type(prefix) is not NavigableString
+        or prefix.strip() != "附："
+        or not isinstance(link, Tag)
+        or link.name != "a"
+        or len(link.contents) != 1
+        or type(link.contents[0]) is not NavigableString
+        or not re.fullmatch(r"关于[\u3400-\u9fff]{1,32}任职的通知", link.contents[0].strip())
+        or is_hidden(link)
+        or _next_notice_footer_node(node) is not None
+    ):
+        return False
+    href = link.get("href", "")
+    if href != link.get("oldsrc") or not re.fullmatch(
+        r"/_upload/article/files/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9][a-zA-Z0-9_.-]*\.doc",
+        href,
+    ):
+        return False
+    node.name = "p"
+    return True
+
+
+def _restore_appointment_notice_text(signature: Tag) -> None:
+    # All five lines must belong to one notice. Leave any excerpts or mixed
+    # markup intact, even when the terminal attachment was recognizable.
+    prefix = [
+        node
+        for node in reversed(list(signature.previous_siblings))
+        if type(node) is not NavigableString or node.strip()
+    ]
+    if len(prefix) not in {6, 7}:
+        return
+    lines = [_plain_notice_pre(node) for node in prefix]
+    if any(line is None for line in lines):
+        return
+    body = [
+        (node, line.strip())
+        for node, line in zip(prefix, lines, strict=True)
+        if line and line.strip()
+    ]
+    if len(body) != len(_NOTICE_APPOINTMENT_LINES) or not all(
+        re.fullmatch(pattern, line)
+        for pattern, (_, line) in zip(_NOTICE_APPOINTMENT_LINES, body, strict=True)
+    ):
+        return
+    for node, line in zip(prefix, lines, strict=True):
+        if line and line.strip():
+            node.name = "p"
+            node.string = line.strip()
+        else:
+            node.decompose()
+
+
+def _unwrap_notice_imprint(table: Tag, signature: str) -> None:
+    if table.find(lambda tag: tag.name not in {"tbody", "tr", "td", "pre"} or is_hidden(tag)):
+        return
+    rows = table.find_all("tr", limit=4)
+    if len(rows) != 3:
+        return
+    marks = []
+    for row in rows:
+        cells = row.find_all("td", recursive=False, limit=2)
+        if len(cells) != 1 or {"rowspan", "colspan"} & cells[0].attrs.keys():
+            return
+        cell = cells[0]
+        mark = cell.find("pre", recursive=False)
+        if mark is None or any(
+            child is not mark and (type(child) is not NavigableString or child.strip())
+            for child in cell.contents
+        ):
+            return
+        line = (_plain_notice_pre(mark) or "").strip()
+        if not line or "\n" in line or "\r" in line:
+            return
+        marks.append((mark, line))
+    if (
+        re.match(r"主题词\s*[：:]\s*\S", marks[0][1])
+        and re.match(r"抄\s*送\s*[：:]\s*\S", marks[1][1])
+        and marks[2][1].startswith(signature)
+        and re.fullmatch(
+            r"\s*[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日印发",
+            marks[2][1][len(signature) :],
+        )
+    ):
+        for mark, _ in marks:
+            mark.unwrap()
+
+
+def _restore_notice_footer(soup: BeautifulSoup) -> None:
+    """Restore the legacy WebPlus imprint whose padding was encoded with pre tags."""
+    for editor in soup.select(".wp_articlecontent > div.Custom_UnionStyle"):
+        if is_hidden(editor) or editor.find_parent({"a", "table", *_VERBATIM_TAGS}):
+            continue
+        for signature in editor.find_all("pre", recursive=False):
+            first = _plain_notice_pre(signature)
+            if (
+                not first
+                or not _NOTICE_PRE_INDENT.match(first)
+                or not _NOTICE_PRE_SIGNATURE.fullmatch(first.strip())
+            ):
+                continue
+            date = _next_notice_footer_node(signature)
+            second = _plain_notice_pre(date)
+            if (
+                not isinstance(date, Tag)
+                or not second
+                or not _NOTICE_PRE_INDENT.match(second)
+                or not _NOTICE_PRE_DATE.fullmatch(second.strip())
+            ):
+                continue
+            signature.name = date.name = "p"
+            signature.string = first.strip()
+            date.string = second.strip()
+            next_node = _next_notice_footer_node(date)
+            while (
+                isinstance(next_node, Tag)
+                and (text := _plain_notice_pre(next_node)) is not None
+                and not text.strip()
+            ):
+                blank = next_node
+                next_node = _next_notice_footer_node(blank)
+                blank.decompose()
+            if (
+                isinstance(next_node, Tag)
+                and next_node.name == "table"
+                and not is_hidden(next_node)
+            ):
+                _unwrap_notice_imprint(next_node, first.strip())
+            if (
+                isinstance(next_node, Tag)
+                and first.strip().endswith("学院委员会")
+                and _restore_notice_attachment(next_node)
+            ):
+                _restore_appointment_notice_text(signature)
+
+
 _EMPTY_ATTACHMENT_MEDIA_SUFFIXES = {
     ".avi",
     ".m4a",
@@ -2530,6 +2708,8 @@ def html_to_markdown(
     if "ke-insertfile" in html:
         _restore_empty_attachment_links(soup, base_url)
     _repair_nested_list_items(soup)
+    if "Custom_UnionStyle" in html and "<pre" in html.lower():
+        _restore_notice_footer(soup)
     if base_url:
         if "/webpic/" in html:
             _unwrap_migrated_icons(soup)
