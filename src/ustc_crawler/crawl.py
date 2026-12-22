@@ -1199,8 +1199,9 @@ class AsyncCrawler:
                     page.article = None
                 else:
                     page.article.source_id = owner.id
-            if page.article and not page.article.published_at and refresh_day is None:
-                page.article.published_at = _date_from_url(url)
+            requested_published_at = _date_from_url(url)
+            if page.article and requested_published_at and refresh_day is None:
+                page.article.published_at = page.explicit_published_at or requested_published_at
             documents = {target for target in page.links if document_asset_url(target)}
             body_digest = hashlib.sha256(response.body).hexdigest()
             duplicate_of = (

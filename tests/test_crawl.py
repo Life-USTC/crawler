@@ -849,6 +849,8 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
                 "",
                 "",
                 '<div class="wl-post">发布时间：2026-07-13</div>',
+                "",
+                "材料物理",
                 "2026-07-13",
             ),
             (
@@ -856,16 +858,35 @@ class CrawlSinceTests(unittest.IsolatedAsyncioTestCase):
                 "https://news.example.test/article/redirected.htm",
                 '<meta property="article:published_time" content="2026-12-07">',
                 "",
+                "",
+                "电子信息",
                 "2026-12-07",
             ),
+            (
+                "https://news.example.test/2026/0830/c1a2/page.htm",
+                "https://news.example.test/article/lecture.htm",
+                "",
+                '<time class="post-meta-print" datetime="2026-09-21">9 月 21 日讲座</time>',
+                "",
+                "量子物理",
+                "2026-08-30",
+            ),
+            (
+                "https://news.example.test/2026/0903/c1a3/page.htm",
+                "https://news.example.test/article/program.htm",
+                "",
+                "",
+                "<p>2026年9月23日</p>",
+                "高分子材料",
+                "2026-09-03",
+            ),
         )
-        for requested, final, metadata, date_bar, expected in cases:
+        for requested, final, metadata, date_bar, footer, topic, expected in cases:
             final = final or requested
-            topic = "材料物理" if date_bar else "电子信息"
             html = f"""<html><head>{metadata}</head><body><article class="wl-detail">
               <h1 class="wl-detail-title">{topic}研究生学术论坛交流活动通知</h1>{date_bar}
               <p>为加强各学院之间的学术交流，学校组织{topic}研究生论坛，请同学们按通知要求参加。</p>
-              <p>论坛将开放交流讨论，详细议程和地点安排见通知附件，请提前安排参会时间。</p>
+              <p>论坛将开放交流讨论，详细议程和地点安排见通知附件，请提前安排参会时间。</p>{footer}
             </article></body></html>""".encode()
             with self.subTest(requested=requested, final=final):
                 crawler = self._crawler()

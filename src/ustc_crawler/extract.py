@@ -1859,6 +1859,7 @@ def extract_page(
         explicit_published = _trust_future_date(
             _publish_labeled_date(date_node.get_text(" ", strip=True)), "labeled"
         )
+    labeled_publication_date = explicit_published
     if not explicit_published:
         explicit_published = path_published
     if not explicit_published and detail_date:
@@ -1882,6 +1883,7 @@ def extract_page(
             explicit_published = _trust_future_date(
                 _publish_labeled_date(block.get_text(" ", strip=True)), "labeled"
             )
+            labeled_publication_date = explicit_published
     published = explicit_published
     date_text = date_node.get_text(" ", strip=True) if date_node else ""
     updated = (
@@ -2229,4 +2231,5 @@ def extract_page(
         images=images,
         link_dates=link_dates,
         article=article,
+        explicit_published_at=labeled_publication_date,
     )

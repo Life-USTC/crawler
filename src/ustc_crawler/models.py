@@ -92,6 +92,7 @@ class PageDocument:
     score_reasons: list[str] = field(default_factory=list)
     published_at: str = ""
     duplicate_of: str = ""
+    explicit_published_at: str = ""
 
 
 @dataclass(slots=True)
