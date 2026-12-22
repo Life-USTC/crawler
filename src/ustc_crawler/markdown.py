@@ -1829,6 +1829,82 @@ def _repair_wrapped_article_tables(soup: BeautifulSoup) -> None:
         wrapper.unwrap()
 
 
+def _plain_table_italic_run(node: Tag, *, allow_terminal_break: bool) -> bool:
+    """Check one editor italic span without mixed inline markup or authored stars."""
+    if (
+        node.name != "em"
+        or node.attrs
+        or len(node.contents) != 1
+        or not isinstance(node.contents[0], Tag)
+        or node.contents[0].name != "span"
+        or "*" in node.get_text()
+    ):
+        return False
+
+    descendants = list(node.descendants)
+    spans = [child for child in descendants if isinstance(child, Tag) and child.name == "span"]
+    breaks = [child for child in descendants if isinstance(child, Tag) and child.name == "br"]
+    if any(set(span.attrs) - {"style"} or is_hidden(span) for span in spans):
+        return False
+    if any(isinstance(child, Tag) and child.name not in {"span", "br"} for child in descendants):
+        return False
+    return not breaks or (
+        allow_terminal_break and len(breaks) == 1 and descendants[-1] is breaks[0]
+    )
+
+
+def _join_repeated_table_italics(soup: BeautifulSoup) -> None:
+    """Keep adjacent editor italics together in merged table cells."""
+    groups: list[list[Tag]] = []
+    for node in soup.find_all("em"):
+        parent = node.parent
+        if not isinstance(parent, Tag):
+            continue
+        previous = node.previous_sibling
+        if isinstance(previous, Tag) and previous.name == "em":
+            continue
+
+        cell = node.find_parent(["td", "th"])
+        if cell is None:
+            continue
+        try:
+            if int(cell.get("rowspan", "1")) < 2:
+                continue
+        except (TypeError, ValueError):
+            continue
+
+        ancestor = parent
+        safe_context = True
+        while ancestor is not cell:
+            if ancestor.name in {"a", "table", *_VERBATIM_TAGS, "td", "th"} or is_hidden(ancestor):
+                safe_context = False
+                break
+            if not isinstance(ancestor.parent, Tag):
+                safe_context = False
+                break
+            ancestor = ancestor.parent
+        if not safe_context:
+            continue
+
+        run = [node]
+        sibling = node.next_sibling
+        while isinstance(sibling, Tag) and sibling.name == "em":
+            run.append(sibling)
+            sibling = sibling.next_sibling
+        if len(run) > 1 and all(
+            _plain_table_italic_run(item, allow_terminal_break=index == len(run) - 1)
+            for index, item in enumerate(run)
+        ):
+            groups.append(run)
+
+    for run in groups:
+        first = run[0]
+        for sibling in run[1:]:
+            for content in list(sibling.contents):
+                first.append(content.extract())
+            sibling.decompose()
+
+
 def _flatten_news_layout(table: Tag) -> None:
     """Unwrap a prose cell, optionally followed by a single blank spacer row."""
     if table.find(["table", "caption", "th", "thead", "tfoot", "colgroup"]):
@@ -2005,6 +2081,7 @@ def html_to_markdown(
     _unwrap_definition_table_layouts(soup)
     _join_adjacent_bold(soup)
     _join_editor_bold_spans(soup)
+    _join_repeated_table_italics(soup)
     md = _ArticleConverter(
         heading_style="ATX",
         bullets="-",

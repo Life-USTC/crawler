@@ -5,6 +5,7 @@ from bs4 import BeautifulSoup
 from markdown_it import MarkdownIt
 
 from ustc_crawler.markdown import (
+    _join_repeated_table_italics,
     _strip_paragraph_layout_whitespace,
     html_to_markdown,
     image_source_hash,
@@ -59,6 +60,97 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertEqual(cell.get_text(), "线上/线下")
         self.assertEqual([node.get_text() for node in cell.find_all("strong")], ["线上", "线下"])
         self.assertIn("**线上**/**线下**", md)
+
+    def test_join_adjacent_editor_italics_in_rowspanned_table_cells(self) -> None:
+        fragments = "".join(
+            f'<em><span style="font-style: italic">段{i}</span></em>' for i in range(1, 8)
+        )
+        fragments += '<em><span style="font-style: italic"><span>末段</span><br></span></em>'
+        md = html_to_markdown(
+            '<table><tr><td rowspan="2"><p>前文 '
+            + fragments
+            + ' <a href="https://example.invalid/source">出处</a></p></td><td>首行</td></tr>'
+            "<tr><td>次行</td></tr></table>"
+        )
+        table = BeautifulSoup(MarkdownIt().enable("table").render(md), "html.parser").table
+        self.assertEqual(len(table.select("tbody tr")), 2)
+        first_cell = table.select_one("tbody td")
+        self.assertEqual(
+            [node.get_text() for node in first_cell.find_all("em")],
+            ["段1段2段3段4段5段6段7末段"],
+        )
+        self.assertEqual(first_cell.find("a")["href"], "https://example.invalid/source")
+        self.assertEqual(first_cell.get_text(), "前文 段1段2段3段4段5段6段7末段 出处")
+
+    def test_two_editor_italics_require_a_rowspanned_cell_and_safe_siblings(self) -> None:
+        pair = (
+            '<em><span style="font-style: italic">甲</span></em>'
+            '<em><span style="font-style: italic">乙</span></em>'
+        )
+        positive = BeautifulSoup(
+            f'<table><tr><td rowspan="2"><p>{pair}</p></td></tr></table>', "html.parser"
+        )
+        _join_repeated_table_italics(positive)
+        self.assertEqual(len(positive.find("td").find_all("em")), 1)
+        self.assertEqual(positive.find("em").get_text(), "甲乙")
+
+        for html in (
+            f"<table><tr><td><p>{pair}</p></td></tr></table>",
+            f'<table><tr><td rowspan="2"><p><a href="/x">{pair}</a></p></td></tr></table>',
+            f'<table><tr><td rowspan="2"><p><code>{pair}</code></p></td></tr></table>',
+            f'<table><tr><td rowspan="2"><table><tr><td><p>{pair}</p></td></tr></table></td></tr></table>',
+        ):
+            with self.subTest(html=html):
+                soup = BeautifulSoup(html, "html.parser")
+                _join_repeated_table_italics(soup)
+                self.assertEqual(len(soup.find_all("em")), 2)
+
+    def test_leave_ambiguous_or_non_rowspanned_editor_italics_alone(self) -> None:
+        runs = "".join(f"<em><span>段{i}</span></em>" for i in range(8))
+        cases = (
+            f"<table><tr><td>{runs}</td><td>邻格</td></tr></table>",
+            '<table><tr><td rowspan="2"><em><span>段0</span></em>'
+            "<em><span><strong>段1</strong></span></em>"
+            + "".join(f"<em><span>段{i}</span></em>" for i in range(2, 8))
+            + "</td><td>甲</td></tr><tr><td>乙</td></tr></table>",
+            '<table><tr><td rowspan="2"><em><span class="editor">段0</span></em>'
+            '<em><span class="editor">段1</span></em>'
+            + "".join(f"<em><span>段{i}</span></em>" for i in range(2, 8))
+            + "</td><td>甲</td></tr><tr><td>乙</td></tr></table>",
+            '<table><tr><td rowspan="2"><em><span style="display:none">隐藏</span></em>'
+            "<em><span>段1</span></em>"
+            + "".join(f"<em><span>段{i}</span></em>" for i in range(2, 8))
+            + "</td><td>甲</td></tr><tr><td>乙</td></tr></table>",
+            '<table><tr><td rowspan="2"><em><span>段0*</span></em>'
+            "<em><span>段1</span></em>"
+            + "".join(f"<em><span>段{i}</span></em>" for i in range(2, 8))
+            + "</td><td>甲</td></tr><tr><td>乙</td></tr></table>",
+            '<table><tr><td rowspan="2"><em><span>段0<br>续</span></em>'
+            "<em><span>段1</span></em>"
+            + "".join(f"<em><span>段{i}</span></em>" for i in range(2, 8))
+            + "</td><td>甲</td></tr><tr><td>乙</td></tr></table>",
+            '<table><tr><td rowspan="2"><em><span>段0<br></span></em>'
+            "<em><span>段1</span></em>"
+            + "".join(f"<em><span>段{i}</span></em>" for i in range(2, 8))
+            + "</td><td>甲</td></tr><tr><td>乙</td></tr></table>",
+            '<table><tr><td rowspan="2"><em><span>段0</span></em>'
+            '<em><span><a href="https://example.invalid">段1</a></span></em>'
+            + "".join(f"<em><span>段{i}</span></em>" for i in range(2, 8))
+            + "</td><td>甲</td></tr><tr><td>乙</td></tr></table>",
+        )
+        for html in cases:
+            with self.subTest(html=html):
+                soup = BeautifulSoup(html, "html.parser")
+                before = len(soup.find("td").find_all("em"))
+                _join_repeated_table_italics(soup)
+                self.assertEqual(len(soup.find("td").find_all("em")), before)
+
+    def test_do_not_join_editor_italics_outside_tables(self) -> None:
+        md = html_to_markdown(
+            '<p><em><span style="font-style: italic">一个</span></em>'
+            '<em><span style="font-style: italic">两个</span></em></p>'
+        )
+        self.assertEqual(md, "*一个**两个*")
 
     def test_keep_authored_boundaries_in_other_editor_bold_runs(self) -> None:
         lead = "<span><strong>1.</strong></span>"
