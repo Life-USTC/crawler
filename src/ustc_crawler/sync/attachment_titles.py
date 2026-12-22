@@ -4,8 +4,9 @@ import re
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from ..canonicalize import normalize_url
 from ..extract import VSB_APPENDIX_ORDER, VSB_APPENDIX_TITLES, vsb_appendix_title, vsb_appendix_url
@@ -16,12 +17,16 @@ from .models import LocalObjectManifest
 # take an extension from an editor field.
 _STEM = re.compile(r"[\w +\-()（）【】《》，、]{1,60}")
 _EDITOR_STEM = re.compile(r"[\w +\-()（）【】《》，、：“”]{1,60}")
+_CONTEXT_STEM = re.compile(r"[\w +\-()（）【】《》]{1,40}")
 _SCHEME_PREFIX = re.compile(r"^[a-z][a-z0-9+.-]*\s*:", re.I)
 _TITLE = re.compile(
     r"\{\s*'title'\s*:\s*'([^']{1,100})\.(pdf|docx?|xlsx?|pptx?|zip|rar)'\s*\}", re.I
 )
 _GENERIC = re.compile(
     r"(?:附件|下载|点击下载|文件|download) *[0-9]*|con|prn|aux|nul|com\d|lpt\d", re.I
+)
+_CONTEXT_INSTRUCTION = re.compile(
+    r"(?:请|需要|提前|自备|熟悉|充好|提交|下载|填写|点击|查看|详见|本文|以下为)"
 )
 _GROUP = re.compile(r"[0-9]{3,4}(?: *[（(][0-9]{1,2}[）)])?")
 _RAR_CAPTION = re.compile(r"/userfiles/files/([^/\\]{1,60})\.(rar)", re.I)
@@ -73,6 +78,281 @@ def _filename(link: Tag, title: str, suffix: str) -> str | None:
     return stem + suffix
 
 
+def _safe_context(value: str) -> str | None:
+    label = " ".join(value.replace("/", " ").split()).strip(" ：:，,。;；")
+    extension = Path(label).suffix
+    stem = label[: -len(extension)] if extension else label
+    if (
+        not _CONTEXT_STEM.fullmatch(stem)
+        or _SCHEME_PREFIX.match(unicodedata.normalize("NFKC", stem))
+        or _GENERIC.fullmatch(stem)
+        or _CONTEXT_INSTRUCTION.search(stem)
+        or re.search(r"[a-fA-F0-9]{12}", stem)
+        or not any(c.isalpha() for c in stem)
+        or (extension and not any(extension.lower() in family for family in _FAMILIES))
+    ):
+        return None
+    return stem + extension
+
+
+def _text_without_links(element: Tag) -> str:
+    return " ".join(
+        " ".join(str(text).split())
+        for text in element.strings
+        if not isinstance(text, Comment)
+        if not any(parent.name == "a" for parent in text.parents)
+        if not any(parent.name in {"script", "style"} for parent in text.parents)
+        if str(text).strip()
+    )
+
+
+def _text_before_first_link(element: Tag) -> str:
+    pieces = []
+    for node in element.descendants:
+        if isinstance(node, Tag) and node.name == "a":
+            break
+        if (
+            isinstance(node, NavigableString)
+            and not isinstance(node, Comment)
+            and not any(parent.name in {"script", "style"} for parent in node.parents)
+            and str(node).strip()
+        ):
+            pieces.append(" ".join(str(node).split()))
+    return " ".join(pieces)
+
+
+def _list_item(link: Tag) -> Tag | None:
+    li = link.find_parent("li")
+    if not li or li.find("li"):
+        return None
+    if not isinstance(li.parent, Tag) or li.parent.name not in {"ul", "ol"}:
+        return None
+    return li
+
+
+def _safe_link_name(link: Tag, suffix: str) -> str | None:
+    if link.find("a"):
+        return None
+    label = " ".join(link.get_text(" ", strip=True).split())
+    extension = Path(label).suffix
+    if extension:
+        if extension.lower() != suffix.lower():
+            return None
+        stem = label[: -len(extension)]
+    else:
+        stem = label
+    if (
+        not _EDITOR_STEM.fullmatch(stem)
+        or _GENERIC.fullmatch(stem)
+        or _SCHEME_PREFIX.match(unicodedata.normalize("NFKC", stem))
+        or re.search(r"[a-fA-F0-9]{12}", stem)
+        or not any(c.isalpha() for c in stem)
+    ):
+        return None
+    return stem + suffix
+
+
+def _contextual_filename(link: Tag, suffix: str) -> str | None:
+    dd = link.find_parent("dd")
+    if dd and (dl := dd.find_parent("dl")):
+        dt = dd.find_previous_sibling("dt")
+        if not dt or dt.find_parent("dl") is not dl or dt.find_next_sibling("dd") is not dd:
+            return None
+        context = _safe_context(_text_without_links(dt))
+        dt_links = dt.select("a[href]")
+        if (
+            dt.find("dl")
+            or dd.find("dl")
+            or len(dt_links) > 1
+            or (
+                dt_links
+                and (
+                    re.search(
+                        r"\.(?:pdf|docx?|xlsx?|pptx?|zip|rar)(?:[?#]|$)",
+                        str(dt_links[0]["href"]),
+                        re.I,
+                    )
+                )
+            )
+        ):
+            return None
+        links = dd.select("a[href]")
+        if link not in links:
+            return None
+        li = _list_item(link)
+        in_list_item = bool(li and li.find_parent("dd") is dd)
+        group_links = li.select("a[href]") if in_list_item else links
+        label = _safe_link_name(link, suffix)
+        context_extension = Path(context).suffix if context else ""
+        detail = _safe_context(_text_before_first_link(li if in_list_item else dd))
+        if context_extension:
+            if context_extension.lower() != suffix.lower() or len(links) != 1 or detail:
+                return None
+            return context
+        detail_extension = Path(detail).suffix if detail else ""
+        if detail_extension:
+            if detail_extension.lower() != suffix.lower() or len(group_links) != 1:
+                return None
+            return f"{context} - {detail}" if context else detail
+        if detail and (not context or detail.casefold() != context.casefold()):
+            context = f"{context} - {detail}" if context else detail
+        if not context:
+            return None
+        if label is None:
+            return f"{context}{suffix}" if len(group_links) == 1 else None
+        if Path(label).stem.casefold() == context.casefold():
+            return label
+        return f"{context} - {label}"
+
+    li = _list_item(link)
+    if not li:
+        return None
+    context = _safe_context(_text_before_first_link(li))
+    label = _safe_link_name(link, suffix)
+    if not context or not label or Path(context).suffix:
+        return None
+    if Path(label).stem.casefold() == context.casefold():
+        return label
+    return f"{context} - {label}"
+
+
+def _table_context_names(
+    table: Tag,
+    base_url: str,
+    by_url: dict[str, set[str]],
+    suffixes: dict[str, str],
+) -> dict[int, str]:
+    if table.find_parent("table"):
+        return {}
+    first_row = table.find("tr")
+    if not first_row or first_row.find_parent("table") is not table:
+        return {}
+    headers = first_row.find_all(["td", "th"], recursive=False)
+    if len(headers) < 2 or headers[0].get_text(" ", strip=True) not in {"版本", "学校"}:
+        return {}
+    row_kind = headers[0].get_text(" ", strip=True)
+    try:
+        if any(
+            int(cell.get("rowspan", "1")) != 1 or int(cell.get("colspan", "1")) != 1
+            for cell in headers
+        ):
+            return {}
+    except ValueError:
+        return {}
+
+    rows = [row for row in table.find_all("tr") if row.find_parent("table") is table]
+    if not rows or rows[0] is not first_row:
+        return {}
+    width = len(headers)
+    header_names = [_safe_context(_text_without_links(cell)) for cell in headers]
+    active_rowspans: dict[int, int] = {}
+    row_key_counts: dict[str, int] = defaultdict(int)
+    rows_by_label: dict[tuple[int, str], set[str]] = defaultdict(set)
+    candidates: list[tuple[Tag, str, str, int]] = []
+    for row_index, row in enumerate(rows[1:], start=1):
+        cells = []
+        column = 0
+        try:
+            for cell in row.find_all(["td", "th"], recursive=False):
+                while active_rowspans.get(column, -1) >= row_index:
+                    column += 1
+                rowspan = int(cell.get("rowspan", "1"))
+                colspan = int(cell.get("colspan", "1"))
+                if (
+                    not 1 <= rowspan <= len(rows) - row_index
+                    or not 1 <= colspan <= width - column
+                    or any(
+                        active_rowspans.get(span_column, -1) >= row_index
+                        for span_column in range(column, column + colspan)
+                    )
+                ):
+                    return {}
+                cells.append((cell, column, rowspan, colspan))
+                if rowspan > 1:
+                    for span_column in range(column, column + colspan):
+                        active_rowspans[span_column] = row_index + rowspan - 1
+                column += colspan
+        except ValueError:
+            return {}
+        row_width = max(
+            column,
+            max(
+                (index + 1 for index, last_row in active_rowspans.items() if last_row >= row_index),
+                default=0,
+            ),
+        )
+        if row_width != width:
+            return {}
+
+        first = next((entry for entry in cells if entry[1] == 0), None)
+        if not first or first[2:] != (1, 1) or first[0].select("a[href]"):
+            continue
+        row_key = first[0].get_text(" ", strip=True)
+        if row_kind == "版本":
+            if not re.fullmatch(r"(?:\d{2}|\d{4})", row_key):
+                continue
+        elif not _safe_context(row_key):
+            continue
+        row_key_counts[row_key] += 1
+        for cell, column, rowspan, colspan in cells:
+            if (
+                column == 0
+                or rowspan != 1
+                or colspan != 1
+                or not header_names[column]
+                or cell.find("table")
+            ):
+                continue
+            links = cell.find_all("a", href=True)
+            if len(links) != 1:
+                continue
+            link = links[0]
+            parent = link.parent
+            sole_paragraph_link = (
+                isinstance(parent, Tag)
+                and parent.name == "p"
+                and parent.parent is cell
+                and len(cell.find_all("p", recursive=False)) == 1
+                and len(parent.find_all("a", href=True)) == 1
+            )
+            if link.parent is not cell and not sole_paragraph_link:
+                continue
+            label_text = " ".join(link.get_text(" ", strip=True).split())
+            if cell.get_text(" ", strip=True) != label_text:
+                continue
+            url = normalize_url(str(link["href"]).strip(), base_url)
+            owners = by_url.get(url)
+            digest = next(iter(owners)) if owners and len(owners) == 1 else None
+            suffix = suffixes.get(digest) if digest else Path(urlsplit(url).path).suffix
+            if not suffix:
+                continue
+            label = _safe_link_name(link, suffix)
+            label_stem = Path(label).stem.casefold() if label else ""
+            header_stem = header_names[column].casefold()
+            if not label or not (
+                label_stem == header_stem
+                if row_kind == "版本"
+                else label_stem.startswith(header_stem)
+            ):
+                continue
+            rows_by_label[(column, label_stem)].add(row_key)
+            source_stem = Path(unquote(urlsplit(url).path.rsplit("/", 1)[-1])).stem
+            coded = source_stem.isdecimal() or re.fullmatch(
+                r"(?:[a-fA-F0-9]{12,}|(?=[A-Za-z0-9_-]{8,}$)(?=.*\d)[A-Za-z0-9_-]+)",
+                source_stem,
+            )
+            if digest and digest in suffixes:
+                if coded:
+                    candidates.append((link, row_key, label, column))
+
+    return {
+        id(link): f"{row_key} - {label}"
+        for link, row_key, label, column in candidates
+        if row_key_counts[row_key] == 1
+        and len(rows_by_label[(column, Path(label).stem.casefold())]) > 1
+    }
+
+
 def attachment_titles(
     article: ArticleDocument, objects: list[LocalObjectManifest], aliases: dict[str, str]
 ) -> dict[str, str]:
@@ -84,6 +364,8 @@ def attachment_titles(
         not appendices
         and "sudyfile-attr" not in article.body_html
         and "/userfiles/files/" not in article.body_html
+        and not re.search(r"<(?:dl|li)\b", article.body_html, re.I)
+        and not re.search(r"<table\b", article.body_html, re.I)
     ):
         return {}
     by_url: dict[str, set[str]] = defaultdict(set)
@@ -108,6 +390,8 @@ def attachment_titles(
     # Competing file titles or descriptive labels on another link to these
     # same bytes take precedence over the editor's fallback.
     choices: dict[str, set[str | None]] = defaultdict(set)
+    contextual_digests: set[str] = set()
+    version_names_by_table: dict[int, dict[int, str]] = {}
     soup = BeautifulSoup(article.body_html, "html.parser")
     for link in soup.select("a[href]"):
         href = str(link["href"]).strip()
@@ -126,8 +410,21 @@ def attachment_titles(
             or link.get_text(strip=True).startswith("/userfiles/files/")
         ):
             choices[digest].add(_filename(link, article.title, suffixes[digest]))
-        elif (label := link.get_text(strip=True)) and not _GENERIC.fullmatch(label):
-            choices[digest].add(None)
+        else:
+            versioned = None
+            if table := link.find_parent("table"):
+                table_id = id(table)
+                if table_id not in version_names_by_table:
+                    version_names_by_table[table_id] = _table_context_names(
+                        table, base, by_url, suffixes
+                    )
+                versioned = version_names_by_table[table_id].get(id(link))
+            contextual = versioned or _contextual_filename(link, suffixes[digest])
+            if contextual:
+                choices[digest].add(contextual)
+                contextual_digests.add(digest)
+            elif (label := link.get_text(strip=True)) and not _GENERIC.fullmatch(label):
+                choices[digest].add(None)
 
     for url, labels in appendices.items():
         if url not in appendix_urls or not isinstance(labels, list) or len(by_url[url]) != 1:
@@ -140,11 +437,20 @@ def attachment_titles(
             choices[digest].add(
                 title if title and Path(title).suffix.lower() == suffixes[digest].lower() else None
             )
-    return {
+    resolved = {
         digest: name
         for digest, names in choices.items()
         if len(names) == 1 and (name := next(iter(names)))
     }
+    digests_by_name: dict[str, set[str]] = defaultdict(set)
+    for digest, name in resolved.items():
+        digests_by_name[name.casefold()].add(digest)
+    duplicate_contexts = set()
+    for digests in digests_by_name.values():
+        contextual = digests & contextual_digests
+        if len(digests) > 1 and contextual:
+            duplicate_contexts.update(contextual)
+    return {digest: name for digest, name in resolved.items() if digest not in duplicate_contexts}
 
 
 def vsb_appendix_sort_orders(

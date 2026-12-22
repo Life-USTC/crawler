@@ -1301,6 +1301,443 @@ def test_webplus_titles_follow_the_verified_file_across_attachment_refresh(
     assert article.body_markdown == original
 
 
+def test_course_list_context_names_only_the_exact_archived_documents(tmp_path):
+    first = ROOT + "files/course-version.pdf"
+    second = ROOT + "files/course-outline.pdf"
+    third = ROOT + "files/course-previous-version.pdf"
+    manual = ROOT + "files/manual-name.pdf"
+    exchange = ROOT + "files/exchange-guide.pdf"
+    participants = ROOT + "files/exchange-participants.pdf"
+    body = f"""
+        <dl>
+          <dt><a href="{ROOT}programs/version">2013版</a> 数学学院</dt>
+          <dd><ul>
+            <li>计算机专业培养方案： <a href="{first}">05版 (39).pdf</a>
+                <a href="{third}">06版 (40).pdf</a></li>
+            <li>软件工程专业培养方案： <a href="{second}">课程大纲.pdf</a></li>
+          </ul></dd>
+          <dt>版本归档</dt>
+          <dd><a href="{manual}">手工名称.pdf</a></dd>
+        </dl>
+        <ul>
+          <li>复旦大学/上海医科大学：
+            <a href="{exchange}">交流申请指南.pdf</a> / <a href="{participants}">交流名单.pdf</a>
+          </li>
+        </ul>
+    """
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", body + "</article>"), "text/html", "news"
+    ).article
+    original_markdown = article.body_markdown
+    payloads = {
+        first: b"%PDF-course-version",
+        second: b"%PDF-course-outline",
+        third: b"%PDF-course-previous-version",
+        manual: b"%PDF-manual-name",
+        exchange: b"%PDF-exchange-guide",
+        participants: b"%PDF-exchange-participants",
+    }
+    paths = {}
+    for url, payload in payloads.items():
+        digest = hashlib.sha256(payload).hexdigest()
+        path = tmp_path / ("uploaded-manual.pdf" if url == manual else f"{digest}.pdf")
+        path.write_bytes(payload)
+        paths[url] = (path, "application/pdf")
+
+    files = {
+        obj.source_url: obj
+        for obj in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if obj.kind == "asset"
+    }
+
+    assert {url: obj.filename for url, obj in files.items()} == {
+        first: "数学学院 - 计算机专业培养方案 - 05版 (39).pdf",
+        second: "数学学院 - 软件工程专业培养方案 - 课程大纲.pdf",
+        third: "数学学院 - 计算机专业培养方案 - 06版 (40).pdf",
+        manual: paths[manual][0].name,
+        exchange: "复旦大学 上海医科大学 - 交流申请指南.pdf",
+        participants: "复旦大学 上海医科大学 - 交流名单.pdf",
+    }
+    assert {url: obj.sha256 for url, obj in files.items()} == {
+        url: hashlib.sha256(payload).hexdigest() for url, payload in payloads.items()
+    }
+    assert article.body_markdown == original_markdown
+
+
+def test_context_file_title_is_not_duplicated_with_link_name(tmp_path):
+    url = ROOT + "files/opaque-document.pdf"
+    html = _html(urls=[]).replace(
+        "</article>",
+        f'<dl><dt>05版 (39).pdf</dt><dd><a href="{url}">hit.pdf</a></dd></dl></article>',
+    )
+    article = extract_page(URL, html, "text/html", "news").article
+    payload = b"%PDF-opaque"
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / f"{digest}.pdf"
+    path.write_bytes(payload)
+
+    [document] = [
+        obj
+        for obj in spool_article_objects(
+            article, tmp_path, asset_paths={url: (path, "application/pdf")}
+        )
+        if obj.kind == "asset"
+    ]
+
+    assert document.filename == "05版 (39).pdf"
+
+
+def test_context_titles_accept_a_valid_list_label_without_plain_dt_text(tmp_path):
+    url = ROOT + "files/guide.pdf"
+    html = _html(urls=[]).replace(
+        "</article>",
+        f'<dl><dt><a href="{ROOT}revisions/2013">2013版</a></dt>'
+        f'<dd><ul><li>数学专业 <a href="{url}">指南.pdf</a></li></ul></dd></dl></article>',
+    )
+    article = extract_page(URL, html, "text/html", "news").article
+    payload = b"%PDF-context-without-dt"
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / f"{digest}.pdf"
+    path.write_bytes(payload)
+
+    [document] = [
+        obj
+        for obj in spool_article_objects(
+            article, tmp_path, asset_paths={url: (path, "application/pdf")}
+        )
+        if obj.kind == "asset"
+    ]
+
+    assert document.filename == "数学专业 - 指南.pdf"
+
+
+def test_context_titles_ignore_comments_and_nonvisible_text(tmp_path):
+    url = ROOT + "files/guide.pdf"
+    html = _html(urls=[]).replace(
+        "</article>",
+        f"<ul><li><!-- fake institution --> <script>script label</script>"
+        f'<style>style label</style>真实院系 <a href="{url}">指南.pdf</a></li></ul></article>',
+    )
+    article = extract_page(URL, html, "text/html", "news").article
+    payload = b"%PDF-visible-context"
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / f"{digest}.pdf"
+    path.write_bytes(payload)
+
+    [document] = [
+        obj
+        for obj in spool_article_objects(
+            article, tmp_path, asset_paths={url: (path, "application/pdf")}
+        )
+        if obj.kind == "asset"
+    ]
+
+    assert document.filename == "真实院系 - 指南.pdf"
+
+
+def test_context_titles_skip_one_file_with_multiple_list_names(tmp_path):
+    url = ROOT + "files/shared-guide.pdf"
+    html = _html(urls=[]).replace(
+        "</article>",
+        f"""<ul>
+          <li>复旦大学 <a href="{url}">申请指南.pdf</a></li>
+          <li>上海交通大学 <a href="{url}">申请指南.pdf</a></li>
+        </ul></article>""",
+    )
+    article = extract_page(URL, html, "text/html", "news").article
+    payload = b"%PDF-shared-context"
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / f"{digest}.pdf"
+    path.write_bytes(payload)
+
+    [document] = [
+        obj
+        for obj in spool_article_objects(
+            article, tmp_path, asset_paths={url: (path, "application/pdf")}
+        )
+        if obj.kind == "asset"
+    ]
+
+    assert document.filename == path.name
+
+
+def test_version_table_names_only_duplicate_code_named_files(tmp_path):
+    urls = {
+        "13": [ROOT + "uploads/1001.pdf"],
+        "08": [ROOT + "uploads/1004.pdf", ROOT + "uploads/1005.pdf"],
+        "06": [ROOT + "uploads/1006.pdf"],
+        "05": [ROOT + "uploads/1007.pdf"],
+        "21": [ROOT + "uploads/可读修订方案.pdf"],
+        "20": [ROOT + "uploads/可读修订方案20.pdf"],
+        "123": [ROOT + "uploads/1008.pdf"],
+    }
+    html = f"""<table>
+      <tr><th>版本</th><th>修订方案</th><th>其他文件</th></tr>
+      <tr><td>21</td><td><a href="{urls["21"][0]}">修订方案.pdf</a></td>
+          <td><a href="{ROOT}uploads/2001.pdf">修订方案.pdf</a></td></tr>
+      <tr><td>20</td><td><a href="{urls["20"][0]}">修订方案.pdf</a></td>
+          <td><a href="{ROOT}uploads/2002.pdf">修订方案.pdf</a></td></tr>
+      <tr><td>13</td><td><a href="{urls["13"][0]}">修订方案.pdf</a></td>
+          <td><a href="{ROOT}uploads/2003.pdf">修订方案.pdf</a>
+              <a href="{ROOT}uploads/2004.pdf">附加文件.pdf</a></td></tr>
+      <tr><td>08</td><td><a href="{urls["08"][0]}">修订方案.pdf</a></td>
+          <td rowspan="3"><a href="{urls["08"][1]}">修订方案.pdf</a></td></tr>
+      <tr><td>06</td><td><a href="{urls["06"][0]}">修订方案.pdf</a></td></tr>
+      <tr><td>05</td><td><a href="{urls["05"][0]}">修订方案.pdf</a></td></tr>
+      <tr><td>123</td><td><a href="{urls["123"][0]}">修订方案.pdf</a></td>
+          <td><a href="{ROOT}uploads/2005.pdf">附加文件.pdf</a></td></tr>
+    </table>"""
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", html + "</article>"), "text/html", "news"
+    ).article
+    payloads = {
+        url: f"%PDF-version-{index}".encode()
+        for index, url in enumerate(
+            url for urls_for_version in urls.values() for url in urls_for_version
+        )
+    }
+    payloads.update(
+        {ROOT + f"uploads/200{index}.pdf": f"%PDF-extra-{index}".encode() for index in range(1, 6)}
+    )
+    paths = {}
+    for url, payload in payloads.items():
+        digest = hashlib.sha256(payload).hexdigest()
+        name = (
+            "可读修订方案.pdf"
+            if url.endswith("/可读修订方案.pdf")
+            else "可读修订方案20.pdf"
+            if url.endswith("/可读修订方案20.pdf")
+            else f"{digest}.pdf"
+        )
+        path = tmp_path / name
+        path.write_bytes(payload)
+        paths[url] = (path, "application/pdf")
+
+    files = {
+        obj.source_url: obj
+        for obj in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if obj.kind == "asset"
+    }
+
+    assert files[urls["13"][0]].filename == "13 - 修订方案.pdf"
+    assert files[urls["08"][0]].filename == "08 - 修订方案.pdf"
+    assert files[urls["06"][0]].filename == "06 - 修订方案.pdf"
+    assert files[urls["05"][0]].filename == "05 - 修订方案.pdf"
+    assert files[urls["08"][1]].filename == paths[urls["08"][1]][0].name
+    assert files[ROOT + "uploads/2003.pdf"].filename == paths[ROOT + "uploads/2003.pdf"][0].name
+    assert files[urls["123"][0]].filename == paths[urls["123"][0]][0].name
+    assert files[urls["21"][0]].filename == "可读修订方案.pdf"
+    assert files[urls["20"][0]].filename == "可读修订方案20.pdf"
+
+
+def test_malformed_nonasset_links_do_not_abort_attachment_titles(tmp_path):
+    valid = ROOT + "uploads/4001.pdf"
+    table = f"""<table>
+      <tr><th>版本</th><th>修订方案</th></tr>
+      <tr><td>05</td><td><a href="{valid}">修订方案.pdf</a></td></tr>
+      <tr><td>06</td><td><a href="{ROOT}uploads/4002.pdf">修订方案.pdf</a></td></tr>
+    </table>
+    <a href="mailto:docs@example.edu">联系我们</a>
+    <a href="http://[">失效链接</a>
+    <a href="https://example.edu:bad/file.pdf">另一失效链接</a>"""
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", table + "</article>"), "text/html", "news"
+    ).article
+    payloads = {valid: b"%PDF-valid-4001", ROOT + "uploads/4002.pdf": b"%PDF-valid-4002"}
+    paths = {}
+    for url, payload in payloads.items():
+        digest = hashlib.sha256(payload).hexdigest()
+        path = tmp_path / f"{digest}.pdf"
+        path.write_bytes(payload)
+        paths[url] = (path, "application/pdf")
+
+    files = {
+        obj.source_url: obj
+        for obj in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if obj.kind == "asset"
+    }
+
+    assert files[valid].filename == "05 - 修订方案.pdf"
+
+
+def test_school_table_names_only_repeated_unmerged_material_links(tmp_path):
+    first, second, merged, repeated = (
+        ROOT + "uploads/2013c9fd.doc",
+        ROOT + "uploads/2013c9hit.doc",
+        ROOT + "uploads/2013c9merged.doc",
+        ROOT + "uploads/2013c9shared.doc",
+    )
+    table = f"""<table>
+      <tr><th>学校</th><th>接收专业</th><th>接收年级</th><th>接收人数</th></tr>
+      <tr><td>复旦大学</td><td><p><a href="{first}">接收专业相关材料</a></p></td><td>大二</td><td>16人</td></tr>
+      <tr><td>哈尔滨工业大学</td><td><p><a href="{second}">接收专业相关材料</a></p></td><td>大二</td><td>40人</td></tr>
+      <tr><td>南京大学</td><td colspan="2"><p><a href="{merged}">接收专业相关材料</a></p></td><td>40人</td></tr>
+      <tr><td>浙江大学</td><td><p><a href="{repeated}">接收专业相关材料</a></p></td><td>大二</td><td>40人</td></tr>
+      <tr><td>西安交通大学</td><td><p><a href="{repeated}">接收专业相关材料</a></p></td><td>大二</td><td>40人</td></tr>
+    </table>"""
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", table + "</article>"), "text/html", "news"
+    ).article
+    payloads = {
+        first: b"%DOC-school-first",
+        second: b"%DOC-school-second",
+        merged: b"%DOC-school-merged",
+        repeated: b"%DOC-school-repeated",
+    }
+    paths = {}
+    for url, payload in payloads.items():
+        digest = hashlib.sha256(payload).hexdigest()
+        path = tmp_path / f"{digest}.doc"
+        path.write_bytes(payload)
+        paths[url] = (path, "application/msword")
+
+    files = {
+        obj.source_url: obj
+        for obj in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if obj.kind == "asset"
+    }
+
+    assert files[first].filename == "复旦大学 - 接收专业相关材料.doc"
+    assert files[second].filename == "哈尔滨工业大学 - 接收专业相关材料.doc"
+    assert files[merged].filename == paths[merged][0].name
+    assert files[repeated].filename == paths[repeated][0].name
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        '<table><tr><th>学年</th><th>修订方案</th></tr><tr><td>05</td><td><a href="/uploads/3001.pdf">修订方案.pdf</a></td></tr><tr><td>06</td><td><a href="/uploads/3002.pdf">修订方案.pdf</a></td></tr></table>',
+        '<table><tr><th>版本</th><th>修订方案</th></tr><tr><td>05</td><td><a href="/uploads/3001.pdf">修订方案.pdf</a></td></tr><tr><td>05</td><td><a href="/uploads/3002.pdf">修订方案.pdf</a></td></tr></table>',
+        '<table><tr><th>版本</th><th>修订方案</th></tr><tr><td>05</td><td rowspan="9"><a href="/uploads/3001.pdf">修订方案.pdf</a></td></tr><tr><td>06</td></tr></table>',
+        '<table><tr><th>版本</th><th>修订方案</th><th>其他</th><th>附加</th></tr><tr><td>05</td><td>x</td><td rowspan="2">占位</td><td>x</td></tr><tr><td>06</td><td colspan="2"><a href="/uploads/3001.pdf">修订方案.pdf</a></td><td>x</td></tr><tr><td>08</td><td><a href="/uploads/3002.pdf">修订方案.pdf</a></td><td>x</td><td>x</td></tr></table>',
+        '<table><tr><th>版本</th><th>修订方案</th></tr><tr><td>05</td><td colspan="999999999"><a href="/uploads/3001.pdf">修订方案.pdf</a></td></tr><tr><td>06</td><td><a href="/uploads/3002.pdf">修订方案.pdf</a></td></tr></table>',
+        '<table><tr><th>版本</th><th>修订方案</th></tr><tr><td>05</td><td rowspan="2"><a href="/uploads/3001.pdf">修订方案.pdf</a></td></tr><tr><td>06</td></tr><tr><td>08</td><td><a href="/uploads/3002.pdf">修订方案.pdf</a></td></tr></table>',
+    ],
+)
+def test_version_table_skips_wrong_headers_duplicate_versions_and_bad_spans(tmp_path, table):
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", table + "</article>"), "text/html", "news"
+    ).article
+    urls = [ROOT + "uploads/3001.pdf", ROOT + "uploads/3002.pdf"]
+    paths = {}
+    for index, url in enumerate(urls):
+        payload = f"%PDF-version-invalid-{index}".encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        path = tmp_path / f"{digest}.pdf"
+        path.write_bytes(payload)
+        paths[url] = (path, "application/pdf")
+
+    files = [
+        obj
+        for obj in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if obj.kind == "asset"
+    ]
+
+    assert all(obj.filename == obj.local_path.rsplit("/", 1)[-1] for obj in files)
+
+
+def test_duplicate_vsb_names_keep_existing_behavior(tmp_path):
+    first = ROOT + "__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_1.pdf?e=.pdf"
+    second = ROOT + "__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_2.pdf?e=.pdf"
+    html = f"""<form name="_newscontent_fromname"><div id="vsb_content" class="yyy">
+      <div class="v_news_content"><p>报名材料请见文末附件，请参加的同学提前准备所需材料。</p>
+      <p>提交申请前请仔细阅读报名流程，及时与负责老师联系确认。</p></div>
+      <a class="appendix" href="{first}">报名表.pdf</a>
+      <a class="appendix" href="{second}">报名表.pdf</a>
+    </div></form>"""
+    article = extract_page(URL, html, source_id="news").article
+    paths = {}
+    for index, url in enumerate((first, second)):
+        payload = f"%PDF-vsb-{index}".encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        path = tmp_path / f"{digest}.pdf"
+        path.write_bytes(payload)
+        paths[url] = (path, "application/pdf")
+
+    files = {
+        obj.source_url: obj
+        for obj in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if obj.kind == "asset"
+    }
+
+    assert files[first].filename == "报名表.pdf"
+    assert files[second].filename == "报名表.pdf"
+
+
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "请下载",
+        "请填写",
+        "请查看",
+        "点击",
+        "详见",
+        "本文",
+        "以下为",
+        "院系荐购电子资源请使用校电子签章平台",
+        "参会者需要自备笔记本电脑并充好电，并需要提前熟悉SciFinder的基础功能",
+        "提交申请：下载",
+    ],
+)
+def test_context_titles_reject_instruction_text_when_dt_has_only_linked_version(
+    tmp_path, instruction
+):
+    url = ROOT + "files/guide.pdf"
+    html = _html(urls=[]).replace(
+        "</article>",
+        f'<dl><dt><a href="{ROOT}revisions/2013">2013版</a></dt>'
+        f'<dd><ul><li>{instruction} <a href="{url}">指南.pdf</a></li></ul></dd></dl></article>',
+    )
+    article = extract_page(URL, html, "text/html", "news").article
+    payload = b"%PDF-instruction"
+    digest = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / f"{digest}.pdf"
+    path.write_bytes(payload)
+
+    [document] = [
+        obj
+        for obj in spool_article_objects(
+            article, tmp_path, asset_paths={url: (path, "application/pdf")}
+        )
+        if obj.kind == "asset"
+    ]
+
+    assert document.filename == path.name
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '<ul><li>交流院校</li><li><a href="/files/guide.pdf">指南.pdf</a></li></ul>',
+        '<div><dt>课程培养方案</dt><dd><a href="/files/guide.pdf">指南.pdf</a></dd></div>',
+        '<dl><dt><a href="/files/title.pdf">课程培养方案</a></dt><dd><a href="/files/guide.pdf">指南.pdf</a></dd></dl>',
+        '<dl><dt>课程培养方案</dt><dd><a href="/files/guide.pdf">下载</a><a href="/files/other.pdf">下载</a></dd></dl>',
+        '<dl><dt>课程培养方案</dt><dd><a href="/files/guide.pdf">同名指南.pdf</a><a href="/files/other.pdf">同名指南.pdf</a></dd></dl>',
+    ],
+)
+def test_context_titles_skip_unowned_or_ambiguous_downloads(tmp_path, body):
+    article = extract_page(
+        URL, _html(urls=[]).replace("</article>", body + "</article>"), "text/html", "news"
+    ).article
+    paths = {}
+    for index, url in enumerate((ROOT + "files/guide.pdf", ROOT + "files/other.pdf")):
+        payload = f"%PDF-context-{index}".encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        path = tmp_path / f"{digest}.pdf"
+        path.write_bytes(payload)
+        paths[url] = (path, "application/pdf")
+
+    files = [
+        obj
+        for obj in spool_article_objects(article, tmp_path, asset_paths=paths)
+        if obj.kind == "asset"
+    ]
+
+    assert {obj.sha256: obj.filename for obj in files} == {
+        path[0].stem: path[0].name for path in paths.values()
+    }
+
+
 def test_vsb_appendix_names_apply_only_to_the_exact_archived_url(tmp_path):
     base = ROOT + "__local/0/CE/13/0123456789ABCDEF0123456789A_89ABCDEF_"
     named, unarchived, unrelated = (base + f"{i}.pdf?e=.pdf" for i in range(3))
