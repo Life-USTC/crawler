@@ -1387,6 +1387,106 @@ def _rectangular_table_rows(table: Tag) -> list[list[Tag]]:
     return rows
 
 
+def _anonymous_only_child(wrapper: Tag, name: str) -> Tag | None:
+    children = wrapper.find_all(recursive=False)
+    if (
+        wrapper.attrs
+        or len(children) != 1
+        or children[0].name != name
+        or any(
+            text.strip()
+            for text in wrapper.find_all(string=True, recursive=False)
+            if not isinstance(text, Comment)
+        )
+    ):
+        return None
+    return children[0]
+
+
+def _merged_definition_table_fits_gfm(table: Tag) -> bool:
+    """Check the grid that the reader can restore from the archived spans."""
+    if (
+        table.find(["th", "thead", "tfoot"])
+        or table.find("a", href=True)
+        or is_hidden(table)
+        or not table.get_text(strip=True)
+    ):
+        return False
+
+    rows: list[list[tuple[int, int]]] = []
+    for tr in table.find_all("tr"):
+        cells = []
+        for td in tr.find_all("td", recursive=False):
+            rowspan, colspan = (str(td.get(attr, "1")) for attr in ("rowspan", "colspan"))
+            if not all(re.fullmatch(r"[1-9][0-9]{0,2}", span) for span in (rowspan, colspan)):
+                return False
+            cells.append((int(rowspan), int(colspan)))
+        if not cells:
+            return False
+        rows.append(cells)
+    if len(rows) < 2:
+        return False
+
+    # markdownify sets the GFM width from the first row and pads each colspan.
+    # The reader restores spans only if the full grid agrees with that width.
+    width = sum(colspan for _, colspan in rows[0])
+    if not 2 <= width <= 128:
+        return False
+    occupied_until = [0] * width
+    for index, cells in enumerate(rows):
+        column = 0
+        for rowspan, colspan in cells:
+            while column < width and occupied_until[column] > index:
+                column += 1
+            end = column + colspan
+            if (
+                end > width
+                or index + rowspan > len(rows)
+                or any(occupied > index for occupied in occupied_until[column:end])
+            ):
+                return False
+            occupied_until[column:end] = [index + rowspan] * colspan
+            column = end
+        if any(occupied <= index for occupied in occupied_until):
+            return False
+    return True
+
+
+def _unwrap_definition_table_layouts(soup: BeautifulSoup) -> None:
+    """Keep standalone data tables out of markdownify's definition indentation."""
+    for layout in soup.find_all("dl"):
+        dd = _anonymous_only_child(layout, "dd")
+        if dd is None:
+            continue
+        table = _anonymous_only_child(dd, "table")
+        if (
+            table is None
+            or table.find(["table", "caption", "img", *_VERBATIM_TAGS])
+            or layout.find_parent(["a", "dt", "dd", "li", "table", "td", "th", *_VERBATIM_TAGS])
+            or any(
+                _anonymous_only_child(parent, "dl") is None for parent in layout.find_parents("dl")
+            )
+            or (
+                len(_rectangular_table_rows(table)) < 2
+                and not _merged_definition_table_fits_gfm(table)
+            )
+        ):
+            continue
+        first_row = table.find("tr", recursive=False)
+        if first_row is not None and first_row.find_previous_sibling("colgroup") is not None:
+            # HTML allows an implicit tbody after colgroup. markdownify only
+            # adds a GFM header when the row is first among its siblings.
+            following = first_row.find_next_siblings()
+            tbody = soup.new_tag("tbody")
+            first_row.insert_before(tbody)
+            for row in [first_row, *following]:
+                if row.name != "tr":
+                    break
+                tbody.append(row)
+        dd.name = "div"
+        layout.unwrap()
+
+
 def _has_safe_isolated_table_context(cell: Tag, tables: list[Tag]) -> bool:
     for table in tables:
         if table.find_parent(["a", *_VERBATIM_TAGS]):
@@ -1660,6 +1760,7 @@ def html_to_markdown(
             _prepare_image_tables(soup)
     _replace_embedded_media(soup, base_url)
     _repair_wrapped_article_tables(soup)
+    _unwrap_definition_table_layouts(soup)
     _join_adjacent_bold(soup)
     md = _ArticleConverter(
         heading_style="ATX", bullets="-", image_sources=image_sources or {}
