@@ -83,6 +83,7 @@ from .sync.outbox import IngestionOutbox
 
 _HTTP_LISTING_TWIN_NOTE = "incremental skip: verified HTTP/HTTPS listing twin -> "
 _HTTP_LISTING_TWIN_RECHECK_SECONDS = 7 * 24 * 60 * 60
+_OPEN_XML_MIME_PREFIX = "application/vnd.openxmlformats-officedocument."
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -92,15 +93,17 @@ def sha256_bytes(value: bytes) -> str:
 def _verified_legacy_office_mime(url: str, declared: str, body: bytes) -> str:
     # Probe independently of old Office labels, which may be wrong even when the ZIP is valid.
     mime = download_media_type(url, "application/octet-stream", body)
-    if not mime.startswith("application/vnd.openxmlformats-officedocument.") or (
+    if not mime.startswith(_OPEN_XML_MIME_PREFIX) or (
         download_media_type(url, declared, body) != mime
     ):
         return ""
     try:
         with ZipFile(BytesIO(body)) as package:
             members = package.infolist()
-            if sum(member.file_size for member in members) > MAX_OBJECT_SIZE or any(
-                member.compress_type not in {ZIP_STORED, ZIP_DEFLATED} for member in members
+            if (
+                len({member.filename for member in members}) != len(members)
+                or sum(member.file_size for member in members) > MAX_OBJECT_SIZE
+                or any(member.compress_type not in {ZIP_STORED, ZIP_DEFLATED} for member in members)
             ):
                 return ""
             return mime if package.testzip() is None else ""
@@ -1243,7 +1246,9 @@ class Store:
         score_reasons: list[str] | None = None,
         error: str = "",
         refresh_publications: bool = False,
+        backfill_fetched_at: str | None = None,
     ) -> Path | None:
+        """Archive bytes and only replace an older public error when backfilling."""
         digest = sha256_bytes(body) if body else ""
         local_path: Path | None = None
         error = error or ("empty response body" if not body else "")
@@ -1261,7 +1266,7 @@ class Store:
             local_path.parent.mkdir(parents=True, exist_ok=True)
             if not local_path.exists():
                 _atomic_write_bytes(local_path, body)
-        self._core.execute(
+        result = self._core.execute(
             """INSERT INTO assets(url,source_url,local_path,mime_type,sha256,size,status,error,fetched_at,
                page_kind,access_mode,value_score,score_reasons)
                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -1269,7 +1274,12 @@ class Store:
                local_path=excluded.local_path,mime_type=excluded.mime_type,sha256=excluded.sha256,
                size=excluded.size,status=excluded.status,error=excluded.error,fetched_at=excluded.fetched_at,
                page_kind=excluded.page_kind,access_mode=excluded.access_mode,value_score=excluded.value_score,
-               score_reasons=excluded.score_reasons""",
+               score_reasons=excluded.score_reasons
+               WHERE ? IS NULL OR (
+                   assets.status='error' AND assets.access_mode='public'
+                   AND excluded.status='ok' AND excluded.access_mode='public'
+                   AND julianday(assets.fetched_at)<=julianday(?)
+               )""",
             (
                 url,
                 source_url,
@@ -1279,21 +1289,23 @@ class Store:
                 len(body),
                 status,
                 error,
-                utc_now(),
+                backfill_fetched_at or utc_now(),
                 "document",
                 access_mode,
                 value_score,
                 json.dumps(score_reasons or [], ensure_ascii=False),
+                backfill_fetched_at,
+                backfill_fetched_at,
             ),
         )
-        if refresh_publications:
+        if refresh_publications and result.rowcount:
             # The document and the work it creates must survive a restart together.
             self._core.execute(
                 "UPDATE article_assets SET pending=? WHERE asset_url=?",
                 (int(status == "ok" and access_mode == "public"), url),
             )
         self._core.commit()
-        return local_path
+        return local_path if result.rowcount else None
 
     def _save_prepared_asset_file(
         self,
@@ -2826,12 +2838,15 @@ class Store:
         for row in self._core.execute(
             f"""SELECT p.url,p.final_url,p.discovered_from,p.raw_path,p.sha256,p.content_type,
                       p.access_mode,p.value_score,p.score_reasons,p.page_kind,p.blocked_by_robots,
-                      p.error,s.discovery_only
+                      p.error,p.fetched_at,s.discovery_only,a.url AS existing_asset
                FROM pages p
                LEFT JOIN assets a ON a.url=p.url
                LEFT JOIN sources s ON s.id=p.source_id
                WHERE p.status=200 AND p.raw_path IS NOT NULL AND p.raw_path != ''
-                 AND (a.url IS NULL OR p.page_kind='feed'){url_filter}""",
+                 AND (a.url IS NULL OR p.page_kind='feed' OR (
+                     a.status='error' AND a.access_mode='public'
+                     AND julianday(a.fetched_at)<=julianday(p.fetched_at)
+                 )){url_filter}""",
             params,
         ).fetchall():
             url = row["url"]
@@ -2842,7 +2857,7 @@ class Store:
             ):
                 continue
             is_feed = row["page_kind"] == "feed"
-            if is_feed and (
+            if (is_feed or row["existing_asset"]) and (
                 row["access_mode"] != "public"
                 or row["blocked_by_robots"]
                 or row["error"]
@@ -2859,6 +2874,19 @@ class Store:
             except OSError:
                 continue
             if row["sha256"] and sha256_bytes(body) != row["sha256"]:
+                continue
+            if (
+                row["existing_asset"]
+                and not is_feed
+                and (
+                    not body
+                    or document_download_error(url, body)
+                    or (
+                        content_type.startswith(_OPEN_XML_MIME_PREFIX)
+                        and not _verified_legacy_office_mime(url, content_type, body)
+                    )
+                )
+            ):
                 continue
             mime_type = row["content_type"] or "application/octet-stream"
             value_score = int(row["value_score"] or 0)
@@ -2933,6 +2961,7 @@ class Store:
                 access_mode=row["access_mode"] or "unknown",
                 value_score=value_score,
                 score_reasons=reasons if isinstance(reasons, list) else [],
+                backfill_fetched_at=row["fetched_at"] or "",
             )
             saved += int(saved_path is not None)
         return {"scanned": scanned, "saved": saved}

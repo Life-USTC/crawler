@@ -143,6 +143,7 @@ def _captured_office_feed(
     source_id="news",
     access_mode="public",
     blocked_by_robots=False,
+    page_kind="feed",
 ):
     return store.save_page(
         PageDocument(
@@ -159,7 +160,7 @@ def _captured_office_feed(
             images=[],
             raw_body=body,
             blocked_by_robots=blocked_by_robots,
-            page_kind="feed",
+            page_kind=page_kind,
             access_mode=access_mode,
             value_score=18,
             value_tier="audit_only",
@@ -172,11 +173,13 @@ def _captured_office_feed(
     )
 
 
-def _archived_word_package(text="<document/>"):
+def _archived_word_package(text="<document/>", content_types="<Types/>", duplicate=False):
     stream = BytesIO()
     with ZipFile(stream, "w") as package:
-        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr("[Content_Types].xml", content_types)
         package.writestr("word/document.xml", text)
+        if duplicate:
+            package.writestr("word/document.xml", "<other/>")
     return stream.getvalue()
 
 
@@ -257,9 +260,13 @@ def test_asset_backfill_leaves_unverified_office_feeds_and_genuine_xml_untouched
         ]
     )
     body = _archived_word_package()
+    with pytest.warns(UserWarning, match="Duplicate name"):
+        duplicate = _archived_word_package(duplicate=True)
     cases = [
         ("feed.docx", b"<rss />", {"content_type": "application/rss+xml"}),
         ("empty.docx", _archived_word_package(""), {}),
+        ("empty-types.docx", _archived_word_package(content_types=""), {}),
+        ("duplicate.docx", duplicate, {}),
         ("cut.docx", body[:-12], {}),
         ("bad-crc.docx", body.replace(b"<document/>", b"Xdocument/>", 1), {}),
         ("legacy.docx", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1old Word document", {}),
@@ -280,6 +287,54 @@ def test_asset_backfill_leaves_unverified_office_feeds_and_genuine_xml_untouched
     assert store.backfill_assets_from_pages() == {"scanned": 0, "saved": 0}
     assert core.execute("SELECT * FROM pages ORDER BY url").fetchall() == before
     assert not core.execute("SELECT * FROM assets").fetchall()
+
+
+def test_asset_backfill_recovers_only_older_public_errors_by_requested_url(make_store):
+    store = make_store()
+    core = store_core(store)
+    body = _archived_word_package()
+    origin = ROOT + "资料/%E6%8C%87%E5%8D%97.docx?next=%2F报名"
+    target = ROOT + "forms/报名须知.docx?version=2"
+    cases = {
+        origin: ("2026-12-19T06:05:56+00:00", "public", target, body),
+        ROOT + "newer.docx": ("2026-12-19T06:05:57+00:00", "public", None, body),
+        ROOT + "restricted.docx": ("2026-12-19T06:00:00+00:00", "auth_required", None, body),
+        ROOT + "foreign.docx": (
+            "2026-12-19T06:00:00+00:00",
+            "public",
+            "https://other.example.test/form.docx",
+            body,
+        ),
+        ROOT + "empty.docx": ("2026-12-19T06:00:00+00:00", "public", None, b""),
+    }
+    for url, (captured_at, access, redirect, payload) in cases.items():
+        _captured_office_feed(store, url, payload, final_url=redirect, page_kind="document")
+        store.save_asset(
+            url=url,
+            source_url=URL,
+            body=b"",
+            mime_type="application/msword",
+            access_mode=access,
+            error="older failure",
+        )
+        core.execute("UPDATE assets SET fetched_at=? WHERE url=?", (captured_at, url))
+    core.commit()
+
+    def assets():
+        return {row["url"]: row for row in core.execute("SELECT * FROM assets").fetchall()}
+
+    before = assets()
+    assert store.backfill_assets_from_pages(urls=set(cases)) == {"scanned": 1, "saved": 1}
+    after = assets()
+    recovered = after.pop(origin)
+    before.pop(origin)
+    assert after == before
+    assert recovered["status"] == "ok"
+    assert recovered["fetched_at"] == "2026-12-19T14:05:56+08:00"
+    assert recovered["sha256"] == hashlib.sha256(body).hexdigest()
+    assert Path(recovered["local_path"]).read_bytes() == body
+    assert target not in after
+    assert store.backfill_assets_from_pages(urls=set(cases)) == {"scanned": 0, "saved": 0}
 
 
 def test_linked_shared_upload_is_downloaded_and_published_without_claiming_host_pages(
