@@ -11,6 +11,7 @@ from unicodedata import category
 from urllib.parse import quote, unquote, urlsplit
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from markdown_it import MarkdownIt
 from markdownify import MarkdownConverter
 
 from .adapters.base import is_hidden
@@ -124,6 +125,7 @@ _VSB_PDF_ONLY = re.compile(
 IMAGE_PROXY_PREFIX = "/api/publications/images/"
 _LOCAL_IMAGE = re.compile(rf"^{IMAGE_PROXY_PREFIX}[0-9a-f]{{64}}$")
 _IMAGE_ALT_CONVERTER = MarkdownConverter(escape_misc=True)
+_MARKDOWN_PARSER = MarkdownIt("commonmark")
 
 
 def image_source_hash(url: str) -> str:
@@ -139,9 +141,41 @@ def local_image_url(url: str) -> str:
 
 
 class _ArticleConverter(MarkdownConverter):
-    def __init__(self, **options):
+    def __init__(self, *, table_paragraphs: set[int], **options):
         super().__init__(**options)
         self._footnote_cells: dict[int, bool] = {}
+        self._table_paragraphs = table_paragraphs
+        self._cell_paragraphs: dict[int, list[str]] = {}
+
+    def convert_p(self, el, text, parent_tags):
+        paragraph = super().convert_p(el, text, parent_tags)
+        if id(el) in self._table_paragraphs:
+            self._cell_paragraphs.setdefault(id(el.parent), []).append(paragraph)
+        return paragraph
+
+    def convert_td(self, el, text, parent_tags):
+        paragraphs = self._cell_paragraphs.pop(id(el), [])
+        # GFM can parse even single tildes as paired strikethrough, which the
+        # CommonMark parser below cannot use to validate a break.
+        if len(paragraphs) > 1 and "".join(paragraphs) == text and text.count("~") < 2:
+            # Keep the spaces that separate Markdown delimiters. GFM needs one
+            # physical line, so the reader decodes the breaks after parsing it.
+            separated = "&#10;".join(paragraphs)
+            inline = _MARKDOWN_PARSER.parseInline(separated.strip().replace("\n", " "))[0].children
+            # The reader repairs some unparsed bold markers using exact source
+            # offsets. A decoded reference in the same text invalidates that
+            # comparison. Breaks inside emphasis or links are also ambiguous.
+            has_bold_delimiters = "**" in text
+            plain_breaks = sum(
+                token.content.count("\n")
+                for token in inline or ()
+                if token.type == "text"
+                and token.level == 0
+                and not (has_bold_delimiters and "**" in token.content)
+            )
+            if plain_breaks == len(paragraphs) - 1:
+                text = separated
+        return super().convert_td(el, text, parent_tags)
 
     def convert_a(self, el, text, parent_tags):
         if (
@@ -1495,6 +1529,76 @@ def _rectangular_table_rows(table: Tag) -> list[list[Tag]]:
     return rows
 
 
+_TABLE_PARAGRAPH_TAGS = {
+    "a",
+    "b",
+    "del",
+    "em",
+    "font",
+    "i",
+    "img",
+    "p",
+    "s",
+    "small",
+    "span",
+    "strong",
+    "sub",
+    "sup",
+    "u",
+}
+_TABLE_PARAGRAPH_SYNTAX = re.compile(
+    r"[|`$]|</?[a-z]|<!|&(?:newline|#(?:0*(?:10|13)|x0*[ad]));", re.IGNORECASE
+)
+
+
+def _table_paragraphs(soup: BeautifulSoup) -> set[int]:
+    """Select the paragraphs in simple prose cells."""
+    selected = set()
+    for table in soup.find_all("table"):
+        if (
+            table.find(["table", "caption"])
+            or table.find_parent(_BOLD_TAGS | _VERBATIM_TAGS | {"a", "dd", "dt", "li", "table"})
+            or is_hidden(table)
+        ):
+            continue
+        rows = _rectangular_table_rows(table)
+        if len(rows) < 2 or _TABLE_PARAGRAPH_SYNTAX.search(table.get_text()):
+            continue
+        for row in rows:
+            if is_hidden(row[0].parent):
+                continue
+            for cell in row:
+                if (
+                    cell.name != "td"
+                    or cell.find_parent("thead")
+                    or is_hidden(cell)
+                    or _BOLD_LAYOUT_STYLE.search(cell.get("style", ""))
+                ):
+                    continue
+                paragraphs = cell.find_all(recursive=False)
+                if len(paragraphs) < 2 or any(
+                    paragraph.name != "p" or not paragraph.get_text(strip=True)
+                    for paragraph in paragraphs
+                ):
+                    continue
+                if any(
+                    text.strip()
+                    for text in cell.find_all(string=True, recursive=False)
+                    if not isinstance(text, Comment)
+                ):
+                    continue
+                if cell.select_one("[data-latex], .katex, .MathJax") or any(
+                    node.name not in _TABLE_PARAGRAPH_TAGS
+                    or (node.name == "p" and node.parent is not cell)
+                    or is_hidden(node)
+                    or _BOLD_LAYOUT_STYLE.search(node.get("style", ""))
+                    for node in cell.find_all(True)
+                ):
+                    continue
+                selected.update(id(paragraph) for paragraph in paragraphs)
+    return selected
+
+
 def _anonymous_only_child(wrapper: Tag, name: str) -> Tag | None:
     children = wrapper.find_all(recursive=False)
     if (
@@ -1902,7 +2006,10 @@ def html_to_markdown(
     _join_adjacent_bold(soup)
     _join_editor_bold_spans(soup)
     md = _ArticleConverter(
-        heading_style="ATX", bullets="-", image_sources=image_sources or {}
+        heading_style="ATX",
+        bullets="-",
+        image_sources=image_sources or {},
+        table_paragraphs=_table_paragraphs(soup),
     ).convert_soup(soup)
     md = re.sub(r"[ \t]+\n", "\n", md)
     return re.sub(r"\n{3,}", "\n\n", md).strip()

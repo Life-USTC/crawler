@@ -1088,6 +1088,125 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertIn("example 示例", md)
         self.assertNotIn("/api/publications/images/", md)
 
+    def test_table_paragraphs_use_inline_breaks_and_keep_cell_formatting(self) -> None:
+        md = html_to_markdown(
+            "<p>前言</p><p>补充</p>"
+            "<table><thead><tr><th>项目</th><th>说明</th><th>状态</th></tr></thead>"
+            "<tbody><tr><td>课程</td><td><p>至少 &lt; 3 &amp; <strong>继续</strong></p>\n"
+            "<!-- editor whitespace --><p><em>另见</em> "
+            '<a href="https://example.invalid/program">指南</a>。</p>'
+            "<p>第三段 [P]</p></td><td>开放</td></tr></tbody></table>"
+        )
+        self.assertTrue(md.startswith("前言\n\n补充\n\n"))
+        self.assertEqual(md.count("&#10;"), 2)
+        self.assertIn(
+            "| 课程 | 至少 < 3 & **继续** &#10; *另见* "
+            "[指南](https://example.invalid/program)。 &#10; 第三段 [P] | 开放 |",
+            md.splitlines(),
+        )
+        body = BeautifulSoup(MarkdownIt().enable("table").render(md), "html.parser")
+        self.assertEqual([len(row.find_all(["th", "td"])) for row in body.select("tr")], [3, 3])
+        self.assertEqual(
+            [node.get_text() for node in body.select("td strong, td em")], ["继续", "另见"]
+        )
+        self.assertEqual(body.select_one("td a")["href"], "https://example.invalid/program")
+
+    def test_table_paragraphs_keep_existing_emphasis_delimiters(self) -> None:
+        md = html_to_markdown(
+            "<table><tr><th>项目</th><th>说明</th></tr><tr><td>课程</td>"
+            "<td><p><strong>开班</strong></p><p><strong>（周二）</strong></p></td></tr></table>"
+        )
+        self.assertEqual(md.splitlines()[-1], "| 课程 | **开班** &#10; **（周二）** |")
+
+        literal = html_to_markdown(
+            "<table><tr><th>项目</th><th>说明</th></tr><tr><td>课程</td>"
+            "<td><p>字面星号 **</p><p>末段</p></td></tr></table>"
+        )
+        self.assertEqual(literal.splitlines()[-1], r"| 课程 | 字面星号 \*\* &#10; 末段 |")
+
+    def test_table_paragraphs_leave_imported_bold_and_cross_paragraph_formatting(self) -> None:
+        table = (
+            "<table><tr><th>项目</th><th>说明</th><th>其他</th></tr>"
+            "<tr><td>课程</td><td>{}</td><td><p>安全前段</p><p>安全末段</p></td></tr></table>"
+        )
+        for html, text in (
+            (
+                "<p>第一段</p><p><strong>报名须知：</strong>请看原文</p>",
+                "第一段  **报名须知：**请看原文",
+            ),
+            (
+                "<p>前<strong>（甲</strong>后</p><p>前<strong>（甲</strong>后</p>",
+                "前**（甲**后  前**（甲**后",
+            ),
+            (
+                "<p>更新 ~旧版</p><p>末段~ 归档</p>",
+                "更新 ~旧版  末段~ 归档",
+            ),
+        ):
+            with self.subTest(html=html):
+                md = html_to_markdown(table.format(html))
+                self.assertEqual(
+                    md.splitlines()[-1], f"| 课程 | {text} | 安全前段 &#10; 安全末段 |"
+                )
+
+    def test_table_paragraphs_leave_ambiguous_cells_alone(self) -> None:
+        table = "<table><tr><td>项目</td><td>说明</td></tr><tr><td>课程</td>{}</tr></table>"
+        for cell in (
+            "<td><p>第一段</p><p>&nbsp;</p><p>末段</p></td>",
+            "<td><p>第一段</p><p><br></p><p>末段</p></td>",
+            "<td><p>第一段<br>续行</p><p>末段</p></td>",
+            "<td><p>第一段</p>前置字<p>末段</p></td>",
+            "<td><p>第一段</p><div>混合块</div><p>末段</p></td>",
+            "<td><p>第一段</p><ul><li>列表</li></ul><p>末段</p></td>",
+            "<td><p>第一段</p><p><code>保留代码</code>末段</p></td>",
+            "<td><p>第一段</p><p><span class='katex'>公式</span>末段</p></td>",
+            "<td><p>第一段</p><p style='display:inline'>末段</p></td>",
+            "<td><p>第一段</p><p hidden>末段</p></td>",
+            "<td><p>第一段<p>嵌套段</p></p><p>末段</p></td>",
+            "<td><p>第一段 | 字面竖线</p><p>末段</p></td>",
+            "<td><p>第一段 &lt;br&gt; 字面标记</p><p>末段</p></td>",
+            "<td><p>第一段</p><p>末段</p></td><td>多一列</td>",
+            "<td colspan='2'><p>第一段</p><p>末段</p></td>",
+            "<td rowspan='2'><p>第一段</p><p>末段</p></td>",
+            "<th><p>第一段</p><p>末段</p></th>",
+        ):
+            with self.subTest(cell=cell):
+                md = html_to_markdown(table.format(cell))
+                self.assertNotIn("&#10;", md)
+                self.assertIn("第一段", md)
+                self.assertIn("末段", md)
+        for entity in ("&#10;", "&#xA;", "&NewLine;"):
+            with self.subTest(entity=entity):
+                literal = entity.replace("&", "&amp;")
+                md = html_to_markdown(
+                    table.format(f"<td><p>字面 {literal} 内容</p><p>末段</p></td>")
+                )
+                self.assertEqual(md.splitlines()[-1], f"| 课程 | 字面 {entity} 内容  末段 |")
+
+        nested = table.format("<td><p>第一段</p><p>末段</p></td>")
+        for wrapper in (
+            "<table><tr><td>{}</td><td>邻格</td></tr></table>",
+            "<ul><li>标题{}</li></ul>",
+            "<pre>{}</pre>",
+        ):
+            with self.subTest(wrapper=wrapper):
+                self.assertNotIn("&#10;", html_to_markdown(wrapper.format(nested)))
+
+    def test_table_paragraph_breaks_keep_registered_images_in_place(self) -> None:
+        url = "https://example.ustc.edu.cn/hall.jpg"
+        md = html_to_markdown(
+            "<table><tr><td>项目</td><td>说明</td></tr><tr><td>课程</td>"
+            '<td><p><img src="/hall.jpg" alt="场馆|示意">第一段</p>'
+            '<p><img src="file:///local/placeholder.png">末段</p></td></tr></table>',
+            base_url=url,
+            image_sources={image_source_hash(url): url},
+            strict_image_sources=True,
+        )
+        self.assertEqual(
+            md.splitlines()[-1],
+            rf"| 课程 | ![场馆\|示意]({local_image_url(url)})第一段 &#10; 末段 |",
+        )
+
     def test_table_superscript_footnotes_keep_the_source_symbols(self) -> None:
         md = html_to_markdown(
             "<table><tr><th>备注</th><th>引用</th></tr><tr>"
