@@ -199,6 +199,13 @@ class _ArticleConverter(MarkdownConverter):
         text = super().escape(text, parent_tags)
         if "_noformat" not in parent_tags:
             text = text.replace("!", r"\!")
+            if (
+                "a" in parent_tags
+                and parent_tags & {"td", "th"}
+                and not parent_tags & _VERBATIM_TAGS
+            ):
+                # An unescaped pipe in a link label opens a new GFM cell.
+                text = re.sub(r"(?<!\\)((?:\\\\)*)\|", r"\1\\|", text)
         return text
 
     def convert_sup(self, el, text, parent_tags):
@@ -1615,6 +1622,66 @@ def _anonymous_only_child(wrapper: Tag, name: str) -> Tag | None:
     return children[0]
 
 
+def _photo_caption_row(photo: Tag, caption: Tag) -> bool:
+    images = photo.find_all("img", limit=2)
+    return (
+        len(images) == 1
+        and bool(images[0].get("src"))
+        and not photo.get_text(strip=True)
+        and caption.find("img") is None
+        and any(
+            anchor.get("href") and anchor.get_text(strip=True) for anchor in caption.find_all("a")
+        )
+    )
+
+
+def _remove_photo_table_spacers(soup: BeautifulSoup) -> None:
+    """Drop the two blank editor rows repeated between photo and caption rows."""
+    for table in soup.find_all("table"):
+        if table.find_parent({"table", "form", "a", *_VERBATIM_TAGS}) or table.find(
+            {"table", "caption", "thead", "tfoot", "form", "input", "select", "button", "textarea"}
+        ):
+            continue
+        rows = table.find_all(recursive=False)
+        if rows and rows[0].name == "colgroup":
+            columns = rows[0].find_all(recursive=False)
+            if (
+                "span" in rows[0].attrs
+                or len(columns) != 2
+                or any(col.name != "col" or "span" in col.attrs for col in columns)
+            ):
+                continue
+            rows = rows[1:]
+        if len(rows) == 1 and rows[0].name == "tbody":
+            rows = rows[0].find_all(recursive=False)
+        if len(rows) < 7 or len(rows) % 3 != 1 or any(row.name != "tr" for row in rows):
+            continue
+        cells = [row.find_all(recursive=False) for row in rows]
+        if any(
+            len(row) != 2
+            or any(cell.name != "td" or {"rowspan", "colspan"} & cell.attrs.keys() for cell in row)
+            for row in cells
+        ):
+            continue
+        if not all(_photo_caption_row(*row) for row in cells[::3]):
+            continue
+        spacers = []
+        for index, (row, pair) in enumerate(zip(rows, cells, strict=True)):
+            if index % 3 == 0:
+                continue
+            breaks = [_anonymous_only_child(cell, "br") for cell in pair]
+            if (
+                row.attrs
+                or any(text.strip() for text in row.find_all(string=True, recursive=False))
+                or any(br is None or br.attrs for br in breaks)
+            ):
+                break
+            spacers.append(row)
+        else:
+            for row in spacers:
+                row.decompose()
+
+
 def _merged_definition_table_fits_gfm(table: Tag) -> bool:
     """Check the grid that the reader can restore from the archived spans."""
     if (
@@ -2079,6 +2146,7 @@ def html_to_markdown(
     _replace_embedded_media(soup, base_url)
     _repair_wrapped_article_tables(soup)
     _unwrap_definition_table_layouts(soup)
+    _remove_photo_table_spacers(soup)
     _join_adjacent_bold(soup)
     _join_editor_bold_spans(soup)
     _join_repeated_table_italics(soup)
