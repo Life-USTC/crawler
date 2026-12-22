@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql import FromClause
 
 from ..canonicalize import normalize_url
+from ..routing import is_smile_word_form
 from .models import ArticleAsset, Asset
 
 
@@ -37,7 +38,9 @@ def _linked_assets(session: Session, links: FromClause) -> Iterator[tuple[str, P
         # Only canonical campus upgrades are aliases. Preserve the exact path,
         # query and port, and always use the article's link on the wire.
         if stored_url != url and (
-            not url.startswith("https://") or normalize_url(stored_url) != url
+            is_smile_word_form(url)
+            or not url.startswith("https://")
+            or normalize_url(stored_url) != url
         ):
             continue
         yield owner, PublicAsset(url, path, mime, size)

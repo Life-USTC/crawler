@@ -16,6 +16,7 @@ from .adapters.base import is_hidden
 from .canonicalize import document_asset_url, normalize_url, office_viewer_document_url, same_origin
 from .markdown import embedded_media, html_to_markdown, image_source_hash, image_source_urls
 from .models import ArticleDocument, ImageRef, PageDocument
+from .routing import SMILE_SOURCE_ID, is_smile_word_form
 
 logger = logging.getLogger(__name__)
 
@@ -1664,14 +1665,41 @@ def _visual_sitebuilder_player_urls(
     return urls, images
 
 
+def smile_word_form_urls(body_html: str, source_page_url: str) -> set[str]:
+    """Get literal Word form links from the visible counseling-center article body."""
+
+    if urlsplit(source_page_url).hostname != "smile.ustc.edu.cn":
+        return set()
+    root = _parse_html(body_html)
+    return {
+        normalize_url(str(anchor["href"]))
+        for anchor in root.find_all("a", href=True)
+        if is_smile_word_form(str(anchor["href"]), allow_http=True)
+        and not anchor.find_parent(("nav", "aside", "header", "footer", "form", "template"))
+        and not is_hidden(anchor)
+        and not any(is_hidden(parent) for parent in anchor.parents)
+    }
+
+
 def article_document_urls(
-    article: ArticleDocument, candidates: set[str], *, page_html: str = ""
+    article: ArticleDocument,
+    candidates: set[str],
+    *,
+    page_html: str = "",
+    allow_smile_word_forms: bool = False,
 ) -> set[str]:
     """Keep links in the extracted article, excluding page-wide menus and sidebars."""
     if not candidates:
         return set()
     base = article.source_page_url or article.url
     root = _parse_html(article.body_html)
+    word_forms = {url for url in candidates if is_smile_word_form(url)}
+    explicit_forms = (
+        smile_word_form_urls(article.body_html, base)
+        if word_forms and allow_smile_word_forms and article.source_id == SMILE_SOURCE_ID
+        else set()
+    )
+    candidates = candidates - word_forms
     urls = set()
     for node in root.find_all(True):
         for key in ("href", "pdfsrc", "swsrc", "vurl", "sudy-wp-src", "src"):
@@ -1704,7 +1732,9 @@ def article_document_urls(
             urls.add(normalize_url(value, base))
             if node.name == "a" and (target := office_viewer_document_url(value)):
                 urls.add(target)
-    return {url for url in candidates if url in urls or f"]({url})" in article.body_markdown}
+    return (word_forms & explicit_forms) | {
+        url for url in candidates if url in urls or f"]({url})" in article.body_markdown
+    }
 
 
 def extract_page(

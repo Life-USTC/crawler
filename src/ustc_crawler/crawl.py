@@ -23,6 +23,7 @@ from .canonicalize import (
     document_download_error,
     document_download_file_error,
     download_media_type,
+    download_media_type_file,
     host_matches,
     is_video_asset,
     is_xml_media_type,
@@ -44,7 +45,12 @@ from .extract import (
 )
 from .http import Fetcher
 from .models import PageDocument, SourceConfig
-from .routing import is_shared_campus_upload_document, source_id_for_url
+from .routing import (
+    SMILE_SOURCE_ID,
+    is_shared_campus_upload_document,
+    is_smile_word_form,
+    source_id_for_url,
+)
 from .scoring import (
     MAX_URL_PRIORITY,
     MIN_ARTICLE_LINK_SIGNAL,
@@ -496,11 +502,16 @@ class AsyncCrawler:
     ) -> SourceConfig | None:
         """Resolve a linked shared upload under the article's source only."""
 
-        shared_request = bool(requested_url and is_shared_campus_upload_document(requested_url))
-        shared_target = is_shared_campus_upload_document(url)
+        shared_request = is_shared_campus_upload_document(requested_url) or is_smile_word_form(
+            requested_url
+        )
+        smile_form = is_smile_word_form(url)
+        shared_target = smile_form or is_shared_campus_upload_document(url)
         if shared_request and (not shared_target or requested_url != url):
             return None
         if shared_target:
+            if smile_form and preferred_source_id != SMILE_SOURCE_ID:
+                return None
             linked_url = requested_url or url
             if linked_url != url or not self.store.linked_public_document(
                 linked_url, preferred_source_id
@@ -898,6 +909,12 @@ class AsyncCrawler:
 
     async def _process(self, url: str, source_id: str, depth: int, parent: str) -> None:
         source = self.sources[source_id]
+        smile_form = is_smile_word_form(url)
+        if smile_form and self._source_for_document_url(url, source_id) is None:
+            self.store.mark_filtered(
+                url, "Smile Word form is not linked from a public Smile article"
+            )
+            return
         refresh = self._zhc_refresh_item(url, source, depth, parent)
         refresh_day = refresh.day if refresh else None
         queued = self._queued_zhc_refreshes.pop(url, None)
@@ -918,9 +935,11 @@ class AsyncCrawler:
             self.processed += 1
             self.source_counts[source_id] = self.source_counts.get(source_id, 0) + 1
         self.store.mark_processing(url)
-        response = await self.fetcher.fetch(
-            url, max_bytes=MAX_OBJECT_SIZE if document_asset_url(url) else None
-        )
+        max_bytes = MAX_OBJECT_SIZE if document_asset_url(url) else None
+        if smile_form:
+            response = await self.fetcher.fetch(url, max_bytes=max_bytes, anonymous_direct=True)
+        else:
+            response = await self.fetcher.fetch(url, max_bytes=max_bytes)
         try:
             if response.error == LARGE_VIDEO_SOURCE_ONLY:
                 self.store.mark_filtered(url, LARGE_VIDEO_SOURCE_ONLY, processing=True)
@@ -944,6 +963,13 @@ class AsyncCrawler:
                     return
             invalid_document = ""
             if (
+                smile_form
+                and 0 < response.status < 400
+                and response.status != 200
+                and not response.error
+            ):
+                response.error = "Smile Word form did not return a complete response"
+            if (
                 not response.error
                 and response.status == 200
                 and (document_asset_url(url) or document_asset_url(response.final_url))
@@ -951,9 +977,10 @@ class AsyncCrawler:
                 response_source = self._source_for_document_url(
                     response.final_url, source.id, requested_url=url
                 )
+                shared_upload = smile_form or is_shared_campus_upload_document(url)
                 linked_document = (
                     self.store.linked_public_document(url, source.id)
-                    if is_shared_campus_upload_document(url)
+                    if shared_upload
                     else self.store.linked_document(url)
                 )
                 requested_archive = archive_suffix(url)
@@ -962,9 +989,7 @@ class AsyncCrawler:
                     source.discovery_only or not linked_document or response_source != source
                 ):
                     invalid_document = "archive download outside the article's configured source"
-                elif is_shared_campus_upload_document(url) and (
-                    not linked_document or response_source != source
-                ):
+                elif shared_upload and (not linked_document or response_source != source):
                     invalid_document = "shared campus upload is not linked from this source article"
                 elif requested_archive and redirected_archive not in ("", requested_archive):
                     invalid_document = "archive format changed on redirect"
@@ -979,6 +1004,18 @@ class AsyncCrawler:
                         response.content_type = download_media_type(
                             target, response.content_type, body_sample
                         )
+                if smile_form and not invalid_document:
+                    # Inspect the package independently of the server's Content-Type.
+                    probe_mime = "application/octet-stream"
+                    mime = (
+                        download_media_type_file(url, probe_mime, response.body_path, body_sample)
+                        if response.body_path
+                        else download_media_type(url, probe_mime, response.body)
+                    )
+                    if mime == probe_mime:
+                        invalid_document = "Smile Word form did not return a DOCX package"
+                    else:
+                        response.content_type = mime
                 if invalid_document:
                     response.error = invalid_document
             if response.error or response.status >= 400 or response.status == 0:
@@ -1278,7 +1315,16 @@ class AsyncCrawler:
                 # Persist the source HTML/Markdown snapshot and enqueue it. Image
                 # bytes are fetched lazily by the publication server or by the
                 # explicit archival ``download-images`` command.
-                documents = article_document_urls(article, documents, page_html=html)
+                documents = article_document_urls(
+                    article,
+                    documents,
+                    page_html=html,
+                    allow_smile_word_forms=(
+                        response.status == 200
+                        and result.access_mode == "public"
+                        and not response.blocked_by_robots
+                    ),
+                )
                 documents = _strict_shared_upload_candidates(article.body_html, documents)
                 self.store.save_article_and_enqueue_for_sync(
                     article,
@@ -1307,7 +1353,9 @@ class AsyncCrawler:
                             else documents
                         )
                     else:
-                        fresh_attachment_links = {u for u in documents if archive_suffix(u)}
+                        fresh_attachment_links = {
+                            u for u in documents if archive_suffix(u) or is_smile_word_form(u)
+                        }
             should_follow = (
                 depth == 0
                 or result.value_score >= self.options.min_value_score

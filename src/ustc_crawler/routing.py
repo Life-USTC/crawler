@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from urllib.parse import unquote, urlsplit
 
@@ -7,6 +8,18 @@ from .canonicalize import DOCUMENT_RE, asset_path_for_suffix
 
 _SHARED_UPLOAD_HOST = "wp.ustc.edu.cn"
 _SHARED_UPLOAD_PREFIX = "/_upload/article/files/"
+SMILE_SOURCE_ID = "supplemental-smile"
+_SMILE_WORD_FORM = re.compile(
+    r"https?://xgyth\.ustc\.edu\.cn/usp/home/uploadfile/[0-9]{18}/[0-9]{18}\.docx"
+)
+
+
+def is_smile_word_form(url: str, *, allow_http: bool = False) -> bool:
+    """Recognize the student-affairs Word upload path used by Smile articles."""
+
+    return (allow_http or url.startswith("https://")) and _SMILE_WORD_FORM.fullmatch(
+        url
+    ) is not None
 
 
 def source_id_for_url(

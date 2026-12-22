@@ -21,12 +21,14 @@ from ustc_crawler.canonicalize import (
     document_download_error,
     document_download_file_error,
     download_media_type_file,
+    normalize_url,
 )
 from ustc_crawler.crawl import AsyncCrawler, CrawlOptions, _is_xml, run_crawl
 from ustc_crawler.db.models import Article, SyncOutbox
 from ustc_crawler.extract import article_document_urls, extract_page
 from ustc_crawler.http import Fetcher
 from ustc_crawler.models import FetchResponse, ImageRef, PageDocument
+from ustc_crawler.routing import SMILE_SOURCE_ID, is_smile_word_form
 from ustc_crawler.store import Store, article_bundle_path
 from ustc_crawler.sync.models import MAX_OBJECT_SIZE
 from ustc_crawler.sync.outbox import (
@@ -248,6 +250,186 @@ def test_linked_shared_upload_is_downloaded_and_published_without_claiming_host_
     (published,) = _batch(store, "shared-upload").items
     assert published.source_id == source.id
     assert {obj.source_url for obj in published.objects if obj.kind == "asset"} == {shared_document}
+
+
+def _smile_form(number):
+    return f"https://xgyth.ustc.edu.cn/usp/home/uploadfile/{1:018d}/{number:018d}.docx"
+
+
+def _docx(label):
+    stream = BytesIO()
+    with ZipFile(stream, "w") as package:
+        package.writestr("[Content_Types].xml", "<Types/>")
+        package.writestr("word/document.xml", f"<document>{label}</document>")
+    return stream.getvalue()
+
+
+def test_smile_word_forms_require_public_literal_article_anchors():
+    page_url = "https://smile.ustc.edu.cn/index/detail/123"
+    direct = _smile_form(1)
+    http = direct.replace("https:", "http:", 1)
+    query = _smile_form(2) + "?utm_source=download"
+    plain = _smile_form(3)
+    hidden = _smile_form(4)
+    footer = _smile_form(5)
+    html = _html(urls=[]).replace(
+        "</article>",
+        f'<p><a href="{http}">点击下载</a><a href="{query}">其他下载</a>{plain}</p>'
+        f'<p hidden><a href="{hidden}">隐藏链接</a></p>'
+        f'</article><footer><a href="{footer}">导航链接</a></footer>',
+    )
+    article = extract_page(page_url, html, source_id=SMILE_SOURCE_ID).article
+    assert article
+    assert http in article.body_html
+    assert f"[点击下载]({direct})" in article.body_markdown
+    candidates = {direct, normalize_url(query), plain, hidden, footer}
+    assert not article_document_urls(article, candidates, page_html=html)
+    assert article_document_urls(
+        article, candidates, page_html=html, allow_smile_word_forms=True
+    ) == {direct}
+    article.source_id = "other"
+    assert not article_document_urls(article, candidates, allow_smile_word_forms=True)
+    article.source_id = SMILE_SOURCE_ID
+    article.source_page_url = "https://unrelated.example/article"
+    assert not article_document_urls(article, candidates, allow_smile_word_forms=True)
+    assert not is_smile_word_form(http)
+    assert is_smile_word_form(http, allow_http=True)
+    assert not is_smile_word_form(query, allow_http=True)
+
+
+def test_smile_word_forms_archive_anonymous_https_and_rebuild_from_public_links(
+    make_store, make_source_config
+):
+    base = "https://smile.ustc.edu.cn/"
+    first_page, second_page, private_page = (
+        base + f"index/detail/{number}" for number in (11, 12, 13)
+    )
+    source = make_source_config(
+        id=SMILE_SOURCE_ID,
+        seed_urls=[first_page, second_page, private_page],
+        allowed_hosts=["smile.ustc.edu.cn"],
+    )
+    store = make_store(source)
+    first, second, alias, titled, login, non_document = map(_smile_form, range(1, 7))
+    other_origin = _smile_form(7) + "?utm_source=download"
+    private_form = _smile_form(8)
+    form_title = "关于开展2021年5·25心理健康教育主题活动月的通知"
+
+    def link(url, caption):
+        return f'<a href="{escape(url.replace("https:", "http:", 1))}">{caption}</a>'
+
+    def article(title, body):
+        return _html(title, urls=[]).replace("</article>", f"<p>{title}</p>{body}</article>")
+
+    pages = {
+        first_page: article(
+            "关于申报心理健康工作站试点建设合格单位的通知",
+            f"<p>附件1：《工作站申报表》（{link(first, '点击下载')}{link(second, '附件')}）</p>"
+            f"<p>附件2: 学字〔2018〕5号《工作站管理办法（试行）》（{link(alias, '点击下载附件')}）</p>"
+            f"<p>{link(other_origin, '旁路')}</p>",
+        ),
+        second_page: article(
+            form_title,
+            f"<p>附件：《主题活动总结表》（{link(titled, '点击下载本通知及附件')}）</p>"
+            f"<p>{link(login, '登录')}{link(non_document, '损坏文件')}</p>",
+        ),
+        private_page: (
+            '<html><title>登录</title><form><input type="password"></form>'
+            f'<a href="{private_form}">私人资料</a></html>'
+        ),
+    }
+    same_bytes = _docx("共享附件")
+    downloads = {
+        first: _docx("报名表"),
+        second: same_bytes,
+        alias: same_bytes,
+        titled: _docx("活动月"),
+    }
+    store.save_asset(
+        url=non_document.replace("https:", "http:", 1),
+        source_url=second_page,
+        body=_docx("旧 HTTP 缓存不能作为证据"),
+        mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+    requested = []
+
+    def transport(request):
+        url = str(request.url)
+        requested.append(url)
+        if url in pages:
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, text=pages[url])
+        if url.endswith("sitemap.xml"):
+            return httpx.Response(
+                200, headers={"Content-Type": "application/xml"}, text="<urlset/>"
+            )
+        assert "cookie" not in request.headers and "authorization" not in request.headers
+        if url == login:
+            return httpx.Response(
+                302, headers={"Location": "https://xgyth.ustc.edu.cn/usp/home/login"}
+            )
+        if url == non_document:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/octet-stream"},
+                json={"message": "denied"},
+            )
+        return httpx.Response(
+            200, headers={"Content-Type": "application/octet-stream"}, content=downloads[url]
+        )
+
+    fetcher = Fetcher(delay=0, transport=httpx.MockTransport(transport))
+    fetcher.client.cookies.set("session", "test-session", domain="xgyth.ustc.edu.cn")
+    fetcher.client.headers["Authorization"] = "Bearer test-fixture"
+    with (
+        patch("ustc_crawler.crawl.load_config", return_value=([source], "")),
+        patch("ustc_crawler.crawl.Fetcher", return_value=fetcher),
+    ):
+        result = run_crawl(
+            CrawlOptions(db_path=str(store.db_path), data_dir=str(store.data_dir), concurrency=1)
+        )
+
+    assert result["errors"] == 2
+    assert {url for url in requested if "xgyth.ustc.edu.cn" in url} == {
+        *downloads,
+        login,
+        non_document,
+    }
+    assert private_page in requested
+    assert set(store.asset_paths_for_article(first_page)) == {first, second, alias}
+    assert set(store.asset_paths_for_article(second_page)) == {titled}
+    batch = _batch(store, "smile-forms")
+    items = {item.canonical_url: item for item in batch.items}
+    first_item, second_item = items[first_page], items[second_page]
+    assert first_item.raw_metadata["attachmentAliases"] == {
+        alias: hashlib.sha256(same_bytes).hexdigest(),
+    }
+    (named,) = [obj for obj in second_item.objects if obj.kind == "asset"]
+    assert named.source_url == titled
+    assert named.filename == "主题活动总结表.docx"
+    assert {obj.filename for obj in first_item.objects if obj.kind == "asset"} == {
+        "工作站申报表.docx",
+        "工作站管理办法（试行）.docx",
+    }
+    assert (
+        named.content_type
+        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    )
+
+    store.reindex_extractions(page_urls={first_page, second_page})
+    assert set(store.asset_paths_for_article(first_page)) == {first, second, alias}
+    assert set(store.asset_paths_for_article(second_page)) == {titled}
+    assert store.linked_public_document(first, source.id)
+    # Prior extraction could record a normalized URL without a literal eligible anchor.
+    current = next(a for a in store.sync_article_page() if a.url == first_page)
+    paths = store.asset_paths_for_article(first_page)
+    old_link = normalize_url(other_origin)
+    store.save_article_and_enqueue_for_sync(current, document_urls={old_link})
+    assert not store.linked_public_document(old_link, source.id)
+    current.body_html = ""
+    assert all(
+        obj.kind != "asset"
+        for obj in spool_article_objects(current, store.data_dir, asset_paths=paths)
+    )
 
 
 def _zip_file():
