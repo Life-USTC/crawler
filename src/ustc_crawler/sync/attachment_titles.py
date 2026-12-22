@@ -4,11 +4,11 @@ import re
 import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
-from ..canonicalize import normalize_url
+from ..canonicalize import document_asset_url, normalize_url
 from ..extract import VSB_APPENDIX_ORDER, VSB_APPENDIX_TITLES, vsb_appendix_title, vsb_appendix_url
 from ..models import ArticleDocument
 from .models import LocalObjectManifest
@@ -37,6 +37,11 @@ _CAPTION_INSTRUCTION = re.compile(
     re.I,
 )
 _TEMPLATE_CAPTION = re.compile(r"(?:\(模板\)|（模板）)$")
+_GRADUATE_ARTICLE = re.compile(r"https?://gradschool\.ustc\.edu\.cn/article/[0-9]+")
+_GRADUATE_UPLOAD = re.compile(
+    r"https://gradschool\.ustc\.edu\.cn/static/upload/article/ueditor/[a-z0-9_/-]+\.rar", re.I
+)
+_GRADUATE_ARCHIVE_LABELS = {"Attachment.rar": "附件", "申请材料.rar": "申请材料"}
 _FAMILIES = ({".pdf"}, {".doc", ".docx"}, {".xls", ".xlsx"}, {".ppt", ".pptx"}, {".zip"}, {".rar"})
 
 
@@ -198,6 +203,68 @@ def _exact_caption_filename(link: Tag, url: str, suffix: str) -> str | None:
     if _CODED_CAPTION.fullmatch(stem) or _CAPTION_INSTRUCTION.match(stem):
         return None
     return _safe_filename(stem + extension, suffix)
+
+
+def _graduate_archive_filename(
+    article: ArticleDocument,
+    base: str,
+    objects: list[LocalObjectManifest],
+    anchors: list[Tag],
+    captions: dict[str, str],
+) -> tuple[str, str] | None:
+    # These graduate notices give their single archive a generic role. The
+    # article title supplies the subject only when the direct upload agrees.
+    if (
+        article.source_id != "gradschool"
+        or not _GRADUATE_ARTICLE.fullmatch(article.url)
+        or not _GRADUATE_ARTICLE.fullmatch(base)
+        or urlsplit(article.url).path != urlsplit(base).path
+    ):
+        return None
+    assets = [obj for obj in objects if obj.kind == "asset"]
+    if len(assets) != 1:
+        return None
+    [asset] = assets
+    source = asset.source_url or ""
+    suffix = Path(asset.filename or "").suffix
+    if (
+        asset.sha256 not in captions
+        or suffix.lower() != ".rar"
+        or asset.content_type not in {"application/vnd.rar", "application/x-rar-compressed"}
+        or not _GRADUATE_UPLOAD.fullmatch(source)
+    ):
+        return None
+    documents = [
+        (anchor, href)
+        for anchor in anchors
+        if (href := normalize_url(str(anchor["href"]).strip(), base)) and document_asset_url(href)
+    ]
+    if len(documents) != 1:
+        return None
+    [(anchor, href)] = documents
+    if href != source or urljoin(base, str(anchor["href"]).strip()) != source:
+        return None
+    label = anchor.get_text().strip()
+    role = _GRADUATE_ARCHIVE_LABELS.get(label)
+    if (
+        not role
+        or anchor.get("title") != label
+        or anchor.get("download")
+        or anchor.get("aria-label", label) != label
+        or anchor.has_attr("sudyfile-attr")
+        or captions[asset.sha256] != Path(label).stem + suffix
+    ):
+        return None
+    title = article.title.strip()
+    filename = f"{title} - {role}{suffix}"
+    # Preserve the publisher's em dash after checking the complete basename.
+    if (
+        not title
+        or _CAPTION_INSTRUCTION.match(title)
+        or not _safe_filename(filename.replace("—", "-"), suffix)
+    ):
+        return None
+    return asset.sha256, filename
 
 
 def _contextual_filename(link: Tag, suffix: str) -> str | None:
@@ -436,7 +503,8 @@ def attachment_titles(
     contextual_digests: set[str] = set()
     version_names_by_table: dict[int, dict[int, str]] = {}
     soup = BeautifulSoup(article.body_html, "html.parser")
-    for link in soup.select("a[href]"):
+    anchors = soup.select("a[href]")
+    for link in anchors:
         href = str(link["href"]).strip()
         if not href or href.startswith("#") or "@" in href:
             continue
@@ -512,6 +580,11 @@ def attachment_titles(
         for digest, names in captions.items()
         if choices[digest] == {None} and len(names) == 1 and (name := next(iter(names)))
     }
+    if not aliases and (
+        qualified := _graduate_archive_filename(article, base, objects, anchors, final_captions)
+    ):
+        digest, filename = qualified
+        final_captions[digest] = filename
     caption_counts = Counter(name.casefold() for name in final_captions.values())
     resolved.update(
         (digest, name)
