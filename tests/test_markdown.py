@@ -1180,6 +1180,74 @@ class HtmlToMarkdownTests(unittest.TestCase):
         self.assertIn("example 示例", md)
         self.assertNotIn("/api/publications/images/", md)
 
+    def test_literal_pipes_in_table_link_labels_keep_the_caption_and_url(self) -> None:
+        url = "https://reports.example/story?edition=A%7CB&lang=zh"
+        href = url.replace("&", "&amp;")
+        md = html_to_markdown(
+            f'<p><a href="{href}">表外|链接</a></p>'
+            "<table><thead><tr><th>照片</th>"
+            f'<th><a href="{href}">项目|资料</a></th></tr></thead><tbody>'
+            f'<tr><td>图</td><td><a href="{href}"><em>| 中文标题</em> / 西|东</a>'
+            f'<a href="{href}">已转义\\|符号</a></td></tr></tbody></table>'
+        )
+        self.assertIn(f"[表外|链接]({url})", md)
+        self.assertIn(rf"[项目\|资料]({url})", md)
+        self.assertIn(rf"[*\| 中文标题* / 西\|东]({url})", md)
+        self.assertIn(rf"[已转义\|符号]({url})", md)
+        rendered = MarkdownIt("commonmark").enable("table").render(md)
+        table = BeautifulSoup(rendered, "html.parser").table
+        self.assertEqual(
+            [a.get_text() for a in table.find_all("a")],
+            ["项目|资料", "| 中文标题 / 西|东", "已转义|符号"],
+        )
+        self.assertEqual([a["href"] for a in table.find_all("a")], [url] * 3)
+        self.assertIn(
+            "[`a|b`](https://reports.example/story)",
+            html_to_markdown(
+                '<table><tr><td><a href="https://reports.example/story">'
+                "<code>a|b</code></a></td><td>示例</td></tr></table>"
+            ),
+        )
+
+    def test_photo_caption_table_omits_repeated_plain_separator_pairs(self) -> None:
+        base = "https://reports.example/news/"
+        images = {image_source_hash(f"{base}{i}.jpg"): f"{base}{i}.jpg" for i in range(3)}
+        rows = [
+            f'<tr><td bgcolor="white"><p><img src="{i}.jpg"></p></td>'
+            f'<td><a href="story-{i}"><em>| 资料 {i}</em></a></td></tr>'
+            for i in range(3)
+        ]
+        table = '<table><colgroup><col width="80"><col width="320"></colgroup><tbody>'
+        pair = "<tr><td><br/></td><td><br/></td></tr>" * 2
+        options = {"base_url": base, "image_sources": images, "strict_image_sources": True}
+        md = html_to_markdown(f"{table}{pair.join(rows)}</tbody></table>", **options)
+        self.assertEqual(md, html_to_markdown(f"{table}{''.join(rows)}</tbody></table>", **options))
+        self.assertEqual(md.count("/api/publications/images/"), 3)
+        self.assertEqual(md.count(r"[\| 资料") + md.count(r"[*\| 资料"), 3)
+
+    def test_photo_table_spacers_preserve_partial_or_structural_matches(self) -> None:
+        row = '<tr><td><img src="photo.jpg"></td><td><a href="story.html">资料</a></td></tr>'
+        blank = "<tr><td><br/></td><td><br/></td></tr>"
+        grid = (blank * 2).join([row] * 3)
+        cases = {
+            "single blank pair": f"{row}{blank * 2}{row}",
+            "irregular spacing": f"{row}{blank}{row}{blank * 3}{row}",
+            "source row text": grid.replace("<tr><td><br/>", "<tr>附注<td><br/>", 1),
+            "marked spacer": grid.replace("<td><br/>", '<td id="note"><br/>', 1),
+            "styled break": grid.replace("<br/>", '<br class="keep"/>', 1),
+            "empty input row": grid.replace("<br/>", "<input/>", 1),
+            "merged cell": grid.replace("<td>", '<td rowspan="2">', 1),
+            "column heading": grid.replace("<td>", "<th>", 1).replace("</td>", "</th>", 1),
+            "missing photo": grid.replace('<img src="photo.jpg">', "无图", 1),
+            "missing caption link": grid.replace('<a href="story.html">资料</a>', "资料", 1),
+        }
+        for case, body in cases.items():
+            with self.subTest(case=case):
+                source = f"<table><tbody>{body}</tbody></table>"
+                with patch("ustc_crawler.markdown._remove_photo_table_spacers"):
+                    baseline = html_to_markdown(source)
+                self.assertEqual(html_to_markdown(source), baseline)
+
     def test_table_paragraphs_use_inline_breaks_and_keep_cell_formatting(self) -> None:
         md = html_to_markdown(
             "<p>前言</p><p>补充</p>"
