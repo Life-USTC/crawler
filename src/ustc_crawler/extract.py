@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
 
 from .adapters import adapter_for
 from .adapters.base import is_hidden
-from .canonicalize import document_asset_url, normalize_url, same_origin
+from .canonicalize import document_asset_url, normalize_url, office_viewer_document_url, same_origin
 from .markdown import embedded_media, html_to_markdown, image_source_hash, image_source_urls
 from .models import ArticleDocument, ImageRef, PageDocument
 
@@ -1625,6 +1625,12 @@ def article_document_urls(
         for key in ("href", "pdfsrc", "swsrc", "vurl", "sudy-wp-src", "src"):
             if value := node.get(key):
                 urls.add(normalize_url(str(value), base))
+                if (
+                    key == "href"
+                    and node.name == "a"
+                    and (target := office_viewer_document_url(str(value)))
+                ):
+                    urls.add(target)
         if onclick := node.get("onclick"):
             match = re.search(r"""window\.open\(\s*(['"])([^'"]+)\1""", str(onclick))
             if match:
@@ -1642,7 +1648,10 @@ def article_document_urls(
         ):
             if node.find_parent(["nav", "aside", "header", "footer"]):
                 continue
-            urls.add(normalize_url(str(node.get("href") or node.get("vurl")), base))
+            value = str(node.get("href") or node.get("vurl"))
+            urls.add(normalize_url(value, base))
+            if node.name == "a" and (target := office_viewer_document_url(value)):
+                urls.add(target)
     return {url for url in candidates if url in urls or f"]({url})" in article.body_markdown}
 
 
@@ -1893,6 +1902,8 @@ def extract_page(
         )
         if nested_href:
             raw_href = nested_href.group(2)
+        if document := office_viewer_document_url(raw_href):
+            embedded_documents.append(document)
         target = normalize_url(raw_href, url)
         if target and target not in seen_links:
             seen_links.add(target)
