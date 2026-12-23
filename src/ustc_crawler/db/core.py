@@ -38,6 +38,16 @@ class CoreResult:
         finally:
             self._release()
 
+    def fetchmany(self, size: int = 1000) -> list[RowMapping]:
+        try:
+            rows = self._result.mappings().fetchmany(size)
+        except BaseException:
+            self._release()
+            raise
+        if not rows:
+            self._release()
+        return [RowMapping(row) for row in rows]
+
     def __iter__(self) -> Iterator[RowMapping]:
         return iter(self.fetchall())
 
