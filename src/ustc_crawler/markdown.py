@@ -59,6 +59,10 @@ _WCM_BROKEN_ANCHOR_ATTR = re.compile(
     re.I | re.S,
 )
 _WCM_NESTED_CITATION_ATTR = re.compile(r"""_fcksavedurl\s*=\s*(["'])(.*?)\1""", re.I | re.S)
+_WCM_CHSI_IMAGE_SRC = re.compile(r"W[0-9]{21}\.do\?method=downFile&id=([0-9]+)", re.IGNORECASE)
+_WCM_CHSI_IMAGE_SAVED = re.compile(
+    r"https?://(?i:yz\.chsi\.com\.cn)/news/file\.do\?method=downFile&id=([0-9]+)"
+)
 _WCM_PDF_TITLE = re.compile(r"《[^《》]+》")
 _WCM_UPLOAD_IMAGE_PATH = re.compile(r"/_upload/article/.+\.(?:jpe?g|png|gif|webp)$", re.I)
 _WCM_WEBPIC_IMAGE_PATH = re.compile(r"/webpic/.+\.(?:jpe?g|png|gif|webp)$", re.I)
@@ -175,9 +179,27 @@ def image_source_candidate(image: Tag) -> str:
         or image.get("data-lazy-src")
         or image.get("src")
     )
+    if raw and raw == image.get("src"):
+        if target := _verified_chsi_image_url(image):
+            return target
     if not raw and image.get("srcset"):
         raw = str(image["srcset"]).split(",", 1)[0].strip().split(" ", 1)[0]
     return str(raw or "")
+
+
+def _verified_chsi_image_url(image: Tag) -> str:
+    """Resolve one CHSI image migrated from its matching WCM download ID."""
+    src = str(image.get("src") or "").strip()
+    oldsrc = str(image.get("oldsrc") or "").strip()
+    saved = str(image.get("_fcksavedurl") or "").strip()
+    source_match = _WCM_CHSI_IMAGE_SRC.fullmatch(src)
+    saved_match = _WCM_CHSI_IMAGE_SAVED.fullmatch(saved)
+    if not source_match or oldsrc != src or not saved_match:
+        return ""
+    image_id = source_match.group(1)
+    if saved_match.group(1) != image_id:
+        return ""
+    return f"https://yz.chsi.com.cn/news/file.do?method=downFile&id={image_id}"
 
 
 def _ueditor_prefix_text(node: Tag | NavigableString) -> str | None:
@@ -1190,12 +1212,7 @@ def _absolutize_images(
     URL is known.
     """
     for image in soup.find_all("img"):
-        raw = (
-            image.get("data-src")
-            or image.get("data-original")
-            or image.get("data-lazy-src")
-            or image.get("src")
-        )
+        raw = image_source_candidate(image)
         srcset = str(image.get("srcset") or "")
         srcset_candidates: list[str] = []
         if srcset:
