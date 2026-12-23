@@ -9,13 +9,16 @@ class SomTrsSummaryTests(unittest.TestCase):
             "#TRS_AUTOADD_1343106519809 P { LINE-HEIGHT: 2; MARGIN-TOP...",
             "#TRS_AUTOADD_1422604105646 P { MARGIN-BOTTOM: 6px; FONT-S...",
             "#TRS_AUTOADD_1457940363765 P { FONT-SIZE: 10.5pt; MARGIN...",
+            "#TRS_AUTOADD_1294195287278 { LINE-HEIGHT: 1.5; MARGIN-TOP...",
         )
         invalid = (
             "#TRS_AUTOADD_134310651980 P { LINE-HEIGHT: 2; MARGIN-TOP...",
             "#TRS_AUTOADD_1343106519809 { LINE-HEIGHT: 2; MARGIN-TOP...",
+            "#TRS_AUTOADD_1294195287278 { LINE-HEIGHT: 2; MARGIN-TOP...",
             "#TRS_AUTOADD_1343106519809 P { LINE-HEIGHT: 2; MARGIN-TOP",
             "#TRS_AUTOADD_1343106519809 P { LINE-HEIGHT: 2; MARGIN-TOP... 详情",
             "#TRS_AUTOADD_1343106519809 P { LINE-HEIGHT: 2; MARGIN-TOP... 本周活动报名",
+            "#TRS_AUTOADD_1294195287278 { LINE-HEIGHT: 1.5; MARGIN-TOP... 活动报名",
             "本周活动安排与报名方式见正文。",
         )
         for value in valid:
@@ -71,6 +74,25 @@ class SomTrsSummaryTests(unittest.TestCase):
         assert page.article is not None
         self.assertEqual(page.article.summary, "讲座将于周五举行，地点见海报。")
         self.assertIn("欢迎师生参加。", page.article.body_text)
+
+    def test_clears_the_verified_no_paragraph_selector_variant(self) -> None:
+        css = "#TRS_AUTOADD_1294195287278 { LINE-HEIGHT: 1.5; MARGIN-TOP..."
+        html = f"""
+        <html><head><meta name="description" content="{css}"></head><body>
+        <h1>专题讲座</h1><div class="wp_articlecontent">
+        <p>讲座将于周五举行，地点见海报。</p>
+        </div></body></html>
+        """
+        page = extract_page(
+            "https://som.ustc.edu.cn/2026/1223/c12a34/page.htm",
+            html,
+            source_id="unit-som-ustc-edu-cn",
+        )
+
+        self.assertIsNotNone(page.article)
+        assert page.article is not None
+        self.assertEqual(page.article.summary, "")
+        self.assertEqual(page.article.body_text, "讲座将于周五举行，地点见海报。")
 
     def test_keeps_mixed_or_other_source_descriptions(self) -> None:
         css = "#TRS_AUTOADD_1343106519809 P { LINE-HEIGHT: 2; MARGIN-TOP..."
