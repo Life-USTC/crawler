@@ -299,6 +299,18 @@ workflow 记录 `124`。后两种情况会先等待写入停止，执行 WAL che
 保留在诊断附件中，即使抓取退出码为 `2` 而同步成功也保留，不混入历史失败记录。
 抓取直接请求目标公开页面，不预先获取或检查 `robots.txt`。HTTP 错误、网络错误和响应大小限制仍会记录为抓取故障。
 
+如需暂缓归档新的大附件，在定时任务的 `crawl --incremental` 和 `sync` 两个命令中
+同时设置 `USTC_CRAWLER_DEFER_NEW_LARGE_ATTACHMENTS=1`。两者也都接受
+`--defer-new-large-attachments`。默认仍会归档符合条件的附件。
+开启后，超过 32 MiB 且缺少当前文章已确认的同 SHA-256、同大小附件记录时，
+爬取保留本地原件和文章链接，发布版本使用原站链接。已有的未发送事件或已认领批次若包含
+这种附件，会保留原样并推迟发送，其他工作继续处理。摘要中的
+`deferred_large_attachments`、`deferred_large_attachment_events` 和
+`deferred_large_attachment_batches` 记录这些推迟项。
+附件记录以定时任务使用的 outbox 中通过校验的投递回执为准。通过其他队列归档、此处缺少回执的
+大附件也会暂缓，文章继续使用原站链接。
+可以在解除限制后继续投递旧队列，并用 `sync-backfill` 从本地归档重新入队遗漏的附件。
+
 旧事件不符合当前必填字段（例如 `imageSources`）时，重新入队失败批次无法重建其
 内容。需要从归档文章生成当前格式事件，可手动运行：
 

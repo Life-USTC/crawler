@@ -7,6 +7,7 @@ import re
 import tempfile
 import uuid
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
@@ -320,6 +321,7 @@ def _spool_snapshot(
     data_dir: str | Path,
     asset_paths: dict[str, LocalObjectInput] | None,
     previously_published: Callable[[], set[tuple[str, int]]] | None = None,
+    defer_large_attachment: Callable[[str], None] | None = None,
 ) -> tuple[tuple[LocalObjectManifest, ...], dict[str, str], dict[str, str], str]:
     objects: list[LocalObjectManifest] = []
     aliases: dict[str, str] = {}
@@ -348,13 +350,21 @@ def _spool_snapshot(
             if asset_url not in smile_forms:
                 continue
         path, content_type = _media_input(value)
+        size = path.stat().st_size
         retained_video = large_video_file(
-            path, path.stat().st_size, content_type, source_url=asset_url, filename=path.name
+            path, size, content_type, source_url=asset_url, filename=path.name
         )
-        if retained_video and published is None:
-            published = previously_published() if previously_published else set()
-        if retained_video and not published:
-            continue
+        defer = (
+            defer_large_attachment if size > MAX_INLINE_OBJECT_SIZE and not retained_video else None
+        )
+        verify_previous = retained_video or defer is not None
+        if verify_previous:
+            if published is None:
+                published = previously_published() if previously_published else set()
+            if not published:
+                if defer is not None:
+                    defer(asset_url)
+                continue
         # Every supplied path is a completed download. A file disappearing
         # between the snapshot and the read must fail the whole revision.
         try:
@@ -365,7 +375,9 @@ def _spool_snapshot(
             # Legacy archives may contain HTTP 200 error pages. Other
             # documents on the same article are still valid.
             continue
-        if retained_video and (not published or (manifest.sha256, manifest.size) not in published):
+        if verify_previous and (manifest.sha256, manifest.size) not in (published or set()):
+            if defer is not None:
+                defer(asset_url)
             continue
         asset_sha_by_url.setdefault(normalize_url(asset_url), set()).add(manifest.sha256)
         if manifest.sha256 in seen_assets:
@@ -488,10 +500,11 @@ def spool_publication(
     asset_paths: dict[str, LocalObjectInput] | None,
     observed_at: str | date | datetime | None = None,
     previously_published: Callable[[], set[tuple[str, int]]] | None = None,
+    defer_large_attachment: Callable[[str], None] | None = None,
 ) -> tuple[IngestionPublication, tuple[LocalObjectManifest, ...]]:
     """Keep verified alternate links on the revision, not on the shared file."""
     objects, aliases, _, body_markdown = _spool_snapshot(
-        article, data_dir, asset_paths, previously_published
+        article, data_dir, asset_paths, previously_published, defer_large_attachment
     )
     if body_markdown != article.body_markdown:
         article = replace(article, body_markdown=body_markdown)
@@ -551,8 +564,10 @@ def _same_acknowledged_assets(previous: str, current: str, data_dir: Path) -> bo
 class IngestionOutbox:
     """Durable immutable revision events and deterministic batch construction."""
 
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, defer_new_large_attachments: bool = False) -> None:
         self.database = database
+        self.defer_new_large_attachments = defer_new_large_attachments
+        self.deferred_large_attachments: set[tuple[str, str]] = set()
 
     @staticmethod
     def _ensure_ingestion_source(source: PublicationSourceDescriptor) -> None:
@@ -786,17 +801,27 @@ class IngestionOutbox:
         asset_paths: dict[str, LocalObjectInput] | None,
         observed_at: str | date | datetime | None = None,
     ) -> tuple[IngestionPublication, tuple[LocalObjectManifest, ...]]:
+        def defer_attachment(url: str) -> None:
+            self.deferred_large_attachments.add((article.url, url))
+
         return spool_publication(
             article,
             data_dir,
             asset_paths=asset_paths,
             observed_at=observed_at,
-            previously_published=lambda: self._published_large_assets(article),
+            previously_published=lambda: self._published_large_assets(
+                article.source_id, article.url
+            ),
+            defer_large_attachment=defer_attachment if self.defer_new_large_attachments else None,
         )
 
-    def _published_large_assets(self, article: ArticleDocument) -> set[tuple[str, int]]:
+    def _published_large_assets(
+        self, source_id: str, article_url: str, *, session: Session | None = None
+    ) -> set[tuple[str, int]]:
         """Preserve only exact objects from the most recent verified local acknowledgement."""
-        with self.database.session_factory() as session:
+        with (
+            self.database.session_factory() if session is None else nullcontext(session)
+        ) as session:
             # Filter the small item metadata before looking up outbox rows.
             # The outer join keeps SQLite from starting with the outbox status
             # index and reading every acknowledged event's JSON row.
@@ -808,12 +833,12 @@ class IngestionOutbox:
                     (SyncOutbox.event_id == SyncBatchItem.item_key)
                     & (SyncOutbox.batch_id == SyncBatchItem.batch_id)
                     & (SyncOutbox.revision_hash == SyncBatchItem.revision_hash)
-                    & (SyncOutbox.entity_key == f"{article.source_id}:{article.url}")
+                    & (SyncOutbox.entity_key == f"{source_id}:{article_url}")
                     & (SyncOutbox.status == "acked"),
                 )
                 .where(
-                    SyncBatchItem.source_id == article.source_id,
-                    SyncBatchItem.canonical_url == article.url,
+                    SyncBatchItem.source_id == source_id,
+                    SyncBatchItem.canonical_url == article_url,
                     SyncBatchItem.status == "acked",
                 )
                 .order_by(SyncOutbox.created_at.desc(), SyncOutbox.event_id)
@@ -839,8 +864,8 @@ class IngestionOutbox:
                     (
                         item
                         for item in receipt.results
-                        if item.source_id == article.source_id
-                        and item.canonical_url == article.url
+                        if item.source_id == source_id
+                        and item.canonical_url == article_url
                         and item.revision_hash == revision_hash
                     ),
                     None,
@@ -863,9 +888,34 @@ class IngestionOutbox:
                 return {
                     (obj.sha256, obj.size)
                     for obj in publication.objects
-                    if obj.kind == "asset" and obj.size > MAX_ARCHIVED_VIDEO_BYTES
+                    if obj.kind == "asset"
+                    and obj.size > min(MAX_ARCHIVED_VIDEO_BYTES, MAX_INLINE_OBJECT_SIZE)
                 }
         return set()
+
+    def _has_new_large_attachments(self, session: Session, publication: PublicationItem) -> bool:
+        if not isinstance(publication, IngestionPublication):
+            return False
+        large_assets = {
+            (obj.sha256, obj.size)
+            for obj in publication.objects
+            if obj.kind == "asset" and obj.size > MAX_INLINE_OBJECT_SIZE
+        }
+        if not large_assets:
+            return False
+        try:
+            published = self._published_large_assets(
+                publication.source_id, publication.canonical_url, session=session
+            )
+        except ValueError:
+            return True
+        return not large_assets.issubset(published)
+
+    def batch_has_new_large_attachments(self, batch: IngestionBatch) -> bool:
+        with self.database.session_factory() as session:
+            return any(
+                self._has_new_large_attachments(session, publication) for publication in batch.items
+            )
 
     @staticmethod
     def _publication(row: SyncOutbox) -> PublicationItem:
@@ -1255,6 +1305,7 @@ class IngestionOutbox:
         max_payload_bytes: int = DEFAULT_MAX_BATCH_BYTES,
         missing_only: bool = False,
         additional_sources: Iterable[PublicationSourceDescriptor] = (),
+        deferred_large_events: set[str] | None = None,
     ) -> IngestionBatch | None:
         """Claim pending events and persist their exact immutable batch body."""
 
@@ -1302,12 +1353,20 @@ class IngestionOutbox:
             # A full page of invalid events is not an empty queue. Continue
             # until a usable batch is assembled or no pending events remain.
             while not rows:
-                candidate_rows = session.scalars(
+                candidates = (
                     select(SyncOutbox)
                     .where(SyncOutbox.status == "pending", SyncOutbox.batch_id.is_(None))
                     .order_by(SyncOutbox.created_at.desc(), SyncOutbox.event_id)
                     .limit(limit)
-                ).all()
+                )
+                if deferred_large_events:
+                    # One bound JSON value keeps long deferred queues below
+                    # SQLite's variable limit and allows other work to proceed.
+                    excluded = func.json_each(canonical_json(sorted(deferred_large_events)))
+                    candidates = candidates.where(
+                        SyncOutbox.event_id.not_in(select(excluded.column_valued("value")))
+                    )
+                candidate_rows = session.scalars(candidates).all()
                 if not candidate_rows:
                     return None
                 for candidate in candidate_rows:
@@ -1325,6 +1384,11 @@ class IngestionOutbox:
                         candidate.updated_at = (
                             datetime.now().astimezone().isoformat(timespec="seconds")
                         )
+                        continue
+                    if deferred_large_events is not None and self._has_new_large_attachments(
+                        session, publication
+                    ):
+                        deferred_large_events.add(candidate.event_id)
                         continue
                     previous = sources.get(source.id)
                     if previous is not None and previous != source:
