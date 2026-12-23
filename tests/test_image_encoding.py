@@ -118,3 +118,126 @@ def test_encoder_checks_input_limits_before_decoding_pixels(monkeypatch):
     monkeypatch.setattr(encoding, "MAX_LOSSLESS_PIXELS", 320 * 256 - 1)
     assert encoding.encode_for_archive(original, "image/png") is None
     load.assert_not_called()
+
+
+def test_photo_approval_does_not_discard_a_jpeg_after_the_main_frame():
+    first = _save(Image.new("RGB", (2600, 1300), "orange"), "JPEG", quality=95)
+    second = _save(Image.new("RGB", (96, 48), "blue"), "JPEG")
+    original = first + second
+    assert encoding.jpeg_end(original) == len(first)
+    assert original.endswith(b"\xff\xd9")
+    assert (
+        encoding.encode_for_archive(
+            first, "image/jpeg", approved_photo_sha256=hashlib.sha256(first).hexdigest()
+        )
+        is not None
+    )
+    assert (
+        encoding.encode_for_archive(
+            original, "image/jpeg", approved_photo_sha256=hashlib.sha256(original).hexdigest()
+        )
+        is None
+    )
+
+
+def test_photo_approval_does_not_guess_an_invalid_exif_orientation():
+    exif = Image.Exif()
+    exif[274] = 0
+    original = _save(Image.new("RGB", (2600, 1300), "orange"), "JPEG", quality=95, exif=exif)
+    assert (
+        encoding.encode_for_archive(
+            original, "image/jpeg", approved_photo_sha256=hashlib.sha256(original).hexdigest()
+        )
+        is None
+    )
+
+
+STD_GAMMA = (b"gAMA", bytes.fromhex("0000b18f"))
+STD_SRGB = (b"sRGB", b"\0")
+STD_CHROMATICITIES = (
+    b"cHRM",
+    bytes.fromhex("00007a26000080840000fa00000080e8000075300000ea6000003a9800001770"),
+)
+FULL_RGB_BITS = (b"sBIT", b"\x08\x08\x08")
+
+
+def _make_profiled_png(chunks, *, mode="RGB", dpi=(96, 96), **options):
+    png = pytest.importorskip("PIL.PngImagePlugin")
+    info = png.PngInfo()
+    for kind, raw in chunks:
+        info.add(kind, raw)
+    return _save(
+        Image.new(mode, (512, 384), "orange"),
+        "PNG",
+        compress_level=0,
+        pnginfo=info,
+        dpi=dpi,
+        **options,
+    )
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        (FULL_RGB_BITS,),
+        (STD_SRGB,),
+        (STD_GAMMA, STD_SRGB),
+        (STD_CHROMATICITIES, STD_GAMMA, STD_SRGB),
+    ],
+)
+def test_equivalent_png_metadata_is_allowed_only_for_approved_rgb_photo(chunks):
+    original = _make_profiled_png(chunks)
+    digest = hashlib.sha256(original).hexdigest()
+    assert encoding.encode_for_archive(original, "image/png") is None
+    assert (
+        encoding.encode_for_archive(original, "image/png", approved_photo_sha256="a" * 64) is None
+    )
+
+    result = encoding.encode_for_archive(original, "image/png", approved_photo_sha256=digest)
+    assert result.metadata["transform"] == encoding.PHOTO_POLICY
+    assert result.metadata["original-sha256"] == digest
+    assert len(result.body) < len(original)
+    with Image.open(io.BytesIO(result.body)) as output:
+        output.load()
+        assert output.size == (512, 384)
+        assert output.mode == "RGB"
+        assert "icc_profile" not in output.info
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        (STD_GAMMA,),
+        (STD_CHROMATICITIES,),
+        ((b"sBIT", b"\x08\x07\x08"),),
+        ((b"gAMA", bytes.fromhex("0000b190")), STD_SRGB),
+        (STD_GAMMA, (b"sRGB", b"\x01")),
+        ((b"cHRM", STD_CHROMATICITIES[1][:-1] + b"\0"), STD_GAMMA, STD_SRGB),
+        (STD_GAMMA, STD_SRGB, (b"tEXt", b"Software\0example")),
+    ],
+)
+def test_photo_approval_rejects_ambiguous_png_metadata(chunks):
+    original = _make_profiled_png(chunks)
+    sha = hashlib.sha256(original).hexdigest()
+    assert encoding.encode_for_archive(original, "image/png", approved_photo_sha256=sha) is None
+
+
+@pytest.mark.parametrize("options", [{"mode": "RGBA"}, {"dpi": (100, 96)}])
+def test_photo_approval_preserves_png_alpha_and_nonsquare_pixels(options):
+    original = _make_profiled_png((STD_GAMMA, STD_SRGB), **options)
+    sha = hashlib.sha256(original).hexdigest()
+    assert encoding.encode_for_archive(original, "image/png", approved_photo_sha256=sha) is None
+
+
+def test_photo_approval_rejects_a_conflicting_png_icc_and_srgb():
+    cms = pytest.importorskip("PIL.ImageCms")
+    profile = cms.ImageCmsProfile(cms.createProfile("sRGB")).tobytes()
+    icc_png = _make_profiled_png((STD_GAMMA,), icc_profile=profile)
+    # Pillow omits sRGB in an ICC-tagged save. Insert the contradictory tag
+    # after the fixed-size IHDR to exercise the input eligibility check.
+    png = pytest.importorskip("PIL.PngImagePlugin")
+    with io.BytesIO() as tag:
+        png.putchunk(tag, *STD_SRGB)
+        original = icc_png[:33] + tag.getvalue() + icc_png[33:]
+    sha = hashlib.sha256(original).hexdigest()
+    assert encoding.encode_for_archive(original, "image/png", approved_photo_sha256=sha) is None
