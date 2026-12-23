@@ -171,6 +171,7 @@ class CrawlOptions:
     source_ids: list[str] = field(default_factory=list)
     failure_report: str = ""
     secondary_sources: int = 0
+    defer_new_large_attachments: bool = False
 
 
 def _decode(body: bytes, headers: dict[str, str]) -> str:
@@ -259,6 +260,9 @@ class AsyncCrawler:
     def __init__(self, options: CrawlOptions) -> None:
         self.options = options
         self.store = Store(options.db_path, options.data_dir)
+        self.outbox = IngestionOutbox(
+            self.store.database, defer_new_large_attachments=options.defer_new_large_attachments
+        )
         self.configured_sources: dict[str, SourceConfig] = {}
         self.sources: dict[str, SourceConfig] = {}
         self.fetcher = Fetcher(
@@ -1435,6 +1439,7 @@ class AsyncCrawler:
                     article,
                     run_id=self.sync_run_id if self.sync_run_started else None,
                     document_urls=documents,
+                    outbox=self.outbox,
                 )
                 if refresh_day:
                     # A failed article/outbox transaction must leave the previous capture eligible for retry.
@@ -1510,7 +1515,6 @@ class AsyncCrawler:
 
     def _refresh_attachments(self) -> int:
         """Drain each changed owner once, including work left by an interrupted crawl."""
-        outbox = IngestionOutbox(self.store.database)
         created = 0
         cursor = ""
         while pending := self.store.pending_article_assets(cursor):
@@ -1525,7 +1529,7 @@ class AsyncCrawler:
                         assets = snapshot.assets_for_sync()
                         if not pending[article.url].issubset(assets):
                             raise FileNotFoundError("downloaded attachment missing from archive")
-                        _, inserted = outbox.enqueue_article_with_status(
+                        _, inserted = self.outbox.enqueue_article_with_status(
                             article,
                             self.store.data_dir,
                             source=source,
@@ -1594,6 +1598,8 @@ class AsyncCrawler:
             }
             if self.options.secondary_sources:
                 result["secondary_sources"] = list(self.sources)
+            if self.options.defer_new_large_attachments:
+                result["deferred_large_attachments"] = len(self.outbox.deferred_large_attachments)
             self.store.finish_sync_run(
                 self.sync_run_id,
                 status="completed",

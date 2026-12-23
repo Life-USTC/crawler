@@ -69,6 +69,15 @@ def _sync_storage_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data-dir", default="data", type=_path)
 
 
+def _large_attachment_guard_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--defer-new-large-attachments",
+        action="store_true",
+        default=os.environ.get("USTC_CRAWLER_DEFER_NEW_LARGE_ATTACHMENTS") == "1",
+        help="defer new attachments larger than 32 MiB (USTC_CRAWLER_DEFER_NEW_LARGE_ATTACHMENTS=1)",
+    )
+
+
 def _iso_date(value: str) -> str:
     from datetime import datetime
 
@@ -195,6 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="refresh shallow listings, recover unseen current links, and avoid replaying older archives",
     )
+    _large_attachment_guard_arg(crawl)
 
     stats = sub.add_parser("stats", help="show local crawl counts")
     stats.add_argument("--db", default="data/crawler.sqlite", type=_path)
@@ -360,6 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _sync_connection_args(sync)
     _sync_storage_args(sync)
+    _large_attachment_guard_arg(sync)
     sync.add_argument(
         "--prewarm-images",
         type=int,
@@ -624,6 +635,7 @@ def main(argv: list[str] | None = None) -> int:
                             object_concurrency=args.object_concurrency,
                             batch_concurrency=args.batch_concurrency,
                             missing_only=args.missing_only,
+                            defer_new_large_attachments=args.defer_new_large_attachments,
                             additional_sources=()
                             if args.missing_only
                             else directory_updates(Path(args.data_dir), Path(args.db)),
@@ -747,6 +759,7 @@ def main(argv: list[str] | None = None) -> int:
             source_ids=args.source,
             failure_report=args.failure_report or "",
             secondary_sources=args.secondary_sources,
+            defer_new_large_attachments=args.defer_new_large_attachments,
         )
         try:
             with _sigterm_as_keyboard_interrupt():

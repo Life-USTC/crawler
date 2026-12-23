@@ -186,6 +186,7 @@ class SyncOptions:
     batch_concurrency: int = DEFAULT_BATCH_CONCURRENCY
     missing_only: bool = False
     additional_sources: tuple[PublicationSourceDescriptor, ...] = ()
+    defer_new_large_attachments: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +332,10 @@ class IngestionSyncClient:
             "pending": 0,
             "items": 0,
         }
+        deferred_large_events: set[str] | None = None
+        if options.defer_new_large_attachments:
+            deferred_large_events = set()
+            summary["deferred_large_attachment_batches"] = 0
         interrupted = False
         unexpected: BaseException | None = None
         pending_replays: list[SyncBatch] = []
@@ -454,6 +459,15 @@ class IngestionSyncClient:
                             log_progress(pending.id, "failed:batch_rebuild_error")
                             continue
                         if batch is not None:
+                            if (
+                                deferred_large_events is not None
+                                and self.outbox.batch_has_new_large_attachments(batch)
+                            ):
+                                summary["deferred_large_attachment_batches"] = (
+                                    int(summary["deferred_large_attachment_batches"]) + 1
+                                )
+                                log_progress(batch.batch_id, "deferred_large_attachments")
+                                continue
                             record_claim(batch, replayed=True)
                     if in_flight:
                         done, _ = wait(tuple(in_flight), return_when=FIRST_COMPLETED)
@@ -478,6 +492,7 @@ class IngestionSyncClient:
                             max_payload_bytes=options.max_payload_bytes,
                             missing_only=options.missing_only,
                             additional_sources=remaining.values(),
+                            deferred_large_events=deferred_large_events,
                         )
                         if batch is None:
                             new_batches_exhausted = True
@@ -511,6 +526,8 @@ class IngestionSyncClient:
                     "sync interrupted by SIGTERM; active work stopped", file=sys.stderr, flush=True
                 )
             summary["failed_events"] = self.outbox.failed_event_count() - previous_failed_events
+            if deferred_large_events is not None:
+                summary["deferred_large_attachment_events"] = len(deferred_large_events)
             summary["status"] = "partial" if interrupted else "completed"
             summary["failed_backlog"] = self.outbox.failed_backlog_count()
             summary["health"] = (

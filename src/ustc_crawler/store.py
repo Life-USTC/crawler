@@ -1726,11 +1726,12 @@ class Store:
         *,
         run_id: str | None = None,
         document_urls: set[str] | None = None,
+        outbox: IngestionOutbox | None = None,
     ) -> str:
         """Snapshot spool objects and write the article/event in one UoW."""
 
         return self._save_article_with_sync_event(
-            article, run_id=run_id, document_urls=document_urls
+            article, run_id=run_id, document_urls=document_urls, outbox=outbox
         )[0]
 
     def _save_article_with_sync_event(
@@ -1739,6 +1740,7 @@ class Store:
         *,
         run_id: str | None = None,
         document_urls: set[str] | None = None,
+        outbox: IngestionOutbox | None = None,
     ) -> tuple[str, bool]:
         """Return the content hash and whether this save added a publication event."""
 
@@ -1771,7 +1773,7 @@ class Store:
             with self.database.session_factory() as session:
                 downloaded = downloaded_documents(session, document_urls)
             asset_paths = self._asset_paths(downloaded, require_complete=True)
-        outbox = IngestionOutbox(self.database)
+        outbox = outbox or IngestionOutbox(self.database)
         publication, local_objects = outbox.spool_article(
             article,
             self.data_dir,
