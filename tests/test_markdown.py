@@ -1079,6 +1079,64 @@ class HtmlToMarkdownTests(unittest.TestCase):
         )
         self.assertIn(rf"![文本框\:l]({local})", md)
 
+    def test_webplus_standalone_photo_blocks_render_in_article_order(self) -> None:
+        base = "http://campus.ustc.edu.cn/story/"
+        first = "https://campus.ustc.edu.cn/_upload/article/images/first.jpg"
+        second = "https://campus.ustc.edu.cn/_upload/article/images/second.jpg"
+        body = (
+            '<div class="wp_articlecontent"><div class="Custom_UnionStyle">'
+            '<p>活动回顾</p><pre><img src="/_upload/article/images/first.jpg" '
+            'oldsrc="/_upload/article/images/first.jpg" _fcksavedurl="/read_image.jsp" '
+            'alt="首图" <pre></pre>'
+            '<pre> <img src="/_upload/article/images/second.jpg" alt="次图"> </pre>'
+            "<pre><code>  keep\n  code</code></pre>"
+            '<p><a href="/guide.pdf">材料</a></p></div></div>'
+        )
+        md = html_to_markdown(
+            body,
+            base_url=base,
+            image_sources={image_source_hash(url): url for url in (first, second)},
+            strict_image_sources=True,
+        )
+        rendered = BeautifulSoup(MarkdownIt().render(md), "html.parser")
+        self.assertEqual(
+            [(node.name, node.get_text()) for node in rendered.children if node.name],
+            [("p", "活动回顾"), ("p", ""), ("p", ""), ("pre", "  keep\n  code\n"), ("p", "材料")],
+        )
+        self.assertEqual(
+            [(img["src"], img["alt"]) for img in rendered.find_all("img")],
+            [(local_image_url(first), "首图"), (local_image_url(second), "次图")],
+        )
+        self.assertEqual(rendered.a["href"], "https://campus.ustc.edu.cn/guide.pdf")
+
+    def test_webplus_photo_blocks_preserve_unverified_content(self) -> None:
+        base = "https://campus.ustc.edu.cn/story/"
+        known = "https://campus.ustc.edu.cn/photo.jpg"
+        external = "https://other.ustc.edu.cn/photo.jpg"
+        image = '<img src="/photo.jpg" alt="照片">'
+        sources = {image_source_hash(url): url for url in (known, external)}
+        wrapper = '<div class="wp_articlecontent">{}</div>'
+        for html in (
+            f"<pre>{image}</pre>",
+            wrapper.format(f'<pre class="language-html">{image}</pre>'),
+            wrapper.format(f"<pre>原样 {image}</pre>"),
+            wrapper.format(f"<pre><code>{image}</code></pre>"),
+            wrapper.format(f'<pre><a href="/details">{image}</a></pre>'),
+            wrapper.format(f"<pre>{image}<img src='/unknown.jpg'></pre>"),
+            wrapper.format(f"<pre>{image}<!-- marker --></pre>"),
+            wrapper.format(f"<div hidden><pre>{image}</pre></div>"),
+            wrapper.format(f'<pre><img src="{external}"></pre>'),
+            wrapper.format("<pre><img src='/unknown.jpg'></pre>"),
+        ):
+            with self.subTest(html=html):
+                md = html_to_markdown(
+                    html,
+                    base_url=base,
+                    image_sources=sources,
+                    strict_image_sources=True,
+                )
+                self.assertIsNone(BeautifulSoup(MarkdownIt().render(md), "html.parser").img)
+
     def test_image_tables_do_not_turn_into_code_in_layout_wrappers(self) -> None:
         url = "https://example.ustc.edu.cn/photo.jpg"
         local = local_image_url(url)

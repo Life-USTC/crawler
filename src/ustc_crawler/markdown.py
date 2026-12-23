@@ -1211,6 +1211,30 @@ def _repair_nested_list_items(soup: BeautifulSoup) -> None:
         parent.insert_after(item)
 
 
+def _restore_webplus_photo_blocks(
+    soup: BeautifulSoup, base_url: str, image_sources: Mapping[str, str]
+) -> None:
+    """Treat a registered standalone WebPlus photo as a paragraph."""
+    base_url = normalize_url(base_url)
+    for block in soup.select(".wp_articlecontent pre"):
+        if block.attrs or block.find_parent(["a", "table", "li", "dd", *_VERBATIM_TAGS]):
+            continue
+        # Examine the original children before unregistered images are pruned.
+        children = [
+            child for child in block.contents if type(child) is not NavigableString or child.strip()
+        ]
+        if len(children) != 1 or not isinstance(image := children[0], Tag) or image.name != "img":
+            continue
+        source = normalize_url(image_source_candidate(image), base_url)
+        if (
+            source
+            and same_origin(source, base_url)
+            and image_sources.get(image_source_hash(source)) == source
+            and _attachment_node_visible(image)
+        ):
+            block.name = "p"
+
+
 def _prepare_image_tables(soup: BeautifulSoup) -> None:
     """Keep image cells out of code fences and indented code blocks."""
     for table in soup.find_all("table"):
@@ -2779,6 +2803,8 @@ def html_to_markdown(
     if base_url:
         if "/webpic/" in html:
             _unwrap_migrated_icons(soup)
+        if image_sources and "<pre" in html.lower():
+            _restore_webplus_photo_blocks(soup, base_url, image_sources)
         _absolutize_images(
             soup,
             base_url,
