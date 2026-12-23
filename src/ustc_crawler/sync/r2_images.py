@@ -44,12 +44,31 @@ STRONG_ETAG = re.compile(r'"[\x21\x23-\x7e\x80-\xff]*"\Z')
 
 
 class ImageBucket:
-    def __init__(self, credentials: Path):
+    def __init__(
+        self,
+        credentials: Path,
+        *,
+        share_exact_images: bool = False,
+        reuse_public_image_media: bool = False,
+    ):
         if credentials.stat().st_mode & 0o077:
             raise ValueError("R2 credential file must be private")
         cfg = json.loads(credentials.read_text())
         if cfg["bucket"] != BUCKET or not re.fullmatch("[a-f0-9]{32}", cfg["account"]):
             raise ValueError("Unexpected image bucket")
+        self.share_exact_images = share_exact_images
+        self.reuse_public_image_media = reuse_public_image_media
+        write_prefixes = [PREFIX]
+        if share_exact_images:
+            write_prefixes.append(image_references.CONTENT_PREFIXES["image"])
+        self.s3 = self._client(cfg, ["HeadObject", "PutObject"], write_prefixes)
+        # Existing content references may outlive activation of the writer.
+        self.content_s3 = self._client(
+            cfg, ["HeadObject"], list(image_references.CONTENT_PREFIXES.values())
+        )
+
+    @staticmethod
+    def _client(cfg, actions, prefixes):
         endpoint = f"{cfg['account']}.r2.cloudflarestorage.com"
         now = int(time.time())
         # Cloudflare R2 temporary credentials. The uploader never needs delete or list.
@@ -61,13 +80,13 @@ class ImageBucket:
                 iat=now,
                 exp=now + 1800,
                 bucket=BUCKET,
-                actions=["HeadObject", "PutObject"],
-                paths=dict(prefixPaths=[PREFIX], objectPaths=[]),
+                actions=actions,
+                paths=dict(prefixPaths=prefixes, objectPaths=[]),
             ),
             cfg["secret"],
             algorithm="HS256",
         )
-        self.s3 = boto3.client(
+        return boto3.client(
             "s3",
             endpoint_url=f"https://{endpoint}",
             region_name="auto",
@@ -84,19 +103,27 @@ class ImageBucket:
         )
 
     index: image_references.ImageIndex | None = None
+    share_exact_images = False
+    reuse_public_image_media = False
     shared_bytes_saved = 0
     shared_images = 0
 
     def _head(self, digest: str):
         if not HASH.fullmatch(digest):
             raise ValueError("Invalid image id")
+        return self._head_key(self.s3, PREFIX + digest)
+
+    def _head_content(self, key: str):
+        return self._head_key(self.content_s3, key)
+
+    @staticmethod
+    def _head_key(client, key):
         try:
-            info = self.s3.head_object(Bucket=BUCKET, Key=PREFIX + digest)
+            return client.head_object(Bucket=BUCKET, Key=key)
         except ClientError as exc:
             if exc.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
                 return None
             raise
-        return info
 
     def exists(self, digest: str) -> bool:
         info = self._head(digest)
@@ -104,8 +131,12 @@ class ImageBucket:
             return False
         if target := image_references.reference_target(info):
             meta = info["Metadata"]
-            etag = image_references.target_etag(self._head(target), meta)
-            if etag and etag == meta.get("target-etag"):
+            if "target-kind" in meta:
+                present = image_references.content_reference_exists(info, self._head_content)
+            else:
+                etag = image_references.target_etag(self._head(target), meta)
+                present = bool(etag and etag == meta.get("target-etag"))
+            if present:
                 return True
             raise OriginError("existing_invalid")
         size = info.get("ContentLength")
@@ -130,6 +161,15 @@ class ImageBucket:
     ) -> str:
         if not HASH.fullmatch(digest) or not 0 < len(body) <= MAX_BYTES or mime not in RASTER_TYPES:
             raise ValueError("Invalid image upload")
+        if (
+            self.share_exact_images
+            and metadata is None
+            and 64 < len(body) <= image_references.CONTENT_SHARED_MAX
+        ):
+            if raster_type(body) != mime:
+                raise OriginError("invalid_image")
+            if ref := self._content_reference(body, mime):
+                return self._put_reference(digest, ref, len(body))
         index = self.index
         if (
             index
@@ -148,38 +188,66 @@ class ImageBucket:
                     self._head(target), metadata, body, target
                 )
                 if ref:
-                    status = self._put(
-                        digest, target.encode("ascii"), image_references.REFERENCE_TYPE, ref
-                    )
-                    if status == "archived":
-                        self.shared_images += 1
-                        self.shared_bytes_saved += len(body) - 64
-                    return status
+                    return self._put_reference(digest, ref, len(body))
             status = self._put(digest, body, mime, metadata)
             if status == "archived":
                 index.remember(metadata, digest, len(body))
             return status
         return self._put(digest, body, mime, metadata)
 
+    def _content_reference(self, body, mime):
+        sha = hashlib.sha256(body).hexdigest()
+        if self.reuse_public_image_media:
+            key = image_references.content_target_key("media", sha)
+            ref = image_references.content_reference_metadata(
+                self._head_content(key), body, mime, "media", sha
+            )
+            if ref and image_references.public_media_matches(SERVER, ref):
+                return ref
+
+        key = image_references.content_target_key("image", sha)
+        info = self._head_content(key)
+        if info is None:
+            try:
+                self._put_object(key, body, mime, {"kind": "image", "sha256": sha})
+                self.shared_bytes_saved -= len(body)
+            except ClientError as exc:
+                if exc.response["ResponseMetadata"]["HTTPStatusCode"] != 412:
+                    raise
+            # A concurrent writer may have created the canonical key first.
+            info = self._head_content(key)
+        return image_references.content_reference_metadata(info, body, mime, "image", sha)
+
+    def _put_reference(self, digest, metadata, size):
+        marker = metadata["image-ref"].encode("ascii")
+        status = self._put(digest, marker, image_references.REFERENCE_TYPE, metadata)
+        if status == "archived":
+            self.shared_images += 1
+            self.shared_bytes_saved += size - len(marker)
+        return status
+
     def _put(self, digest, body, mime, metadata):
         try:
-            self.s3.put_object(
-                Bucket=BUCKET,
-                Key=PREFIX + digest,
-                Body=body,
-                ContentLength=len(body),
-                ContentType=mime,
-                IfNoneMatch="*",
-                Metadata=metadata or {},
-                ContentMD5=base64.b64encode(
-                    hashlib.md5(body, usedforsecurity=False).digest()
-                ).decode(),
-            )
+            self._put_object(PREFIX + digest, body, mime, metadata)
         except ClientError as exc:
             if exc.response["ResponseMetadata"]["HTTPStatusCode"] == 412 and self.exists(digest):
                 return "already_archived"
             raise
         return "archived"
+
+    def _put_object(self, key, body, mime, metadata):
+        if isinstance(body, mmap.mmap):
+            body.seek(0)
+        self.s3.put_object(
+            Bucket=BUCKET,
+            Key=key,
+            Body=body,
+            ContentLength=len(body),
+            ContentType=mime,
+            IfNoneMatch="*",
+            Metadata=metadata or {},
+            ContentMD5=base64.b64encode(hashlib.md5(body, usedforsecurity=False).digest()).decode(),
+        )
 
 
 SERVER = "https://life-ustc.tiankaima.dev"
@@ -738,6 +806,8 @@ def process(
     compress=False,
     photo_approvals=None,
     share_images=False,
+    share_exact_images=False,
+    reuse_public_image_media=False,
     max_origin_bytes=None,
 ):
     if max_origin_bytes is not None and (not compress or not 0 < max_origin_bytes <= MAX_BYTES):
@@ -746,9 +816,18 @@ def process(
         )
     if share_images and not compress:
         raise ValueError("Sharing requires image compression")
+    if reuse_public_image_media and not share_exact_images:
+        raise ValueError("Media sharing requires exact image sharing")
+    if share_exact_images and not image_references.reader_supports_content_references(SERVER):
+        raise ValueError("Publication image reader did not confirm sha256-v2 support")
     photo_approvals = photo_approvals or {}
     start = time.monotonic()
-    bucket = ImageBucket(credentials)
+    sharing = (
+        {"share_exact_images": True, "reuse_public_image_media": reuse_public_image_media}
+        if share_exact_images
+        else {}
+    )
+    bucket = ImageBucket(credentials, **sharing)
     counts = Counter()
     (root / "r2-spool").mkdir(exist_ok=True, mode=0o700)
     with (
@@ -811,7 +890,7 @@ def process(
         with db:
             db.execute("DELETE FROM r2_events WHERE ts<unixepoch()-30*86400")
             db.execute("REPLACE INTO r2_cursor VALUES (2,unixepoch())")
-    if share_images:
+    if share_images or share_exact_images:
         counts["shared_images"] = bucket.shared_images
         counts["shared_bytes_saved"] = bucket.shared_bytes_saved
     return counts
@@ -854,6 +933,16 @@ def main():
         help="reuse identical WebP archives after the reader supports one-hop image references",
     )
     parser.add_argument(
+        "--share-exact-images",
+        action="store_true",
+        help="archive exact raster bytes up to 10 MiB at one content-addressed key",
+    )
+    parser.add_argument(
+        "--reuse-public-image-media",
+        action="store_true",
+        help="prefer a confirmed public media object when sharing exact image bytes",
+    )
+    parser.add_argument(
         "--max-origin-mib",
         type=int,
         help="cap new source transfers for compression and preserve oversized retry times",
@@ -868,6 +957,8 @@ def main():
             parser.error(f"Use an origin ceiling of 1–{MAX_BYTES // 1024**2} MiB")
     if args.share_images and not args.compress_images:
         parser.error("--share-images requires --compress-images")
+    if args.reuse_public_image_media and not args.share_exact_images:
+        parser.error("--reuse-public-image-media requires --share-exact-images")
     if not 0 < args.budget <= 1500 or not 0 < args.limit <= 1000:
         parser.error("Use a 1–1500 second budget and a 1–1000 image limit")
     if args.photo_approvals and not args.compress_images:
@@ -890,6 +981,8 @@ def main():
             compress=args.compress_images,
             photo_approvals=approvals,
             share_images=args.share_images,
+            share_exact_images=args.share_exact_images,
+            reuse_public_image_media=args.reuse_public_image_media,
             max_origin_bytes=max_origin_bytes,
         )
         print(json.dumps(counts, sort_keys=True))
