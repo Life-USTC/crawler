@@ -734,14 +734,14 @@ def _first_meta(soup: BeautifulSoup, *names: str) -> str:
 
 
 def _article_summary(
-    soup: BeautifulSoup, source_id: str, description: Any, *, textless: bool
+    soup: BeautifulSoup, source_id: str, description: Any, *, body_text: str
 ) -> str:
     explicit = _text(description)
     summary = explicit or _first_meta(soup, "description", "og:description")
     labels = SITE_DESCRIPTION_LABELS.get(source_id, ())
     if (
         source_id == "supplemental-djyszw"
-        and textless
+        and not body_text
         and not explicit
         and sha256(summary.encode()).hexdigest() == _DJYSZW_FALLBACK_DESCRIPTION_SHA256
         and soup.select_one('form[name="_newscontent_fromname"] .v_news_content')
@@ -749,6 +749,12 @@ def _article_summary(
         labels += (summary,)
     if summary not in labels:
         return summary
+
+    # SOM also leaves stale excerpts and test strings after its site
+    # introduction. A replacement must be present in the selected body.
+    som_body = (
+        "".join(filter(str.isalnum, body_text)) if source_id == "unit-som-ustc-edu-cn" else None
+    )
 
     # WebPlus often puts the article lead after the site description.
     # Keep ordinary descriptions ahead of Open Graph fallbacks.
@@ -758,8 +764,13 @@ def _article_summary(
             if name not in (tag.get("name"), tag.get("property")):
                 continue
             candidate = _text(tag["content"])
-            if candidate and candidate not in labels:
-                return candidate
+            if not candidate or candidate in labels:
+                continue
+            if som_body is not None:
+                candidate_text = "".join(filter(str.isalnum, candidate))
+                if not candidate_text or candidate_text not in som_body:
+                    continue
+            return candidate
     return ""
 
 
@@ -2067,9 +2078,7 @@ def extract_page(
         keywords_meta = _first_meta(soup, "keywords")
         if author and len(author) >= 4 and keywords_meta and author in keywords_meta:
             author = ""
-    summary = _article_summary(
-        soup, source_id, article_ld.get("description"), textless=not body_text
-    )
+    summary = _article_summary(soup, source_id, article_ld.get("description"), body_text=body_text)
     images = [] if empty_nsrl_read is not None else _image_refs(root, url)
     known_images = {image.url for image in images}
     for target in image_source_urls(body_html, base_url=url):

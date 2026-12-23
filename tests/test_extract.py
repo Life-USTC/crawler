@@ -447,18 +447,32 @@ class ExtractTests(unittest.TestCase):
                 "和国内首家EDP（高层管理者培训与发展项目）获得认证的单位。",
             ),
         )
-        body = "学术报告于周五举行，具体时间与地点详见海报。"
+        body = "专题学术报告于周五举行，具体时间与地点详见海报。"
         for source, host, label in source_labels:
-            for owner, first, second, expected in (
-                (source, label, "", ""),
-                (source, label, "专题学术报告", "专题学术报告"),
-                (source, label + "本周另有专题讲座。", "", label + "本周另有专题讲座。"),
-                ("news", label, "", label),
+            som = source == "unit-som-ustc-edu-cn"
+            for owner, first, second, open_graph, expected in (
+                (source, label, "", "", ""),
+                (source, label, "专题 · 学术报告", "", "专题 · 学术报告"),
+                (source, label, "上届委员会名单", "", "" if som else "上届委员会名单"),
+                (source, label, "测试内容", "详见海报", "详见海报" if som else "测试内容"),
+                (source, label, "专题学术", "", "专题学术"),
+                (
+                    source,
+                    label,
+                    "专题学术报告于周一举行",
+                    "",
+                    "" if som else "专题学术报告于周一举行",
+                ),
+                (source, label, "…", "", "" if som else "…"),
+                (source, label + "本周另有专题讲座。", "", "", label + "本周另有专题讲座。"),
+                (source, "作者另写的摘要", "", "", "作者另写的摘要"),
+                ("news", label, "", "", label),
             ):
                 with self.subTest(source=source, owner=owner, expected=expected):
                     html = f"""
                     <html><head><meta name="description" content="{first}">
-                    <meta name="description" content="{second}"></head>
+                    <meta name="description" content="{second}">
+                    <meta property="og:description" content="{open_graph}"></head>
                     <body><h1>学术交流</h1><div class="wp_articlecontent">
                     <p>{body}</p><p><img src="/images/poster.png" alt="报告海报"></p>
                     </div></body></html>
