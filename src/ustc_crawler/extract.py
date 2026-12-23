@@ -733,12 +733,26 @@ def _first_meta(soup: BeautifulSoup, *names: str) -> str:
     return ""
 
 
+_SOM_TRS_CSS_SUMMARY = re.compile(
+    r"^#TRS_AUTOADD_\d{13} P \{"
+    r"(?=[A-Za-z0-9 .:;-]*(?:LINE-HEIGHT|MARGIN-(?:TOP|BOTTOM)|FONT-SIZE):)"
+    r"[A-Za-z0-9 .:;-]+\.\.\.$"
+)
+
+
+def _is_som_trs_css_summary(value: Any) -> bool:
+    summary = _text(value)
+    return len(summary) <= 80 and bool(_SOM_TRS_CSS_SUMMARY.fullmatch(summary))
+
+
 def _article_summary(
     soup: BeautifulSoup, source_id: str, description: Any, *, body_text: str
 ) -> str:
     explicit = _text(description)
     summary = explicit or _first_meta(soup, "description", "og:description")
     labels = SITE_DESCRIPTION_LABELS.get(source_id, ())
+    if source_id == "unit-som-ustc-edu-cn" and _is_som_trs_css_summary(summary):
+        labels += (summary,)
     if (
         source_id == "supplemental-djyszw"
         and not body_text
