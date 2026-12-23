@@ -178,11 +178,40 @@ def test_media_reuse_requires_public_readback(archive, monkeypatch, public):
     assert ref["target-kind"] == ("media" if public else "image")
     assert (refs.content_target_key("image", PNG_SHA) in objects) != public
     assert objects[media] == content_info("media")
-    assert bucket.exists(FIRST)
     check.assert_called_once_with(
         images.SERVER,
         refs.content_reference_metadata(objects[media], PNG, PNG_MIME, "media", PNG_SHA),
     )
+    assert bucket.exists(FIRST)
+    assert check.call_count == (2 if public else 1)
+
+
+def test_existing_media_reference_is_unconfirmed_after_withdrawal(archive, tmp_path, monkeypatch):
+    bucket, objects = archive
+    bucket.share_exact_images = True
+    bucket.reuse_public_image_media = True
+    objects[refs.content_target_key("media", PNG_SHA)] = content_info("media")
+    check = Mock(side_effect=[True, False])
+    monkeypatch.setattr(refs, "public_media_matches", check)
+    fetch = Mock(side_effect=AssertionError("an existing marker must prevent an origin fetch"))
+    monkeypatch.setattr(images, "prepare_spool", fetch)
+
+    url = "https://example.org/news/photo.png"
+    digest = hashlib.sha256(url.encode()).hexdigest()
+    assert bucket.put(digest, PNG, PNG_MIME) == "archived"
+    marker = objects[images.PREFIX + digest]
+    bucket.s3.put_object.reset_mock()
+    bucket.share_exact_images = False
+    bucket.reuse_public_image_media = False
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        job = (digest, url, "example.org", 0)
+        assert images.archive_one(bucket, db, db, tmp_path, job) == "existing_invalid"
+        assert db.execute("SELECT status FROM result").fetchone() == ("existing_invalid",)
+    assert objects[images.PREFIX + digest] is marker
+    fetch.assert_not_called()
+    bucket.s3.put_object.assert_not_called()
 
 
 def test_exact_sharing_leaves_transforms_and_invalid_jpegs_on_their_existing_paths(archive):

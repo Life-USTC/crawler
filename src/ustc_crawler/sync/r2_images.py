@@ -133,6 +133,8 @@ class ImageBucket:
             meta = info["Metadata"]
             if "target-kind" in meta:
                 present = image_references.content_reference_exists(info, self._head_content)
+                if present and meta["target-kind"] == "media":
+                    present = image_references.public_media_matches(SERVER, meta)
             else:
                 etag = image_references.target_etag(self._head(target), meta)
                 present = bool(etag and etag == meta.get("target-etag"))
