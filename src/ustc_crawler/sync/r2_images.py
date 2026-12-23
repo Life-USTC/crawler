@@ -9,7 +9,6 @@ import json
 import mmap
 import os
 import re
-import shutil
 import socket
 import sqlite3
 import time
@@ -186,7 +185,7 @@ class ImageBucket:
 SERVER = "https://life-ustc.tiankaima.dev"
 
 
-def initialize(db):
+def initialize(db, *, requeue_oversized=True):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS result (
             server TEXT NOT NULL, hash TEXT NOT NULL, status TEXT NOT NULL,
@@ -205,8 +204,11 @@ def initialize(db):
         CREATE INDEX IF NOT EXISTS r2_time ON r2_events(ts);
     """)
 
-    # Cursor 3 stores the last applied size ceiling. A higher limit makes a prior
-    # "too_large" result eligible once, without cancelling host cooldowns.
+    # Restricted runs keep the schedule from the deployed writer, including
+    # archives that predate the unrestricted size-ceiling cursor.
+    if not requeue_oversized:
+        return
+    # A higher unrestricted ceiling makes prior oversized results eligible once.
     with db:
         raised = db.execute(
             """INSERT INTO r2_cursor VALUES (3, ?)
@@ -536,7 +538,8 @@ def _resume_download(client, target, request_host, address, etag, total, offset)
     return
 
 
-def download(url, host):
+def download(url, host, *, max_bytes=None):
+    max_bytes = MAX_BYTES if max_bytes is None else max_bytes
     # Pin each validated target to a public address while retaining Host and SNI.
     with httpx.Client(
         trust_env=False,
@@ -583,10 +586,10 @@ def download(url, host):
                 length = response.headers.get("Content-Length")
                 expected_size = None
                 if length is not None:
-                    expected_size = _bounded_content_length(length, MAX_BYTES)
+                    expected_size = _bounded_content_length(length, max_bytes)
                     if expected_size is None:
                         raise OriginError("invalid_length")
-                    if expected_size > MAX_BYTES:
+                    if expected_size > max_bytes:
                         raise OriginError("too_large")
 
                 etag = response.headers.get("ETag")
@@ -602,7 +605,7 @@ def download(url, host):
                 try:
                     for piece in response.iter_raw(chunk_size=65536):
                         size += len(piece)
-                        if size > MAX_BYTES:
+                        if size > max_bytes:
                             raise OriginError("too_large")
                         if expected_size is not None and size > expected_size:
                             raise OriginError("length_mismatch")
@@ -626,27 +629,34 @@ def download(url, host):
         yield from _resume_download(client, *resume)
 
 
-def cached(crawler, root, url):
+def cached(crawler, root, url, *, max_bytes=None):
+    max_bytes = MAX_BYTES if max_bytes is None else max_bytes
     row = crawler.execute(
         "SELECT local_path,size,sha256 FROM media WHERE url=? AND status='ok'", (url,)
     ).fetchone()
-    if row and row[0] and row[1] and 0 < row[1] <= MAX_BYTES and row[2]:
+    if row and row[0] and row[1] and 0 < row[1] <= max_bytes and row[2]:
         local = LocalImage(archive_path(root, row[0]), row[1], row[2], "", root)
-        return local.open_verified(max_bytes=MAX_BYTES)
+        return local.open_verified(max_bytes=max_bytes)
     return nullcontext()
 
 
-def prepare_spool(crawler, root, url, host, spool):
+def prepare_spool(crawler, root, url, host, spool, *, max_bytes=None):
     """Publish only complete transfers to the durable retry queue."""
+    options = {"max_bytes": max_bytes} if max_bytes is not None else {}
+    ceiling = MAX_BYTES if max_bytes is None else max_bytes
     tmp = spool.with_suffix(".tmp")
     tmp.unlink(missing_ok=True)
     try:
-        with tmp.open("xb") as output, cached(crawler, root, url) as local:
-            if local is not None:
-                shutil.copyfileobj(local, output)
-            else:
-                for chunk in download(url, host):
-                    output.write(chunk)
+        with tmp.open("xb") as output, cached(crawler, root, url, **options) as local:
+            chunks = (
+                iter(lambda: local.read(65536), b"") if local else download(url, host, **options)
+            )
+            size = 0
+            for chunk in chunks:
+                size += len(chunk)
+                if size > ceiling:
+                    raise OriginError("too_large")
+                output.write(chunk)
         tmp.replace(spool)
     finally:
         tmp.unlink(missing_ok=True)
@@ -693,7 +703,17 @@ def record(db, digest, host, stage, outcome, status, retry_at=0):
         db.execute("UPDATE r2_sources SET attempts=attempts+1 WHERE hash=?", (digest,))
 
 
-def archive_one(bucket, db, crawler, root, job, *, compress=False, approved_photo_sha256=None):
+def archive_one(
+    bucket,
+    db,
+    crawler,
+    root,
+    job,
+    *,
+    compress=False,
+    approved_photo_sha256=None,
+    max_origin_bytes=None,
+):
     digest, url, host, attempts = job
     if not _valid_archive_source(url, host):
         return "origin_redirect_disallowed"
@@ -706,7 +726,7 @@ def archive_one(bucket, db, crawler, root, job, *, compress=False, approved_phot
         else:
             stage = "origin"
             if not spool.exists():
-                prepare_spool(crawler, root, url, host, spool)
+                prepare_spool(crawler, root, url, host, spool, max_bytes=max_origin_bytes)
             stage = "put"
             try:
                 result = put_spool(
@@ -753,8 +773,20 @@ def archive_one(bucket, db, crawler, root, job, *, compress=False, approved_phot
 
 
 def process(
-    root, credentials, limit, budget, *, compress=False, photo_approvals=None, share_images=False
+    root,
+    credentials,
+    limit,
+    budget,
+    *,
+    compress=False,
+    photo_approvals=None,
+    share_images=False,
+    max_origin_bytes=None,
 ):
+    if max_origin_bytes is not None and (not compress or not 0 < max_origin_bytes <= MAX_BYTES):
+        raise ValueError(
+            "The origin limit requires compression and must fit within the archive limit"
+        )
     if share_images and not compress:
         raise ValueError("Sharing requires image compression")
     photo_approvals = photo_approvals or {}
@@ -768,7 +800,7 @@ def process(
         ) as crawler,
         closing(sqlite3.connect(root / "image-archive.sqlite", timeout=20)) as db,
     ):
-        initialize(db)
+        initialize(db, requeue_oversized=max_origin_bytes is None)
         if share_images:
             bucket.index = image_references.ImageIndex(db)
         enqueue(crawler, db)
@@ -814,6 +846,7 @@ def process(
                 job,
                 compress=compress,
                 approved_photo_sha256=photo_approvals.get(job[0]),
+                max_origin_bytes=max_origin_bytes,
             )
             counts[outcome] += 1
             if outcome == "origin_http_429":
@@ -863,7 +896,19 @@ def main():
         action="store_true",
         help="reuse identical WebP archives after the reader supports one-hop image references",
     )
+    parser.add_argument(
+        "--max-origin-mib",
+        type=int,
+        help="cap new source transfers for compression and preserve oversized retry times",
+    )
     args = parser.parse_args()
+    max_origin_bytes = None
+    if args.max_origin_mib is not None:
+        if not args.compress_images:
+            parser.error("--max-origin-mib requires --compress-images")
+        max_origin_bytes = args.max_origin_mib * 1024**2
+        if not 0 < max_origin_bytes <= MAX_BYTES:
+            parser.error(f"Use an origin ceiling of 1–{MAX_BYTES // 1024**2} MiB")
     if args.share_images and not args.compress_images:
         parser.error("--share-images requires --compress-images")
     if not 0 < args.budget <= 1500 or not 0 < args.limit <= 1000:
@@ -888,6 +933,7 @@ def main():
             compress=args.compress_images,
             photo_approvals=approvals,
             share_images=args.share_images,
+            max_origin_bytes=max_origin_bytes,
         )
         print(json.dumps(counts, sort_keys=True))
 
