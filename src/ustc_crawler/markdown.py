@@ -1273,11 +1273,92 @@ def _repair_nested_list_items(soup: BeautifulSoup) -> None:
         parent.insert_after(item)
 
 
+_WEBPLUS_NEWS_EDITORS = (["Custom_UnionStyle"], ["cas_content"])
+
+
+def _webplus_news_line(block: Tag) -> str | None:
+    """Read text and layout breaks without interpreting code or styled fragments."""
+    if block.attrs or not _attachment_node_visible(block):
+        return None
+    parts = []
+    for child in block.descendants:
+        if type(child) is NavigableString:
+            if "\n" in child or "\r" in child or "\t" in child:
+                return None
+            parts.append(str(child))
+        elif isinstance(child, Tag) and child.name == "br" and not child.attrs:
+            parts.append("\n")
+        elif (
+            isinstance(child, Tag)
+            and child.name == "font"
+            and set(child.attrs) == {"style"}
+            and re.fullmatch(r"font-size:\s*\d+(?:\.\d+)?pt;?", str(child["style"]), re.I)
+        ):
+            continue
+        else:
+            return None
+    text = "".join(parts).strip(" \u3000\xa0")
+    # Repeated trailing breaks are editor paragraph padding. A leading
+    # break or an isolated final break may instead be intentional layout.
+    if text.startswith("\n") or (text.endswith("\n") and not text.endswith("\n\n")):
+        return None
+    text = text.rstrip("\n")
+    if not text or re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", text):
+        return text
+    # Each explicit break can introduce a new Markdown block. A single
+    # ambiguous row must keep the original preformatted layout intact.
+    for line in text.split("\n"):
+        if (
+            not re.match(r"(?:[一-龥]|[（(]图|\d+[年月日])", line)
+            or line.count(" ") > 1
+            or re.search(r"[^\S ]|[{}|=<>#_\[\]\\\x60~]|\w+\(", line)
+            or re.match(r"[一二三四五六七八九十]+、", line)
+        ):
+            return None
+    return text
+
+
+def _restore_webplus_photo_prose(article: Tag) -> None:
+    """Some WebPlus photo stories put each line of running text in its own pre."""
+    lines = []
+    for editor in article.find_all("div", recursive=False):
+        if editor.get("class") not in _WEBPLUS_NEWS_EDITORS:
+            continue
+        for block in editor.find_all("pre", recursive=False):
+            text = _webplus_news_line(block)
+            if text is None:
+                return
+            lines.append((block, text))
+
+    # Require multiple full-length Chinese sentences in the same photo story.
+    sentences = [
+        line
+        for _, line in lines
+        if line.endswith(("。", "！", "？")) and len(re.findall(r"[一-龥]", line)) >= 24
+    ]
+    if len(sentences) < 2:
+        return
+    for block, line in lines:
+        if not line:
+            block.decompose()
+            continue
+        block.name = "p"
+        first, *rest = line.split("\n")
+        block.string = first
+        for fragment in rest:
+            # The final Markdown cleanup strips spaces before newlines.
+            # Use a backslash hard break for explicit interior br elements.
+            block.append("\\")
+            block.append(Tag(name="br"))
+            block.append(fragment)
+
+
 def _restore_webplus_photo_blocks(
     soup: BeautifulSoup, base_url: str, image_sources: Mapping[str, str]
 ) -> None:
     """Treat a registered standalone WebPlus JPEG as a paragraph."""
     base_url = normalize_url(base_url)
+    articles: dict[int, Tag] = {}
     for block in soup.select(".wp_articlecontent pre"):
         if block.attrs or block.find_parent(["a", "table", "li", "dd", *_VERBATIM_TAGS]):
             continue
@@ -1296,6 +1377,13 @@ def _restore_webplus_photo_blocks(
             and _attachment_node_visible(image)
         ):
             block.name = "p"
+            editor = block.parent
+            if editor.name == "div" and editor.get("class") in _WEBPLUS_NEWS_EDITORS:
+                article = editor.parent
+                if "wp_articlecontent" in article.get("class", []):
+                    articles[id(article)] = article
+    for article in articles.values():
+        _restore_webplus_photo_prose(article)
 
 
 def _prepare_image_tables(soup: BeautifulSoup) -> None:
