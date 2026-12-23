@@ -1743,6 +1743,71 @@ def article_document_urls(
     }
 
 
+def _news_topic_header(soup: BeautifulSoup, url: str) -> tuple[Tag | None, str]:
+    """Recognize USTC News topic pages without trusting dates in the article body."""
+    parts = urlsplit(url)
+    if parts.hostname != "news.ustc.edu.cn" or not re.fullmatch(
+        r"/[\w-]+/info/[0-9]+/[0-9]+\.htm", parts.path, re.ASCII
+    ):
+        return None, ""
+
+    headers = soup.select(".art-tit.cont-tit")
+    if len(headers) != 1 or soup.title is None:
+        return None, ""
+    header = headers[0]
+    body = header.find_next_sibling()
+    if (
+        not body
+        or body.name != "div"
+        or "art-body" not in body.get("class", [])
+        or not body.select_one(".v_news_content")
+        or any(is_hidden(node) for node in (body, header, *header.parents))
+    ):
+        return None, ""
+
+    headings = header.find_all("h3", recursive=False)
+    bylines = header.find_all("p", recursive=False)
+    if len(headings) != 1 or len(bylines) != 1:
+        return None, ""
+    heading, byline = headings[0], bylines[0]
+    if (
+        is_hidden(heading)
+        or is_hidden(byline)
+        or any(is_hidden(node) for node in heading.find_all(True))
+    ):
+        return None, ""
+
+    def compact(node: Tag) -> str:
+        return re.sub(r"[\s\ufeff]+", "", node.get_text())
+
+    title = compact(heading)
+    document_title = compact(soup.title)
+    if not title or not (document_title == title or document_title.startswith(title + "-")):
+        return None, ""
+
+    labels = [
+        span
+        for span in byline.find_all("span", recursive=False)
+        if re.match(r"^(?:发布日期|发布时间|日期)\s*[:：]", span.get_text(strip=True))
+    ]
+    if len(labels) != 1 or is_hidden(labels[0]) or labels[0].find(True):
+        return None, ""
+    match = re.fullmatch(
+        r"(?:发布日期|发布时间|日期)\s*[:：]\s*([0-9]{4}-[0-9]{2}-[0-9]{2})",
+        labels[0].get_text(strip=True),
+    )
+    date = parse_date(match[1]) if match else ""
+    if not date:
+        return None, ""
+
+    # Some topic editors put a whole lead paragraph inside an otherwise
+    # empty h1. Keep it in the body, out of both the headline and category.
+    lead = body.select_one(".v_news_content > h1:first-child > p.vsbcontent_start")
+    if lead and compact(lead) != title and not lead.parent.attrs and len(lead.parent.contents) == 1:
+        lead.parent.unwrap()
+    return heading, date
+
+
 def extract_page(
     url: str, html: str, content_type: str = "text/html", source_id: str = ""
 ) -> PageDocument:
@@ -1752,7 +1817,8 @@ def extract_page(
     link = soup.find("link", rel=lambda value: value and "canonical" in value)
     if link and link.get("href"):
         canonical = normalize_url(link["href"], url) or canonical
-    detail_heading = soup.select_one(
+    topic_heading, topic_date = _news_topic_header(soup, url) if source_id == "news" else (None, "")
+    detail_heading = topic_heading or soup.select_one(
         ".arti_title, .zkd-title, .articel-show-title, #articel-show-title .n-f-10, "
         ".c-f-30.c-lh-36.n-text-center.n-f-bold, "
         ".News-detail-title, .notice_title, "
@@ -1762,6 +1828,8 @@ def extract_page(
         ".biaoti_top h2, .biaoti_top h3, .bt01, .wl-nrytitle h1, .detail-header h1"
     )
     title = _text(detail_heading.get_text(" ", strip=True)) if detail_heading else ""
+    if topic_heading:
+        title = title.replace("\ufeff", "").strip()
     title_is_heading = bool(title)
     title_node: Tag | None = detail_heading if title else None
     title = title or _first_meta(soup, "og:title", "twitter:title")
@@ -1858,6 +1926,8 @@ def extract_page(
             _first_meta(soup, "article:published_time", "date", "publishdate", "publishTime")
         )
         explicit_published = _trust_future_date(value, "meta")
+    if not explicit_published and topic_date:
+        explicit_published = _trust_future_date(topic_date, "labeled")
     if not explicit_published and detail_date:
         explicit_published = _trust_future_date(
             _publish_labeled_date(date_node.get_text(" ", strip=True)), "labeled"
