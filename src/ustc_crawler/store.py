@@ -86,6 +86,21 @@ _HTTP_LISTING_TWIN_RECHECK_SECONDS = 7 * 24 * 60 * 60
 _OPEN_XML_MIME_PREFIX = "application/vnd.openxmlformats-officedocument."
 
 
+def _empty_source_sync_counts() -> dict[str, Any]:
+    return {
+        "sync_outbox_events": 0,
+        "sync_acked_events": 0,
+        "sync_pending_events": 0,
+        "sync_failed_events": 0,
+        "sync_other_events": 0,
+        "latest_sync_ack_at": None,
+        "latest_sync_ack_event_id": None,
+        "oldest_pending_event_created_at": None,
+        "latest_sync_failure_at": None,
+        "last_acked_event_lag_seconds": None,
+    }
+
+
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
@@ -2746,6 +2761,7 @@ class Store:
         cutoff = (datetime.now().astimezone() - timedelta(days=365)).date().isoformat()
         rows = self._core.execute(
             """SELECT s.id,s.name,s.organization_level,s.allowed_hosts,
+                      s.discovery_only,
                       (SELECT COUNT(*) FROM pages p WHERE p.source_id=s.id) AS pages,
                       (SELECT COUNT(*) FROM pages p WHERE p.source_id=s.id AND
                         (lower(p.url) LIKE '%news%' OR lower(p.url) LIKE '%notice%' OR
@@ -2757,20 +2773,98 @@ class Store:
                         AND p.value_score >= 40 AND (p.duplicate_of IS NULL OR p.duplicate_of='')) AS indexable_news_pages,
                       (SELECT COUNT(*) FROM articles a WHERE a.source_id=s.id) AS articles,
                       (SELECT MAX(a.published_at) FROM articles a WHERE a.source_id=s.id) AS latest_published_at,
+                      latest_article.url AS article_url,
+                      latest_article.title AS article_title,
+                      latest_article.last_seen AS article_last_seen,
+                      (SELECT MAX(p.fetched_at) FROM pages p WHERE p.source_id=s.id
+                       AND p.status >= 200 AND p.status < 300 AND COALESCE(p.error,'')='') AS latest_successful_fetch_at,
+                      (SELECT MAX(f.fetched_at) FROM frontier f WHERE f.source_id=s.id
+                       AND f.status IN ('done','error') AND f.fetched_at IS NOT NULL) AS latest_attempt_at,
                       (SELECT COUNT(*) FROM articles a WHERE a.source_id=s.id AND a.published_at >= ? AND a.published_at <= ?) AS recent_articles,
                       (SELECT COUNT(*) FROM frontier f WHERE f.source_id=s.id AND f.status='pending') AS pending,
                       (SELECT COUNT(*) FROM pages p WHERE p.source_id=s.id AND p.error IS NOT NULL AND p.error != '') AS failed_pages,
-                      (SELECT COUNT(*) FROM pages p WHERE p.source_id=s.id AND p.blocked_by_robots=1) AS robots_blocked
-               FROM sources s ORDER BY s.id""",
+                      (SELECT COUNT(*) FROM pages p WHERE p.source_id=s.id AND p.blocked_by_robots=1) AS robots_blocked,
+                      (SELECT COUNT(*) FROM failures f WHERE f.source_id=s.id) AS retained_failure_urls,
+                      (SELECT COALESCE(SUM(f.attempts),0) FROM failures f WHERE f.source_id=s.id) AS retained_failure_attempts,
+                      (SELECT MAX(f.last_seen) FROM failures f WHERE f.source_id=s.id) AS latest_failure_at
+               FROM sources s
+               LEFT JOIN articles latest_article ON latest_article.url=(
+                   SELECT a.url FROM articles a WHERE a.source_id=s.id
+                   ORDER BY COALESCE(a.published_at,'') DESC,a.last_seen DESC,a.url LIMIT 1
+               )
+               ORDER BY s.id""",
             (cutoff, today),
         ).fetchall()
+        # Keep source IDs with their exact article details after selecting one
+        # latest article row per source through the indexed articles.url key.
+        # The report query's selected fields are projected below from that row.
+        outbox_rows = self._core.execute(
+            "SELECT event_id,entity_key,status,created_at,updated_at FROM sync_outbox"
+        )
+        sync_by_source: dict[str, dict[str, Any]] = {}
+        source_ids = {str(row["id"]) for row in rows}
+        while event_batch := outbox_rows.fetchmany(4096):
+            for event in event_batch:
+                source_id = str(event["entity_key"]).partition(":")[0]
+                if source_id not in source_ids:
+                    continue
+                sync = sync_by_source.setdefault(source_id, _empty_source_sync_counts())
+                sync["sync_outbox_events"] += 1
+                status = str(event["status"])
+                if status == "acked":
+                    sync["sync_acked_events"] += 1
+                    ack_at = str(event["updated_at"] or "")
+                    event_order = (ack_at, str(event["event_id"]))
+                    previous_order = (
+                        str(sync["latest_sync_ack_at"] or ""),
+                        str(sync["latest_sync_ack_event_id"] or ""),
+                    )
+                    if ack_at and event_order > previous_order:
+                        sync["latest_sync_ack_at"] = ack_at
+                        sync["latest_sync_ack_event_id"] = str(event["event_id"])
+                        try:
+                            created = datetime.fromisoformat(str(event["created_at"]))
+                            acknowledged = datetime.fromisoformat(ack_at)
+                            sync["last_acked_event_lag_seconds"] = max(
+                                0, int((acknowledged - created).total_seconds())
+                            )
+                        except (TypeError, ValueError):
+                            sync["last_acked_event_lag_seconds"] = None
+                elif status in {"pending", "batched"}:
+                    sync["sync_pending_events"] += 1
+                    created_at = str(event["created_at"] or "")
+                    if created_at and (
+                        sync["oldest_pending_event_created_at"] is None
+                        or created_at < sync["oldest_pending_event_created_at"]
+                    ):
+                        sync["oldest_pending_event_created_at"] = created_at
+                elif status == "failed":
+                    sync["sync_failed_events"] += 1
+                    failed_at = str(event["updated_at"] or "")
+                    if failed_at and (
+                        sync["latest_sync_failure_at"] is None
+                        or failed_at > sync["latest_sync_failure_at"]
+                    ):
+                        sync["latest_sync_failure_at"] = failed_at
+                else:
+                    sync["sync_other_events"] += 1
+
         report = []
         for row in rows:
             item = dict(row)
+            item["latest_article_url"] = item.pop("article_url")
+            item["latest_article_title"] = item.pop("article_title")
+            item["latest_article_seen_at"] = item.pop("article_last_seen")
             item["allowed_hosts"] = json.loads(item["allowed_hosts"] or "[]")
+            item["discovery_only"] = bool(item["discovery_only"])
             item["has_publication"] = bool(item["articles"] or item["publication_pages"])
             item["has_publish_channel"] = item["has_publication"]
             item["recent_365d"] = bool(item["recent_articles"])
+            sync = dict(sync_by_source.get(str(item["id"]), _empty_source_sync_counts()))
+            sync.pop("latest_sync_ack_event_id", None)
+            item.update(sync)
+            item["sync_event_denominator"] = item["sync_outbox_events"]
+            item["sync_denominator_basis"] = "sync_outbox_events"
             item["scope"] = (
                 "supplemental"
                 if item["id"].startswith("supplemental-")

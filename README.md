@@ -106,6 +106,8 @@ uv run python scripts/validate_source_samples.py
 uv run ustc-crawler serve
 ```
 
+`report` 是只读归档检查，会为每个已登记来源输出最近成功抓取时间、最近抓取尝试、最新文章及其归档时间，以及保留失败 URL 数和尝试数。失败记录是累计审计记录，不代表仍未解决。同步计数以该来源已写入 outbox 的事件数作为分母，并分列已确认、待处理和失败事件；还会输出最早待处理事件时间、最近失败时间和最近已确认事件的排队时长。此分母只衡量已排入 outbox 的事件，不包含未入队文章，也不把全部归档文章假定为可发布文章。运行命令会将 JSON 报告写入 `data/exports/source-report.json`，可通过 `--output` 指定路径。
+
 预览默认地址为 <http://127.0.0.1:8765/>。文章详情页在正文中保留本地配图，
 其余图片列在文末。「本地附件」只列出本文或来源页已成功归档、且文件仍在本地的
 公开附件。点击正文中对应的链接也会直接下载本地副本。其他外部链接仍会访问原站。
@@ -420,7 +422,8 @@ HTTPS 下载中断时，如果原站提供固定长度、强 ETag 和字节范�
 
 ```bash
 uv sync --locked --no-dev --extra image-compression
-ustc-r2-images --data-dir data --credentials "$HOME/.config/life-ustc/crawler-r2.json" --compress-images
+ustc-r2-images --data-dir data --credentials "$HOME/.config/life-ustc/crawler-r2.json" \
+  --compress-images --max-origin-mib 10
 ```
 
 可以逐张审核照片后传入 `--photo-approvals photo-approvals.json`。该文件是 JSON 对象，键为登记的
@@ -436,6 +439,12 @@ JPEG 或 PNG 可使用质量 85 的 WebP。编码按 EXIF 调整方向，保留 
 上传使用存储图的媒体类型、长度和校验和，原始归档文件保留原样。编码未产生合格结果时，8 MiB
 以内的原图照常直传。超过上限时记为 `compression_limit`，清理本轮暂存文件并按历史失败规则
 在 30 天后重试。已有 R2 对象继续沿用之前的版本。
+
+自动归档从旧的 10 MiB 下载上限切换到压缩模式时，可同时加上 `--max-origin-mib 10`。
+该参数限制本轮新获取或复制到暂存目录的原图，包含断线后的分段续传。输入超过上限时记为
+`too_large`，沿用历史退避。已有的 R2 图片和已完成的暂存文件可按原有规则复用。
+使用显式上限时保留现有超限记录的重试时间，即使本地数据库尚无记录下载上限的游标。
+需要归档更大图片时，可审核原图并在单独运行中显式提高上限。
 
 #### 复用相同图片
 

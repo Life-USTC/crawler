@@ -683,7 +683,6 @@ def test_interrupted_large_identity_download_resumes_contiguously_with_if_range(
     monkeypatch,
 ):
     payload = PNG + b"\0" * (200_000 - len(PNG))
-    monkeypatch.setattr(images, "MAX_BYTES", len(payload))
     split = 65536
     requests = []
 
@@ -731,7 +730,7 @@ def test_interrupted_large_identity_download_resumes_contiguously_with_if_range(
         )
 
     sleeps = _mock_download_http(monkeypatch, handle)
-    assert b"".join(images.download(URL, "news.example.org")) == payload
+    assert b"".join(images.download(URL, "news.example.org", max_bytes=len(payload))) == payload
     assert len(requests) == 3
     assert all(request.headers["Accept-Encoding"] == "identity" for request in requests)
     assert sleeps == [2, 2]
@@ -988,11 +987,12 @@ def test_range_429_preserves_retry_after_and_discards_partial_spool(tmp_path, mo
     ],
 )
 def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypatch, length, reason):
-    monkeypatch.setattr(images, "MAX_BYTES", 65536)
     monkeypatch.setattr(
         images.socket, "getaddrinfo", lambda *args, **kwargs: [(None,) * 4 + (("1.1.1.1", 443),)]
     )
     headers = {"Content-Length": length} if length else {}
+    if length and reason == "too_large":
+        headers.update({"Accept-Ranges": "bytes", "ETag": '"stable"'})
     client = Mock()
     client.__enter__ = Mock(return_value=client)
     client.__exit__ = Mock(return_value=False)
@@ -1015,11 +1015,20 @@ def test_incomplete_or_oversized_download_never_enters_spool(tmp_path, monkeypat
         images.initialize(db)
         db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
         assert (
-            images.archive_one(bucket, db, db, tmp_path, (DIGEST, URL, "news.example.org", 0))
+            images.archive_one(
+                bucket,
+                db,
+                db,
+                tmp_path,
+                (DIGEST, URL, "news.example.org", 0),
+                compress=True,
+                max_origin_bytes=65536,
+            )
             == reason
         )
         expected_status = "retry" if reason == "length_mismatch" else reason
         assert db.execute("SELECT status FROM result").fetchone() == (expected_status,)
+    client.stream.assert_called_once()
     bucket.put.assert_not_called()
     assert not list((tmp_path / "r2-spool").iterdir())
 
@@ -1079,7 +1088,8 @@ def test_direct_cli_writes_smaller_image_with_verified_bytes_and_source_metadata
     original_sha = hashlib.sha256(source).hexdigest()
     approvals = tmp_path / "approvals.json"
     approvals.write_text(json.dumps({digest: original_sha}))
-    monkeypatch.setattr(images, "download", lambda *_: [source])
+    download = Mock(return_value=[source])
+    monkeypatch.setattr(images, "download", download)
     bucket = object.__new__(images.ImageBucket)
     bucket.s3 = Mock()
     bucket.s3.head_object.side_effect = ClientError({"Error": {"Code": "NotFound"}}, "HeadObject")
@@ -1095,6 +1105,8 @@ def test_direct_cli_writes_smaller_image_with_verified_bytes_and_source_metadata
             "--credentials",
             str(tmp_path / "credentials.json"),
             "--compress-images",
+            "--max-origin-mib",
+            "10",
             "--photo-approvals",
             str(approvals),
         ],
@@ -1102,6 +1114,7 @@ def test_direct_cli_writes_smaller_image_with_verified_bytes_and_source_metadata
 
     images.main()
 
+    assert download.call_args.kwargs == {"max_bytes": 10 * 1024**2}
     request = bucket.s3.put_object.call_args.kwargs
     stored = request["Body"]
     assert request["Key"] == images.PREFIX + digest
@@ -1144,3 +1157,65 @@ def test_compression_defers_large_unchanged_object_without_retaining_spool(tmp_p
         bucket.put.return_value = "archived"
         assert images.archive_one(bucket, db, db, tmp_path, job, compress=True) == "archived"
         bucket.put.assert_called_once_with(DIGEST, source, "image/gif")
+
+
+@pytest.mark.parametrize("previous_ceiling", [None, 10 * 1024**2])
+def test_bounded_compression_keeps_existing_large_object_and_legacy_retry_schedule(
+    tmp_path,
+    monkeypatch,
+    previous_ceiling,
+):
+    _create_process_fixtures(tmp_path)
+    archive = tmp_path / "image-archive.sqlite"
+    future = 9_999_999_999
+    with closing(sqlite3.connect(archive)) as db, db:
+        db.execute("DELETE FROM r2_cursor WHERE id=3")
+        if previous_ceiling is not None:
+            db.execute("INSERT INTO r2_cursor VALUES (3,?)", (previous_ceiling,))
+        oversized, _ = _seed_source(db, "oversized", "2026-11-01", "too_large", future)
+        archived, _ = _seed_source(db, "already-in-r2", "2026-12-01")
+    bucket = object.__new__(images.ImageBucket)
+    bucket.s3 = Mock()
+    bucket.s3.head_object.return_value = {
+        "ContentLength": 24 * 1024**2,
+        "ContentType": "image/jpeg",
+    }
+    monkeypatch.setattr(images, "ImageBucket", lambda _: bucket)
+    download = Mock(side_effect=AssertionError("origin must not be contacted"))
+    monkeypatch.setattr(images, "download", download)
+
+    assert images.process(tmp_path, None, 2, 30, compress=True, max_origin_bytes=10 * 1024**2) == {
+        "already_archived": 1
+    }
+
+    download.assert_not_called()
+    bucket.s3.put_object.assert_not_called()
+    bucket.s3.head_object.assert_called_once_with(
+        Bucket=images.BUCKET, Key=images.PREFIX + archived
+    )
+    with closing(sqlite3.connect(archive)) as db:
+        assert db.execute("SELECT retry_at FROM result WHERE hash=?", (oversized,)).fetchone() == (
+            future,
+        )
+        assert db.execute("SELECT last_row FROM r2_cursor WHERE id=3").fetchone() == (
+            (previous_ceiling,) if previous_ceiling is not None else None
+        )
+
+
+def test_explicit_origin_cap_avoids_copying_an_oversized_local_image(tmp_path, monkeypatch):
+    local = tmp_path / "original.png"
+    source = PNG + b"local bytes"
+    local.write_bytes(source)
+    local_digest = hashlib.sha256(source).hexdigest()
+    spool = tmp_path / DIGEST
+    download = Mock(return_value=[PNG])
+    monkeypatch.setattr(images, "download", download)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        db.execute(
+            "INSERT INTO media VALUES (?,?,?,?,'ok')", (URL, str(local), len(source), local_digest)
+        )
+        images.prepare_spool(db, tmp_path, URL, "news.example.org", spool, max_bytes=len(PNG))
+    download.assert_called_once_with(URL, "news.example.org", max_bytes=len(PNG))
+    assert spool.read_bytes() == PNG
+    assert local.read_bytes() == source
