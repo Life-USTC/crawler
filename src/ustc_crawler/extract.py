@@ -182,6 +182,11 @@ SITE_DESCRIPTION_LABELS = {
     "supplemental-finance": ("中国科学技术大学财务处",),
     "supplemental-gonghui": ("中国科学技术大学工会",),
     "supplemental-jgdw": ("中国科学技术大学机关党委",),
+    "supplemental-lfn": (
+        "以构建智能、弹性、高效和高可管理的未来网络为目标，在未来网络体系架构、"
+        "关键技术与支撑性平台、产品研发和应用示范方面实现突破，形成在国际学术界和高端网络产业的核心竞争力，"
+        "建设团队整齐、装备先进和管理科学的国际一流网络研究实验室",
+    ),
     "supplemental-museum": ("中国科学技术大学博物馆",),
     "supplemental-po": ("中国科学技术大学党政办公室",),
     "supplemental-smile": (
@@ -205,6 +210,11 @@ SITE_DESCRIPTION_LABELS = {
     "unit-nelslip-ustc-edu-cn": ("智能语音，中国科学技术大学",),
     "unit-pmpi-ustc-edu-cn": ("精密机械与精密仪器系",),
     "unit-safetyse-ustc-edu-cn": ("学校中国科学技术大学描述",),
+    "unit-som-ustc-edu-cn": (
+        "中国科大管理学院创建于1995年，学院致力于培养具有创新思维、全球视野、社会责任的管理领袖和管理精英，"
+        "为社会发展和经济建设做出贡献。2015获得AACSB认证---系全球首家按照AACSB最新标准获得认证"
+        "和国内首家EDP（高层管理者培训与发展项目）获得认证的单位。",
+    ),
     "unit-sppm-ustc-edu-cn": ("中国科学技术大学公共管理学院中文站",),
     "unit-sse-ustc-edu-cn": ("中国科学技术大学",),
     "unit-sz-ustc-edu-cn": ("中国科学技术大学,苏州高等研究院,",),

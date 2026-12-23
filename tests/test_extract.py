@@ -430,6 +430,50 @@ class ExtractTests(unittest.TestCase):
                 assert page.article is not None
                 self.assertEqual(page.article.summary, expected)
 
+    def test_lfn_and_som_skip_only_the_complete_source_description(self) -> None:
+        source_labels = (
+            (
+                "supplemental-lfn",
+                "lfn.ustc.edu.cn",
+                "以构建智能、弹性、高效和高可管理的未来网络为目标，在未来网络体系架构、"
+                "关键技术与支撑性平台、产品研发和应用示范方面实现突破，形成在国际学术界和高端网络产业的核心竞争力，"
+                "建设团队整齐、装备先进和管理科学的国际一流网络研究实验室",
+            ),
+            (
+                "unit-som-ustc-edu-cn",
+                "som.ustc.edu.cn",
+                "中国科大管理学院创建于1995年，学院致力于培养具有创新思维、全球视野、社会责任的管理领袖和管理精英，"
+                "为社会发展和经济建设做出贡献。2015获得AACSB认证---系全球首家按照AACSB最新标准获得认证"
+                "和国内首家EDP（高层管理者培训与发展项目）获得认证的单位。",
+            ),
+        )
+        body = "学术报告于周五举行，具体时间与地点详见海报。"
+        for source, host, label in source_labels:
+            for owner, first, second, expected in (
+                (source, label, "", ""),
+                (source, label, "专题学术报告", "专题学术报告"),
+                (source, label + "本周另有专题讲座。", "", label + "本周另有专题讲座。"),
+                ("news", label, "", label),
+            ):
+                with self.subTest(source=source, owner=owner, expected=expected):
+                    html = f"""
+                    <html><head><meta name="description" content="{first}">
+                    <meta name="description" content="{second}"></head>
+                    <body><h1>学术交流</h1><div class="wp_articlecontent">
+                    <p>{body}</p><p><img src="/images/poster.png" alt="报告海报"></p>
+                    </div></body></html>
+                    """
+                    page = extract_page(
+                        f"https://{host}/2026/1223/c12a34/page.htm", html, source_id=owner
+                    )
+                    assert page.article is not None
+                    self.assertEqual(page.article.summary, expected)
+                    self.assertEqual(page.article.body_text, body)
+                    self.assertEqual(
+                        [image.url for image in page.article.images],
+                        [f"https://{host}/images/poster.png"],
+                    )
+
     def test_djyszw_textless_vsb_skips_the_verified_fallback_description(self) -> None:
         fallback = "不相关的培训会议内容"
         source = "supplemental-djyszw"
