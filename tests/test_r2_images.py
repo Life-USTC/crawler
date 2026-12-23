@@ -307,7 +307,7 @@ def test_process_fairly_interleaves_new_transient_and_due_historical_jobs(tmp_pa
     sleep = Mock()
     monkeypatch.setattr(images, "ImageBucket", lambda _: object())
     monkeypatch.setattr(
-        images, "archive_one", lambda _b, _d, _c, _r, job: seen.append(job[0]) or "archived"
+        images, "archive_one", lambda _b, _d, _c, _r, job, **_: seen.append(job[0]) or "archived"
     )
     monkeypatch.setattr(images.time, "monotonic", lambda: 0)
     monkeypatch.setattr(images.time, "sleep", sleep)
@@ -1059,3 +1059,88 @@ def test_size_retry_is_once_scoped_and_honors_cooldown():
         db.execute("UPDATE result SET retry_at=9999999999")
         images.initialize(db)
         assert not due()
+
+
+def test_direct_cli_writes_smaller_image_with_verified_bytes_and_source_metadata(
+    tmp_path, monkeypatch
+):
+    import io
+    import sys
+
+    image = pytest.importorskip("PIL.Image")
+    root = tmp_path / "data"
+    root.mkdir()
+    _create_process_fixtures(root)
+    with closing(sqlite3.connect(root / "image-archive.sqlite")) as db, db:
+        digest, _ = _seed_source(db, "approved", "2026-12-01")
+    with io.BytesIO() as file:
+        image.new("RGB", (1024, 640), "orange").save(file, "PNG", compress_level=0)
+        source = file.getvalue()
+    original_sha = hashlib.sha256(source).hexdigest()
+    approvals = tmp_path / "approvals.json"
+    approvals.write_text(json.dumps({digest: original_sha}))
+    monkeypatch.setattr(images, "download", lambda *_: [source])
+    bucket = object.__new__(images.ImageBucket)
+    bucket.s3 = Mock()
+    bucket.s3.head_object.side_effect = ClientError({"Error": {"Code": "NotFound"}}, "HeadObject")
+    monkeypatch.setattr(images, "ImageBucket", lambda _: bucket)
+    monkeypatch.setattr(images.os, "umask", Mock())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "ustc-r2-images",
+            "--data-dir",
+            str(root),
+            "--credentials",
+            str(tmp_path / "credentials.json"),
+            "--compress-images",
+            "--photo-approvals",
+            str(approvals),
+        ],
+    )
+
+    images.main()
+
+    request = bucket.s3.put_object.call_args.kwargs
+    stored = request["Body"]
+    assert request["Key"] == images.PREFIX + digest
+    assert request["IfNoneMatch"] == "*"
+    assert request["ContentType"] == images.raster_type(stored) == "image/webp"
+    assert request["ContentLength"] == len(stored) < len(source)
+    assert (
+        request["ContentMD5"]
+        == base64.b64encode(hashlib.md5(stored, usedforsecurity=False).digest()).decode()
+    )
+    assert request["Metadata"]["transform"] == images.image_encoding.PHOTO_POLICY
+    assert request["Metadata"]["original-sha256"] == original_sha
+    assert request["Metadata"]["stored-sha256"] == hashlib.sha256(stored).hexdigest()
+    assert not list((root / "r2-spool").iterdir())
+    with closing(sqlite3.connect(root / "image-archive.sqlite")) as db:
+        assert db.execute("SELECT status FROM result WHERE hash=?", (digest,)).fetchone() == (
+            "archived",
+        )
+
+
+def test_compression_defers_large_unchanged_object_without_retaining_spool(tmp_path, monkeypatch):
+    source = b"GIF89a" + b"GIF payload"
+    monkeypatch.setattr(images.image_encoding, "MAX_STORED_BYTES", len(source) - 1)
+    monkeypatch.setattr(images, "download", lambda *_: [source])
+    bucket = Mock()
+    bucket.exists.return_value = False
+    (tmp_path / "r2-spool").mkdir()
+    with closing(sqlite3.connect(":memory:")) as db:
+        images.initialize(db)
+        db.execute("CREATE TABLE media(url,local_path,size,sha256,status)")
+        job = (DIGEST, URL, "news.example.org", 0)
+        assert (
+            images.archive_one(bucket, db, db, tmp_path, job, compress=True) == "compression_limit"
+        )
+        assert db.execute("SELECT status FROM result").fetchone() == ("compression_limit",)
+        bucket.put.assert_not_called()
+        assert not list((tmp_path / "r2-spool").iterdir())
+
+        monkeypatch.setattr(images.image_encoding, "MAX_STORED_BYTES", len(source))
+        bucket.put.return_value = "archived"
+        assert images.archive_one(bucket, db, db, tmp_path, job, compress=True) == "archived"
+        bucket.put.assert_called_once_with(DIGEST, source, "image/gif")
