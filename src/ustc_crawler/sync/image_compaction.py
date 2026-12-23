@@ -336,13 +336,14 @@ def compact(s3, group, *, apply=None, rollback=None, _protected=None):
     exists = verify_target(s3, group, body)
     saving = (len(body) - 64) * len(direct) - (0 if exists else len(body))
     require(saving > 0 or (resume and exists and not direct), "no net saving")
-    if apply is None:
-        return {"verified": len(direct), "candidate_bytes": saving}
     if group.kind == "shared":
-        require(media_reader_ready(), "media reader unavailable")
+        if apply is not None:
+            require(media_reader_ready(), "media reader unavailable")
         if _protected is None:
             _protected = inbound_media(s3, [group.digest])
         require(group.digest not in _protected, "media already targeted by URL markers")
+    if apply is None:
+        return {"verified": len(direct), "candidate_bytes": saving}
     if not resume:
         save(apply, group, body, metadata, visibility)
     if not exists:
@@ -355,6 +356,8 @@ def compact(s3, group, *, apply=None, rollback=None, _protected=None):
             IfNoneMatch="*",
         )
     require(verify_target(s3, group, body), "target unavailable")
+    if group.kind == "shared":
+        require(media_reader_ready(), "media reader changed during migration")
     require(refs.reader_supports_content_references(SERVER), "reader changed during migration")
     attempted = []
     try:
@@ -394,11 +397,12 @@ def run_batch(s3, groups, *, apply=None, rollback=None):
             "expected a private recovery directory",
         )
     protected = None
-    if apply is not None and groups[0].kind == "shared":
-        require(
-            media_reader_ready() and refs.reader_supports_content_references(SERVER),
-            "readers unavailable",
-        )
+    if rollback is None and groups[0].kind == "shared":
+        if apply is not None:
+            require(
+                media_reader_ready() and refs.reader_supports_content_references(SERVER),
+                "readers unavailable",
+            )
         protected = inbound_media(s3, digests)
         require(not protected.intersection(digests), "media already targeted by URL markers")
     for group in groups:

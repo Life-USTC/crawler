@@ -285,6 +285,8 @@ def test_no_media_marker_without_readiness(shared, monkeypatch, tmp_path):
 def test_no_indirect_media_chain(shared, tmp_path):
     shared.items[c.PREFIX + URLS[1]] = (SHA.encode(), c.refs.REFERENCE_TYPE, c.marker(MEDIA, BODY))
     with pytest.raises(c.Conflict, match="already targeted"):
+        c.compact(shared, SHARED)
+    with pytest.raises(c.Conflict, match="already targeted"):
         c.compact(shared, SHARED, apply=tmp_path / "receipt")
     assert not shared.writes
 
