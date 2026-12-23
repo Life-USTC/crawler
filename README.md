@@ -387,7 +387,10 @@ GitHub Actions 使用锁定依赖执行相同检查。
 `uv sync --locked --no-dev`，定时任务使用该环境的 `ustc-r2-images` 命令。
 将桶级读写凭据保存在仓库外、权限为 0600 的 JSON 文件中。字段为 `account`、`bucket`、
 `access_key`、`secret`。桶名为 `life-ustc-publications`。每次运行签发只允许对
-`publications/images/url-sha256/` 执行 HeadObject 和 PutObject 的短期会话。
+`publications/images/url-sha256/` 执行 HeadObject 和 PutObject 的短期会话。任务用独立的
+只读会话检查共享目标的元数据，范围为 `publications/images/sha256/` 和
+`publications/media/sha256/`。启用 `--share-exact-images` 后，写入会话也可向
+`publications/images/sha256/` 创建对象。
 
 ```bash
 ustc-r2-images --data-dir data --credentials "$HOME/.config/life-ustc/crawler-r2.json" --limit 60 --budget 210
@@ -415,8 +418,8 @@ HTTPS 下载中断时，如果原站提供固定长度、强 ETag 和字节范�
 如果剩余时间不足以等到下次请求，任务会提前结束本轮。
 
 直传前会检查 JPEG 主图的帧、扫描段和结束标记，避免把只有缩略图完整的截断文件上传到 R2。
-校验失败会记录为 `invalid_image`。已有对象只按大小和声明的图片类型判断是否归档，
-这项检查无法证明图片可完整解码。直传任务不会覆盖已有对象。
+校验失败会记录为 `invalid_image`。已有的直接图片对象按大小和声明的媒体类型确认，
+已有引用则校验目标的类型、大小、元数据和 ETag。直传任务不会覆盖已有对象。
 
 #### 直传前压缩图片
 
@@ -462,6 +465,19 @@ JPEG 或 PNG 可使用质量 85 的 WebP。编码按 EXIF 调整方向，保留 
 引用只指向直接存储的图片。输出的 `shared_images` 和 `shared_bytes_saved` 分别统计本轮
 新建引用数量与扣除引用正文后节省的字节数。保留被引用的对象，停用写入选项后也要继续
 支持读取历史引用。索引丢失仅影响后续复用。
+
+Server 的图片读取接口发布 `sha256-v2` 支持后，可以独立启用 `--share-exact-images`。
+任务启动时会通过公开接口确认支持情况。未转换且大于 64 字节、最多 10 MiB 的栅格原图
+按内容 SHA-256 存储，原 URL 对应的对象写入指向该内容的 64 字节引用。开启压缩时仍遵守
+原有大小限制，产生有效转换的图片沿用压缩归档规则。已有对象保持原样。
+
+如接受图片引用随媒体的公开状态变化，可以额外启用 `--reuse-public-image-media`。任务仅在
+公开媒体接口返回完全相同的内容时复用媒体对象，否则使用按内容存储的图片对象。媒体失去最后
+一个公开引用后，指向它的图片引用也无法读取，任务复查时会将其记录为 `existing_invalid` 并保留
+现有引用。默认使用独立的图片对象，公开权限由原 URL 决定。
+
+启用精确复用时，`shared_images` 统计本轮新建引用，`shared_bytes_saved` 以直接保存相同图片为
+基准，扣除本轮新建的内容对象与引用正文。首次存储一个新内容会增加 64 字节。
 
 #### 兼容旧版的服务端归档命令
 
