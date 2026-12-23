@@ -24,6 +24,7 @@ image-compression = ["pillow>=12.3.0"]
 
 [project.scripts]
 ustc-r2-images = "ustc_crawler.sync.r2_images:main"
+ustc-r2-compact = "ustc_crawler.sync.image_compaction:main"
 ustc-crawler = "ustc_crawler.cli:main"
 
 [project.urls]
