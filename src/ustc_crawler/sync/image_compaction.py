@@ -2,12 +2,13 @@
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -210,10 +211,14 @@ def verify_target(s3, group, body):
     return True
 
 
-def save(path, group, body, metadata):
+def save(path, group, body, metadata, visibility):
     # Flush a single independent copy and the exact group before the first PUT.
     with tempfile.NamedTemporaryFile(dir=path.parent) as f:
-        f.write(json.dumps([asdict(group), metadata], sort_keys=True).encode() + b"\n" + body)
+        f.write(
+            json.dumps([asdict(group), metadata, visibility], sort_keys=True).encode()
+            + b"\n"
+            + body
+        )
         f.flush()
         os.fsync(f.fileno())
         os.link(f.name, path)
@@ -230,16 +235,21 @@ def load(path, group):
         "expected private recovery file",
     )
     with path.open("rb") as f:
-        saved, metadata = json.loads(f.readline(8192))
+        saved, metadata, visibility = json.loads(f.readline(8192))
         require(
             saved == json.loads(json.dumps(asdict(group))) and set(metadata) == set(group.sources),
             "recovery group mismatch",
+        )
+        require(
+            set(visibility) == set(group.sources)
+            and all(v == 200 or (k == "media" and v == 404) for k, v in visibility.items()),
+            "unexpected recovery visibility",
         )
         for url, custom in metadata.items():
             require(group.valid_meta(url, custom), "unexpected recovery metadata")
         data = f.read(refs.CONTENT_SHARED_MAX + 1)
     group.verify(data)
-    return data, metadata
+    return data, metadata, visibility
 
 
 def restore(s3, group, body, metadata, urls):
@@ -303,7 +313,8 @@ def compact(s3, group, *, apply=None, rollback=None, _protected=None):
     """Dry-run by default. Each action is scoped to one reviewed content digest."""
     require(apply is None or rollback is None, "conflicting operations")
     if rollback is not None:
-        restore(s3, group, *load(rollback, group), group.sources)
+        body, metadata, _ = load(rollback, group)
+        restore(s3, group, body, metadata, group.sources)
         return {"restored": len(group.sources)}
     if apply is not None:
         require(
@@ -311,9 +322,8 @@ def compact(s3, group, *, apply=None, rollback=None, _protected=None):
             "reader has not deployed content references",
         )
     resume = apply is not None and apply.exists()
-    body, metadata = load(apply, group) if resume else (None, {})
+    body, metadata, visibility = load(apply, group) if resume else (None, {}, {})
     direct = []
-    visibility = {}
     for url in group.sources:
         data = source(s3, group, url, body, metadata)
         if data is None:
@@ -321,7 +331,8 @@ def compact(s3, group, *, apply=None, rollback=None, _protected=None):
         else:
             body = data
             direct.append(url)
-        visibility[url] = public(url, group.mime, body)
+        status = public(url, group.mime, body, after_write=data is None)
+        require(visibility.setdefault(url, status) == status, "public visibility changed")
     exists = verify_target(s3, group, body)
     saving = (len(body) - 64) * len(direct) - (0 if exists else len(body))
     require(saving > 0 or (resume and exists and not direct), "no net saving")
@@ -333,7 +344,7 @@ def compact(s3, group, *, apply=None, rollback=None, _protected=None):
             _protected = inbound_media(s3, [group.digest])
         require(group.digest not in _protected, "media already targeted by URL markers")
     if not resume:
-        save(apply, group, body, metadata)
+        save(apply, group, body, metadata, visibility)
     if not exists:
         put(
             s3,
@@ -404,6 +415,15 @@ def run_batch(s3, groups, *, apply=None, rollback=None):
         yield {"sha256": group.digest, **result}
 
 
+@contextmanager
+def writer_window(root):
+    # Use the running archiver's existing lock, never accidentally create a
+    # fresh lock in a misspelled directory.
+    with (root / "r2-images.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--account", required=True, type=str)
@@ -415,7 +435,13 @@ def main():
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--apply", type=Path, metavar="RECOVERY_DIR")
     action.add_argument("--rollback", type=Path, metavar="RECOVERY_DIR")
+    parser.add_argument(
+        "--data-dir", type=Path, help="Existing archiver data directory for exclusive writes"
+    )
     args = parser.parse_args()
+    writes = args.apply or args.rollback
+    if writes and not args.data_dir:
+        parser.error("writes require --data-dir")
     if not re.fullmatch("[0-9a-f]{32}", args.account):
         parser.error("invalid account")
     with args.manifest.open("rb") as f:
@@ -433,8 +459,9 @@ def main():
             s3={"addressing_style": "path"},
         ),
     )
-    for result in run_batch(s3, groups, apply=args.apply, rollback=args.rollback):
-        print(json.dumps(result), flush=True)
+    with writer_window(args.data_dir) if writes else nullcontext():
+        for result in run_batch(s3, groups, apply=args.apply, rollback=args.rollback):
+            print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":

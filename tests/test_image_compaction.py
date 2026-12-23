@@ -66,6 +66,7 @@ def bucket(monkeypatch):
                 c.refs.content_target_key(meta["target-kind"], data.decode())
             ]
         assert (data, content) == (BODY, MIME)
+        return 200
 
     monkeypatch.setattr(c, "public", public)
     return b
@@ -347,3 +348,36 @@ def test_manifest_cli_defaults_to_dry_run(bucket, tmp_path, monkeypatch, capsys)
     c.main()
     assert not bucket.writes
     assert json.loads(capsys.readouterr().out)["verified"] == 2
+
+
+def test_resume_requires_original_public_visibility(shared, tmp_path, monkeypatch):
+    path = tmp_path / "receipt"
+
+    def interrupt(key, *args, after_write=False):
+        if key == "media" and after_write:
+            raise KeyboardInterrupt
+        return 200
+
+    monkeypatch.setattr(c, "public", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        c.compact(shared, SHARED, apply=path)
+    assert shared.items[MEDIA.target][1] == c.refs.REFERENCE_TYPE
+
+    def withdrawn(key, *args, after_write=False):
+        assert after_write
+        return 404 if key == "media" else 200
+
+    monkeypatch.setattr(c, "public", withdrawn)
+    with pytest.raises(c.Conflict, match="visibility changed"):
+        c.compact(shared, SHARED, apply=path)
+    assert len(shared.writes) == 3
+
+
+def test_exclusive_archiver_lock(tmp_path):
+    with pytest.raises(FileNotFoundError), c.writer_window(tmp_path):
+        pytest.fail("must not create a new lock")
+    (tmp_path / "r2-images.lock").touch()
+    with c.writer_window(tmp_path), pytest.raises(BlockingIOError), c.writer_window(tmp_path):
+        pytest.fail("concurrent migration")
+    with c.writer_window(tmp_path):
+        pass

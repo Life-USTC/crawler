@@ -512,7 +512,9 @@ uv run ustc-r2-compact --account "$ACCOUNT_ID" --profile "$PROFILE" --target ima
 ```
 
 确认读端已全量部署，并核对预检的 `candidate_bytes` 后，用相同参数追加
-`--apply recovery`。首次运行先用一个小组。命令在写入前探测线上读取能力，
+`--data-dir <归档任务数据目录> --apply recovery`。命令独占该目录内已有的 `r2-images.lock`。
+ETag 无法识别只改元数据的写入，操作前还须暂停其他机器或其他目录下的写入任务。
+首次运行先用一个小组。命令在写入前探测线上读取能力，
 按内容摘要在私有目录中持久化原始字节、对象元数据和清单，使用条件写入并回读验证。
 `net_payload_bytes_saved` 只统计本次调用产生的净载荷变化，不含元数据及本地恢复文件。
 
