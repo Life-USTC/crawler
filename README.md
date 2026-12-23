@@ -410,7 +410,8 @@ HTTPS 下载中断时，如果原站提供固定长度、强 ETag 和字节范�
 
 ```bash
 uv sync --locked --no-dev --extra image-compression
-ustc-r2-images --data-dir data --credentials "$HOME/.config/life-ustc/crawler-r2.json" --compress-images
+ustc-r2-images --data-dir data --credentials "$HOME/.config/life-ustc/crawler-r2.json" \
+  --compress-images --max-origin-mib 10
 ```
 
 可以逐张审核照片后传入 `--photo-approvals photo-approvals.json`。该文件是 JSON 对象，键为登记的
@@ -426,6 +427,12 @@ JPEG 或 PNG 可使用质量 85 的 WebP。编码按 EXIF 调整方向，保留 
 上传使用存储图的媒体类型、长度和校验和，原始归档文件保留原样。编码未产生合格结果时，8 MiB
 以内的原图照常直传。超过上限时记为 `compression_limit`，清理本轮暂存文件并按历史失败规则
 在 30 天后重试。已有 R2 对象继续沿用之前的版本。
+
+自动归档从旧的 10 MiB 下载上限切换到压缩模式时，可同时加上 `--max-origin-mib 10`。
+该参数限制本轮新获取或复制到暂存目录的原图，包含断线后的分段续传。输入超过上限时记为
+`too_large`，沿用历史退避。已有的 R2 图片和已完成的暂存文件可按原有规则复用。
+使用显式上限时保留现有超限记录的重试时间，即使本地数据库尚无记录下载上限的游标。
+需要归档更大图片时，可审核原图并在单独运行中显式提高上限。
 
 #### 复用相同图片
 
