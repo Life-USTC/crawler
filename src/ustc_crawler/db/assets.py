@@ -19,22 +19,35 @@ class PublicAsset:
     local_path: str | None
     mime_type: str | None
     size: int
+    sha256: str | None = None
 
 
-def _linked_assets(session: Session, links: FromClause) -> Iterator[tuple[str, PublicAsset]]:
+def _linked_assets(
+    session: Session, links: FromClause, *, larger_than: int | None = None
+) -> Iterator[tuple[str, PublicAsset]]:
     # Resolve by primary key before filtering access. Even a failed or private
     # current row takes precedence over a previously public HTTP download.
     current = aliased(Asset)
     http_url = literal("http:") + func.substr(links.c.url, len("https:") + 1)
-    rows = session.execute(
-        select(links.c.owner, links.c.url, Asset.url, Asset.local_path, Asset.mime_type, Asset.size)
+    query = (
+        select(
+            links.c.owner,
+            links.c.url,
+            Asset.url,
+            Asset.local_path,
+            Asset.mime_type,
+            Asset.size,
+            Asset.sha256,
+        )
         .select_from(links)
         .outerjoin(current, current.url == links.c.url)
         .join(Asset, Asset.url == func.coalesce(current.url, http_url))
         .where(Asset.status == "ok", Asset.access_mode == "public")
         .order_by(links.c.url)
     )
-    for owner, url, stored_url, path, mime, size in rows:
+    if larger_than is not None:
+        query = query.where(Asset.size > larger_than)
+    for owner, url, stored_url, path, mime, size, digest in session.execute(query):
         # Only canonical campus upgrades are aliases. Preserve the exact path,
         # query and port, and always use the article's link on the wire.
         if stored_url != url and (
@@ -43,7 +56,7 @@ def _linked_assets(session: Session, links: FromClause) -> Iterator[tuple[str, P
             or normalize_url(stored_url) != url
         ):
             continue
-        yield owner, PublicAsset(url, path, mime, size)
+        yield owner, PublicAsset(url, path, mime, size, digest)
 
 
 def downloaded_documents(session: Session, urls: set[str]) -> list[PublicAsset]:
@@ -77,14 +90,25 @@ def article_assets(
 
 
 def public_article_assets(
-    session: Session, legacy_urls: set[str], tracked_urls: set[str]
+    session: Session,
+    legacy_urls: set[str],
+    tracked_urls: set[str],
+    *,
+    larger_than: int | None = None,
 ) -> dict[tuple[bool, str], list[PublicAsset]]:
     """Read each kind of ownership in bulk, including shared documents."""
     result: dict[tuple[bool, str], list[PublicAsset]] = {}
     if legacy_urls:
         # Older archives only recorded the page that first fetched a file.
-        rows = session.execute(
-            select(Asset.source_url, Asset.url, Asset.local_path, Asset.mime_type, Asset.size)
+        query = (
+            select(
+                Asset.source_url,
+                Asset.url,
+                Asset.local_path,
+                Asset.mime_type,
+                Asset.size,
+                Asset.sha256,
+            )
             .where(
                 Asset.source_url.in_(legacy_urls),
                 Asset.status == "ok",
@@ -92,14 +116,16 @@ def public_article_assets(
             )
             .order_by(Asset.url)
         )
-        for owner, url, path, mime, size in rows:
-            result.setdefault((False, owner), []).append(PublicAsset(url, path, mime, size))
+        if larger_than is not None:
+            query = query.where(Asset.size > larger_than)
+        for owner, url, path, mime, size, digest in session.execute(query):
+            result.setdefault((False, owner), []).append(PublicAsset(url, path, mime, size, digest))
     if tracked_urls:
         links = (
             select(ArticleAsset.article_url.label("owner"), ArticleAsset.asset_url.label("url"))
             .where(ArticleAsset.article_url.in_(tracked_urls))
             .subquery()
         )
-        for owner, asset in _linked_assets(session, links):
+        for owner, asset in _linked_assets(session, links, larger_than=larger_than):
             result.setdefault((True, owner), []).append(asset)
     return result
