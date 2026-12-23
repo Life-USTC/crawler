@@ -1124,6 +1124,102 @@ class HtmlToMarkdownTests(unittest.TestCase):
         )
         self.assertIn(rf"![文本框\:l]({local})", md)
 
+    def test_webplus_photo_story_wraps_news_lines_and_caption(self) -> None:
+        src = "https://dept.ustc.edu.cn/_upload/article/images/news.jpg"
+        first = "在学校举行的研讨会上，老师和同学们围绕实验室的研究工作展开交流。"
+        second = "参加活动的老师与同学分享设计思路，讨论了下一阶段的实验计划。"
+        caption = "（图为师生正在热烈讨论）"
+        for split in (False, True):
+            with self.subTest(split=split):
+                lines = [
+                    f'<pre>    <font style="FONT-SIZE: 10.5pt">{first}</font></pre>',
+                    f"<pre>{second}</pre>",
+                    f'<pre><img src="{src}"></pre>',
+                    f"<pre>     {caption}</pre>",
+                ]
+                body = ('</div><div class="Custom_UnionStyle">' if split else "").join(lines)
+                html = f'<div class="wp_articlecontent"><div class="Custom_UnionStyle">{body}</div></div>'
+                md = html_to_markdown(
+                    html, base_url=src, image_sources={image_source_hash(src): src}
+                )
+                rendered = BeautifulSoup(MarkdownIt().render(md), "html.parser")
+                self.assertEqual(
+                    [p.get_text() for p in rendered.find_all("p")], [first, second, "", caption]
+                )
+                self.assertEqual(rendered.img["src"], local_image_url(src))
+                self.assertIsNone(rendered.pre)
+
+    def test_webplus_prose_preserves_breaks_and_requires_registered_photo(self) -> None:
+        src = "https://dept.ustc.edu.cn/news.jpg"
+        first = "同学们带来了精心准备的节目，老师也来到现场，<br>与大家一起分享喜悦。"
+        second = "活动结束后，师生们一起合影留念，一同记录下这次难忘的活动。"
+        html = (
+            '<div class="wp_articlecontent"><div class="cas_content">'
+            f"<pre>{first}</pre><pre>&nbsp;</pre><pre>{second}</pre>"
+            f'<pre><img src="{src}"></pre></div></div>'
+        )
+        baseline = html_to_markdown(html, base_url=src, image_sources={})
+        self.assertIn("```", baseline)
+        result = html_to_markdown(html, base_url=src, image_sources={image_source_hash(src): src})
+        rendered = BeautifulSoup(MarkdownIt().render(result), "html.parser")
+        self.assertIsNone(rendered.pre)
+        self.assertEqual(len(rendered.find_all("br")), 1)
+        self.assertEqual(rendered.find_all("p")[1].get_text(), second)
+
+    def test_webplus_photo_story_keeps_ambiguous_preformatted_blocks(self) -> None:
+        src = "https://dept.ustc.edu.cn/_upload/article/images/news.jpg"
+        first = "在学校举行的研讨会上，老师和同学们围绕实验室的研究工作展开交流。"
+        photo = f'<pre><img src="{src}"></pre>'
+        layout = '<div class="wp_articlecontent"><div class="Custom_UnionStyle">{}</div></div>'
+        for block in [
+            "<pre><code>示例代码</code></pre>",
+            '<pre class="source">逐行展示程序。</pre>',
+            '<pre><font style="color:red">特意强调的文字。</font></pre>',
+            "<pre>院系名称    报名人数</pre>",
+            "<pre>第一列\t第二列</pre>",
+            "<pre>第一行\n第二行</pre>",
+            "<pre>1. 会议主要议题</pre>",
+            "<pre>示例 = 计算(数字)</pre>",
+            "<pre>打印(文字)</pre>",
+            "<pre>数据<br>----</pre>",
+            "<pre><br>说明文字<br></pre>",
+            "<pre>说明文字<br></pre>",
+            "<pre>如果 输入 小于 零 则 返回</pre>",
+            "<pre>项目　上午　下午<br>实训　八人　十人</pre>",
+            "<pre>实验结果如下：<br>1. 示例</pre>",
+            "<pre>一、会议主要议题</pre>",
+            "<pre>    print('中文')</pre>",
+            "<pre hidden>这段话不应作为可见文字。</pre>",
+            '<pre><a href="/more">原始资料</a></pre>',
+            "<pre><!--注-->一段注释</pre>",
+            "<table><tr><td><pre>表内有单独的说明文字。</pre></td></tr></table>",
+        ]:
+            with self.subTest(block=block):
+                html = layout.format(f"<pre>{first}</pre><pre>{first}</pre>{photo}{block}")
+                md = html_to_markdown(
+                    html, base_url=src, image_sources={image_source_hash(src): src}
+                )
+                rendered = BeautifulSoup(MarkdownIt().render(md), "html.parser")
+                self.assertIsNone(rendered.find(["h2", "ol"]))
+                if block.startswith("<table>"):
+                    self.assertIn("表内有单独的说明文字。", rendered.get_text())
+                else:
+                    self.assertEqual(
+                        [pre.get_text().strip() for pre in rendered.select("pre")[:2]],
+                        [first, first],
+                    )
+        for html in [
+            layout.format(f"<pre>{first}</pre>{photo}"),
+            layout.format(f"<pre>{first}</pre><pre>{first}</pre>") + layout.format(photo),
+            layout.format(f"<pre>{first}</pre><pre>{first}</pre>{photo}").replace(
+                "Custom_UnionStyle", "code-samples"
+            ),
+        ]:
+            self.assertIn(
+                "```",
+                html_to_markdown(html, base_url=src, image_sources={image_source_hash(src): src}),
+            )
+
     def test_webplus_standalone_photo_blocks_render_in_article_order(self) -> None:
         base = "http://campus.ustc.edu.cn/story/"
         first = "https://campus.ustc.edu.cn/_upload/article/images/first.jpg"
