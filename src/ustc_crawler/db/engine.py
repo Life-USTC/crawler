@@ -26,11 +26,23 @@ class Database:
     Alembic revisions in ``alembic/`` rather than hidden runtime fallbacks.
     """
 
-    def __init__(self, path: str | Path, *, create_schema: bool = True) -> None:
+    def __init__(
+        self, path: str | Path, *, create_schema: bool = True, read_only: bool = False
+    ) -> None:
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if read_only:
+            if create_schema:
+                raise ValueError("cannot create a read-only database")
+            url = URL.create(
+                "sqlite",
+                database=self.path.resolve().as_uri(),
+                query={"mode": "ro", "uri": "true"},
+            )
+        else:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            url = URL.create("sqlite", database=str(self.path))
         self.engine = create_engine(
-            URL.create("sqlite", database=str(self.path)),
+            url,
             connect_args={"check_same_thread": False, "timeout": 30},
             pool_size=1,
             max_overflow=0,
