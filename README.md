@@ -307,6 +307,8 @@ workflow 记录 `124`。后两种情况会先等待写入停止，执行 WAL che
 这种附件，会保留原样并推迟发送，其他工作继续处理。摘要中的
 `deferred_large_attachments`、`deferred_large_attachment_events` 和
 `deferred_large_attachment_batches` 记录这些推迟项。
+附件记录以定时任务使用的 outbox 中通过校验的投递回执为准。通过其他队列归档、此处缺少回执的
+大附件也会暂缓，文章继续使用原站链接。
 可以在解除限制后继续投递旧队列，并用 `sync-backfill` 从本地归档重新入队遗漏的附件。
 
 旧事件不符合当前必填字段（例如 `imageSources`）时，重新入队失败批次无法重建其
