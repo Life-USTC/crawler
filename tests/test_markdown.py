@@ -15,6 +15,51 @@ from ustc_crawler.markdown import (
 
 
 class HtmlToMarkdownTests(unittest.TestCase):
+    def test_matching_chsi_migrated_image_source_is_registered_and_rendered(self) -> None:
+        base = "https://som.ustc.edu.cn/news/2020/0607/article.htm"
+        stale = "W020100607391200473258.do?method=downFile&id=24711522"
+        source = "https://yz.chsi.com.cn/news/file.do?id=24711522&method=downFile"
+        html = (
+            '<p><img src="' + stale + '" oldsrc="' + stale + '" '
+            '_fcksavedurl="http://yz.chsi.com.cn/news/file.do?method=downFile&amp;id=24711522" '
+            'alt="" title=""></p>'
+        )
+
+        self.assertEqual(image_source_urls(html, base_url=base), (source,))
+        self.assertEqual(
+            html_to_markdown(
+                html,
+                base_url=base,
+                image_sources={image_source_hash(source): source},
+                strict_image_sources=True,
+            ),
+            f"![]({local_image_url(source)})",
+        )
+
+    def test_chsi_migrated_image_source_requires_exact_matching_ids_and_target(self) -> None:
+        base = "https://som.ustc.edu.cn/news/2020/0607/article.htm"
+        stale = "W020100607391200473258.do?method=downFile&id=24711522"
+        saved = "http://yz.chsi.com.cn/news/file.do?method=downFile&amp;id=24711522"
+        expected = f"{base.rsplit('/', 1)[0]}/W020100607391200473258.do?id=24711522&method=downFile"
+        variants = (
+            saved.replace("24711522", "24711523"),
+            saved.replace("yz.chsi.com.cn", "chsi.com.cn"),
+            saved + "&download=1",
+            saved + "#image",
+            saved.replace("http://", "http://user@"),
+            "http://yz.chsi.com.cn:80/news/file.do?method=downFile&amp;id=24711522",
+        )
+        for target in variants:
+            html = f'<p><img src="{stale}" oldsrc="{stale}" _fcksavedurl="{target}"></p>'
+            with self.subTest(target=target):
+                self.assertEqual(image_source_urls(html, base_url=base), (expected,))
+
+        mismatched_oldsrc = (
+            f'<p><img src="{stale}" oldsrc="{stale.replace("24711522", "24711523")}" '
+            f'_fcksavedurl="{saved}"></p>'
+        )
+        self.assertEqual(image_source_urls(mismatched_oldsrc, base_url=base), (expected,))
+
     def test_join_bold_fragments_without_inventing_spaces_or_consuming_literal_stars(self) -> None:
         md = html_to_markdown(
             "<p><b>2026</b><strong>03</strong> · <b>Post</b><strong>doctoral</strong> · "

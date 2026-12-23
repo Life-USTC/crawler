@@ -18,7 +18,7 @@ from ustc_crawler.extract import (
     zhc_rolling_detail_matches,
     zhc_rolling_listing_items,
 )
-from ustc_crawler.markdown import image_source_urls, local_image_url
+from ustc_crawler.markdown import image_source_hash, image_source_urls, local_image_url
 from ustc_crawler.sync.models import build_publication
 
 SUZHOU_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_article.html"
@@ -26,6 +26,31 @@ SUZHOU_ENGLISH_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_english_ar
 
 
 class ExtractTests(unittest.TestCase):
+    def test_verified_chsi_migrated_image_is_the_registered_publication_source(self) -> None:
+        article_url = "https://som.ustc.edu.cn/news/2020/0607/article.htm"
+        stale = "W020100607391200473258.do?method=downFile&id=24711522"
+        source = "https://yz.chsi.com.cn/news/file.do?id=24711522&method=downFile"
+        html = (
+            "<html><head><title>Sample article</title></head><body>"
+            '<div class="arti_title">Sample article</div>'
+            '<div class="wp_articlecontent"><p>正文。</p><p>'
+            f'<img src="{stale}" oldsrc="{stale}" '
+            '_fcksavedurl="http://yz.chsi.com.cn/news/file.do?method=downFile&amp;id=24711522" '
+            'alt="" title=""></p></div></body></html>'
+        )
+
+        page = extract_page(article_url, html, source_id="unit-som-ustc-edu-cn")
+        self.assertIsNotNone(page.article)
+        assert page.article is not None
+        self.assertEqual([image.url for image in page.article.images], [source])
+        self.assertIn(local_image_url(source), page.article.body_markdown)
+        self.assertEqual(image_source_urls(page.article.body_html, base_url=article_url), (source,))
+        self.assertIn(f'oldsrc="{stale.replace("&", "&amp;")}"', page.article.body_html)
+        self.assertEqual(
+            {image_source_hash(image.url): image.url for image in page.article.images},
+            {image_source_hash(source): source},
+        )
+
     @staticmethod
     def _office_viewer(
         target: str, *, viewer: str = "https://view.officeapps.live.com/op/view.aspx"
