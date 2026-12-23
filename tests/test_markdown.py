@@ -1137,6 +1137,21 @@ class HtmlToMarkdownTests(unittest.TestCase):
                 )
                 self.assertIsNone(BeautifulSoup(MarkdownIt().render(md), "html.parser").img)
 
+    def test_webplus_registered_legacy_gif_icon_stays_in_its_pre_block(self) -> None:
+        base = "https://campus.ustc.edu.cn/story/"
+        icon = "https://campus.ustc.edu.cn/__local/A/B/C/1234_FFFFFFFF_80.gif"
+        md = html_to_markdown(
+            f'<div class="wp_articlecontent"><pre><img src="{icon}"></pre></div>',
+            base_url=base,
+            image_sources={image_source_hash(icon): icon},
+            strict_image_sources=True,
+        )
+        rendered = BeautifulSoup(MarkdownIt().render(md), "html.parser")
+        self.assertEqual(
+            rendered.select_one("pre code").get_text(), f"![]({local_image_url(icon)})\n"
+        )
+        self.assertIsNone(rendered.img)
+
     def test_image_tables_do_not_turn_into_code_in_layout_wrappers(self) -> None:
         url = "https://example.ustc.edu.cn/photo.jpg"
         local = local_image_url(url)
