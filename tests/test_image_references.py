@@ -64,7 +64,9 @@ def test_same_payload_one_direct_copy_and_no_chains(archive):
     assert bucket.exists(THIRD)
 
 
-@pytest.mark.parametrize("change", ["missing", "etag", "digest", "chain", "size"])
+@pytest.mark.parametrize(
+    "change", ["missing", "etag", "digest", "chain", "size", "no_size", "no_etag", "no_metadata"]
+)
 def test_target_must_be_current_direct_identical_payload(archive, change):
     bucket, objects = archive
     store(bucket, FIRST)
@@ -72,6 +74,12 @@ def test_target_must_be_current_direct_identical_payload(archive, change):
     first = objects[images.PREFIX + FIRST]
     if change == "missing":
         del objects[images.PREFIX + FIRST]
+    elif change == "no_size":
+        del first["ContentLength"]
+    elif change == "no_etag":
+        first["ETag"] = None
+    elif change == "no_metadata":
+        first["Metadata"] = None
     elif change == "etag":
         first["ETag"] = "2" * 32
     elif change == "digest":

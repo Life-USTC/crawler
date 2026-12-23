@@ -40,21 +40,27 @@ class ImageIndex:
 def target_etag(info, metadata):
     if not info or info.get("ContentType") != "image/webp":
         return None
-    if not 0 < info["ContentLength"] <= MAX_SHARED:
+    size = info.get("ContentLength")
+    etag = info.get("ETag")
+    remote = info.get("Metadata")
+    if type(size) is not int or not 0 < size <= MAX_SHARED:
+        return None
+    if not isinstance(etag, str) or not isinstance(remote, dict):
         return None
     for key in ("original-sha256", "stored-sha256"):
         digest = metadata.get(key, "")
-        if not HASH.fullmatch(digest) or info.get("Metadata", {}).get(key) != digest:
+        if not isinstance(digest, str) or not HASH.fullmatch(digest) or remote.get(key) != digest:
             return None
-    etag = info.get("ETag", "").strip('"')
+    etag = etag.strip('"')
     return etag if re.fullmatch("[0-9a-f]{32}", etag) else None
 
 
 def reference_target(info):
     if info.get("ContentType") != REFERENCE_TYPE or info.get("ContentLength") != 64:
         return None
-    target = info.get("Metadata", {}).get("image-ref", "")
-    return target if HASH.fullmatch(target) else None
+    meta = info.get("Metadata")
+    target = meta.get("image-ref") if isinstance(meta, dict) else None
+    return target if isinstance(target, str) and HASH.fullmatch(target) else None
 
 
 def reference_metadata(info, metadata, body, target):
