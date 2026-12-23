@@ -287,6 +287,15 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument("--data-dir", default="data", type=_path)
     report.add_argument("--output", default="data/exports/source-report.json", type=_path)
 
+    attachment_storage = sub.add_parser(
+        "report-attachment-storage",
+        help="measure local public document originals larger than 32 MiB",
+    )
+    _sync_storage_args(attachment_storage)
+    attachment_storage.add_argument(
+        "--limit", type=int, default=25, help="maximum largest objects and skipped examples to show"
+    )
+
     cleanup = sub.add_parser(
         "cleanup-data",
         help="remove misclassified blocked-host articles and orphan media (dry-run by default)",
@@ -518,6 +527,14 @@ def _ingestion_server(parser: argparse.ArgumentParser, args: argparse.Namespace)
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "report-attachment-storage":
+        from .sync.attachment_storage import attachment_storage_report
+
+        if args.limit < 0:
+            parser.error("--limit must be nonnegative")
+        summary = attachment_storage_report(Path(args.db), Path(args.data_dir), limit=args.limit)
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
     if args.command == "wechat":
         from .wechat.cli import run
 

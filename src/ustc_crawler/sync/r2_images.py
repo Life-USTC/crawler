@@ -28,6 +28,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from ..archive_paths import archive_path
 from ..http import USER_AGENT, _bounded_content_length
+from . import image_encoding, image_references
 from .image_archive import HASH, RASTER_TYPES, LocalImage, _origin_retry_at
 
 MAX_BYTES = 192 * 1024**2
@@ -83,15 +84,31 @@ class ImageBucket:
             ),
         )
 
-    def exists(self, digest: str) -> bool:
+    index: image_references.ImageIndex | None = None
+    shared_bytes_saved = 0
+    shared_images = 0
+
+    def _head(self, digest: str):
         if not HASH.fullmatch(digest):
             raise ValueError("Invalid image id")
         try:
             info = self.s3.head_object(Bucket=BUCKET, Key=PREFIX + digest)
         except ClientError as exc:
             if exc.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
-                return False
+                return None
             raise
+        return info
+
+    def exists(self, digest: str) -> bool:
+        info = self._head(digest)
+        if info is None:
+            return False
+        if target := image_references.reference_target(info):
+            meta = info["Metadata"]
+            etag = image_references.target_etag(self._head(target), meta)
+            if etag and etag == meta.get("target-etag"):
+                return True
+            raise OriginError("existing_invalid")
         size = info.get("ContentLength")
         mime = info.get("ContentType")
         if not (
@@ -104,9 +121,48 @@ class ImageBucket:
             raise OriginError("existing_invalid")
         return True
 
-    def put(self, digest: str, body: bytes | mmap.mmap, mime: str) -> str:
+    def put(
+        self,
+        digest: str,
+        body: bytes | mmap.mmap,
+        mime: str,
+        *,
+        metadata: dict[str, str] | None = None,
+    ) -> str:
         if not HASH.fullmatch(digest) or not 0 < len(body) <= MAX_BYTES or mime not in RASTER_TYPES:
             raise ValueError("Invalid image upload")
+        index = self.index
+        if (
+            index
+            and metadata
+            and mime == "image/webp"
+            and 64 < len(body) <= image_references.MAX_SHARED
+        ):
+            if (
+                not HASH.fullmatch(metadata.get("original-sha256", ""))
+                or metadata.get("stored-sha256") != hashlib.sha256(body).hexdigest()
+            ):
+                raise ValueError("Invalid shared image metadata")
+            target = index.lookup(metadata)
+            if target and target != digest:
+                ref = image_references.reference_metadata(
+                    self._head(target), metadata, body, target
+                )
+                if ref:
+                    status = self._put(
+                        digest, target.encode("ascii"), image_references.REFERENCE_TYPE, ref
+                    )
+                    if status == "archived":
+                        self.shared_images += 1
+                        self.shared_bytes_saved += len(body) - 64
+                    return status
+            status = self._put(digest, body, mime, metadata)
+            if status == "archived":
+                index.remember(metadata, digest, len(body))
+            return status
+        return self._put(digest, body, mime, metadata)
+
+    def _put(self, digest, body, mime, metadata):
         try:
             self.s3.put_object(
                 Bucket=BUCKET,
@@ -115,6 +171,7 @@ class ImageBucket:
                 ContentLength=len(body),
                 ContentType=mime,
                 IfNoneMatch="*",
+                Metadata=metadata or {},
                 ContentMD5=base64.b64encode(
                     hashlib.md5(body, usedforsecurity=False).digest()
                 ).decode(),
@@ -595,7 +652,20 @@ def prepare_spool(crawler, root, url, host, spool):
         tmp.unlink(missing_ok=True)
 
 
-def put_spool(bucket, spool, digest):
+def _put_image(bucket, digest, body, *, compress, approved_photo_sha256):
+    mime = raster_type(body)
+    if compress:
+        encoded = image_encoding.encode_for_archive(
+            body, mime, approved_photo_sha256=approved_photo_sha256
+        )
+        if encoded is not None:
+            return bucket.put(digest, encoded.body, encoded.mime, metadata=encoded.metadata)
+        if len(body) > image_encoding.MAX_STORED_BYTES:
+            raise OriginError("compression_limit")
+    return bucket.put(digest, body, mime)
+
+
+def put_spool(bucket, spool, digest, *, compress=False, approved_photo_sha256=None):
     # A file mapping supports the JPEG frame scan and S3's seekable reader
     # without a second copy of the complete image in the Python heap.
     if spool.is_symlink() or not spool.is_file():
@@ -606,11 +676,11 @@ def put_spool(bucket, spool, digest):
             raise OriginError("invalid_image")
         if size > MAX_BYTES:
             raise OriginError("too_large")
+        options = {"compress": compress, "approved_photo_sha256": approved_photo_sha256}
         if size <= 1024 * 1024:
-            body = file.read(size)
-            return bucket.put(digest, body, raster_type(body))
+            return _put_image(bucket, digest, file.read(size), **options)
         with mmap.mmap(file.fileno(), size, access=mmap.ACCESS_READ) as mapped:
-            return bucket.put(digest, mapped, raster_type(mapped))
+            return _put_image(bucket, digest, mapped, **options)
 
 
 def record(db, digest, host, stage, outcome, status, retry_at=0):
@@ -623,7 +693,7 @@ def record(db, digest, host, stage, outcome, status, retry_at=0):
         db.execute("UPDATE r2_sources SET attempts=attempts+1 WHERE hash=?", (digest,))
 
 
-def archive_one(bucket, db, crawler, root, job):
+def archive_one(bucket, db, crawler, root, job, *, compress=False, approved_photo_sha256=None):
     digest, url, host, attempts = job
     if not _valid_archive_source(url, host):
         return "origin_redirect_disallowed"
@@ -639,7 +709,13 @@ def archive_one(bucket, db, crawler, root, job):
                 prepare_spool(crawler, root, url, host, spool)
             stage = "put"
             try:
-                result = put_spool(bucket, spool, digest)
+                result = put_spool(
+                    bucket,
+                    spool,
+                    digest,
+                    compress=compress,
+                    approved_photo_sha256=approved_photo_sha256,
+                )
             except OriginError:
                 spool.unlink(missing_ok=True)
                 raise
@@ -651,6 +727,7 @@ def archive_one(bucket, db, crawler, root, job):
         )
         status = "retry"
         if reason in {
+            "compression_limit",
             "existing_invalid",
             "invalid_image",
             "invalid_length",
@@ -675,7 +752,12 @@ def archive_one(bucket, db, crawler, root, job):
     return result
 
 
-def process(root, credentials, limit, budget):
+def process(
+    root, credentials, limit, budget, *, compress=False, photo_approvals=None, share_images=False
+):
+    if share_images and not compress:
+        raise ValueError("Sharing requires image compression")
+    photo_approvals = photo_approvals or {}
     start = time.monotonic()
     bucket = ImageBucket(credentials)
     counts = Counter()
@@ -687,6 +769,8 @@ def process(root, credentials, limit, budget):
         closing(sqlite3.connect(root / "image-archive.sqlite", timeout=20)) as db,
     ):
         initialize(db)
+        if share_images:
+            bucket.index = image_references.ImageIndex(db)
         enqueue(crawler, db)
         deadline = start + budget
         cutoff = int(time.time())
@@ -722,14 +806,42 @@ def process(root, credentials, limit, budget):
             if time.monotonic() - start >= budget:
                 break
             next_start = time.monotonic() + 2
-            outcome = archive_one(bucket, db, crawler, root, job)
+            outcome = archive_one(
+                bucket,
+                db,
+                crawler,
+                root,
+                job,
+                compress=compress,
+                approved_photo_sha256=photo_approvals.get(job[0]),
+            )
             counts[outcome] += 1
             if outcome == "origin_http_429":
                 cooled.pop(job[2], None)
         with db:
             db.execute("DELETE FROM r2_events WHERE ts<unixepoch()-30*86400")
             db.execute("REPLACE INTO r2_cursor VALUES (2,unixepoch())")
+    if share_images:
+        counts["shared_images"] = bucket.shared_images
+        counts["shared_bytes_saved"] = bucket.shared_bytes_saved
     return counts
+
+
+def _read_photo_approvals(path: Path) -> dict[str, str]:
+    limit = 2 * 1024**2
+    with path.open("rb") as file:
+        raw = file.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("Photo approvals must fit within 2 MiB")
+    approvals = json.loads(raw)
+    if not isinstance(approvals, dict) or any(
+        not HASH.fullmatch(url_hash)
+        or not isinstance(content_hash, str)
+        or not HASH.fullmatch(content_hash)
+        for url_hash, content_hash in approvals.items()
+    ):
+        raise ValueError("Photo approvals must map URL SHA-256 to original file SHA-256")
+    return approvals
 
 
 def main():
@@ -738,14 +850,46 @@ def main():
     parser.add_argument("--credentials", type=Path, required=True)
     parser.add_argument("--limit", type=int, default=60)
     parser.add_argument("--budget", type=int, default=210)
+    parser.add_argument(
+        "--compress-images",
+        action="store_true",
+        help="encode eligible images as WebP and limit new objects to 8 MiB",
+    )
+    parser.add_argument(
+        "--photo-approvals", type=Path, help="JSON mapping of URL SHA-256 to file SHA-256"
+    )
+    parser.add_argument(
+        "--share-images",
+        action="store_true",
+        help="reuse identical WebP archives after the reader supports one-hop image references",
+    )
     args = parser.parse_args()
+    if args.share_images and not args.compress_images:
+        parser.error("--share-images requires --compress-images")
     if not 0 < args.budget <= 1500 or not 0 < args.limit <= 1000:
         parser.error("Use a 1–1500 second budget and a 1–1000 image limit")
+    if args.photo_approvals and not args.compress_images:
+        parser.error("--photo-approvals requires --compress-images")
+    try:
+        approvals = _read_photo_approvals(args.photo_approvals) if args.photo_approvals else {}
+        if args.compress_images:
+            image_encoding.require_webp()
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     os.umask(0o077)
     root = args.data_dir.resolve()
     with (root / "r2-images.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        print(json.dumps(process(root, args.credentials, args.limit, args.budget), sort_keys=True))
+        counts = process(
+            root,
+            args.credentials,
+            args.limit,
+            args.budget,
+            compress=args.compress_images,
+            photo_approvals=approvals,
+            share_images=args.share_images,
+        )
+        print(json.dumps(counts, sort_keys=True))
 
 
 if __name__ == "__main__":
