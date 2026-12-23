@@ -2417,6 +2417,88 @@ class HtmlToMarkdownTests(unittest.TestCase):
             "[![](https://dept.example/photo.jpg)图注](https://dept.example/detail)",
         )
 
+    def test_wcm_migrated_photo_link_uses_the_registered_images_exact_source(self) -> None:
+        name = "W020100930537900157133.jpg"
+        path = f"/_upload/article/57/d1/3e/{'a' * 28}/{name}"
+        saved = f"http://young.ustc.edu.cn/pic/{'a' * 32}/1285033992.jpg"
+        source = f"https://dept.ustc.edu.cn{path}"
+        base = "http://dept.ustc.edu.cn/2010/0930/c2377a21010/page.htm"
+        for layout in ("", "<br/>"):
+            with self.subTest(layout=layout):
+                html = (
+                    f'<p><a href="{name}" oldsrc="{path}" _fcksavedurl="{saved}" target="_blank">'
+                    f'<img src="{path}" alt="颁奖现场"> width=400 _fcksavedurl="{saved}" '
+                    f'OLDSRC="{path}">{layout}</a></p><p>仪式结束。</p>'
+                )
+                self.assertEqual(image_source_urls(html, base_url=base), (source,))
+                md = html_to_markdown(
+                    html,
+                    base_url=base,
+                    image_sources={image_source_hash(source): source},
+                    strict_image_sources=True,
+                )
+                rendered = BeautifulSoup(MarkdownIt().render(md), "html.parser")
+                self.assertEqual(rendered.a["href"], source)
+                self.assertEqual(rendered.a.img["src"], local_image_url(source))
+                self.assertEqual(rendered.a.img["alt"], "颁奖现场")
+                self.assertEqual(rendered.a.get_text(strip=True), "")
+                self.assertEqual(rendered.get_text(strip=True), "仪式结束。")
+                # Source evidence fixes the link without inventing an archived image.
+                unregistered = html_to_markdown(html, base_url=base)
+                self.assertIn(f"[![颁奖现场]({source})]({source})", unregistered)
+
+    def test_wcm_migrated_photo_link_keeps_captions_variants_and_unproven_targets(self) -> None:
+        name = "W020100930537900157133.jpg"
+        path = f"/_upload/article/57/d1/3e/{'a' * 28}/{name}"
+        saved = f"http://young.ustc.edu.cn/pic/{'a' * 32}/1285033992.jpg"
+        base = "https://dept.ustc.edu.cn/2010/news/"
+        anchor = f'<a href="{name}" oldsrc="{path}" _fcksavedurl="{saved}" target="_blank">'
+        image = f'<img src="{path}">'
+        tail = f' width=400 _fcksavedurl="{saved}" OLDSRC="{path}">'
+        fragment = anchor + image + tail + "<br/></a>"
+        for label, html, destination in (
+            ("caption suffix", fragment.replace("<br/>", "图注"), name),
+            ("caption markup", fragment.replace("<br/>", "<strong>图注</strong>"), name),
+            (
+                "other rendition",
+                fragment.replace(f'href="{name}"', f'href="large/{name}"'),
+                f"large/{name}",
+            ),
+            (
+                "query",
+                fragment.replace(f'href="{name}"', f'href="{name}?size=large"'),
+                f"{name}?size=large",
+            ),
+            # Normalization already drops fragments. The article-relative path remains intact.
+            ("fragment", fragment.replace(f'href="{name}"', f'href="{name}#part"'), name),
+            (
+                "responsive image",
+                fragment.replace(image, f'<img src="{path}" srcset="large.jpg 2x">'),
+                name,
+            ),
+            (
+                "distinct original",
+                anchor + image + tail.replace("1285033992", "1285033997") + "</a>",
+                name,
+            ),
+            (
+                "different upload",
+                anchor.replace(f'oldsrc="{path}"', f'oldsrc="/other/{name}"')
+                + image
+                + tail
+                + "</a>",
+                name,
+            ),
+            ("several images", fragment.replace("<br/>", '<img src="/other.jpg">'), name),
+        ):
+            with self.subTest(label=label):
+                md = html_to_markdown(html, base_url=base)
+                rendered = BeautifulSoup(MarkdownIt().render(md), "html.parser")
+                self.assertEqual(rendered.a["href"], base + destination)
+                self.assertIsNotNone(rendered.a.img)
+                if label.startswith("caption"):
+                    self.assertEqual(rendered.a.get_text(strip=True), "图注")
+
     def test_wcm_webpic_alias_matches_linked_image_basename(self) -> None:
         md = html_to_markdown(
             '<a href="/detail"><img src="/assets/photo.jpg"> '

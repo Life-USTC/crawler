@@ -62,6 +62,10 @@ _WCM_NESTED_CITATION_ATTR = re.compile(r"""_fcksavedurl\s*=\s*(["'])(.*?)\1""", 
 _WCM_PDF_TITLE = re.compile(r"《[^《》]+》")
 _WCM_UPLOAD_IMAGE_PATH = re.compile(r"/_upload/article/.+\.(?:jpe?g|png|gif|webp)$", re.I)
 _WCM_WEBPIC_IMAGE_PATH = re.compile(r"/webpic/.+\.(?:jpe?g|png|gif|webp)$", re.I)
+_WCM_MIGRATED_PHOTO = re.compile(
+    r"/_upload/article/(?:[a-f0-9]{2}/){3}[a-f0-9]{28}/(W0[0-9]{20}\.jpg)"
+)
+_WCM_YOUTH_PHOTO = re.compile(r"https?://young\.ustc\.edu\.cn/pic/[a-f0-9]{32}/[0-9]{10}\.jpg")
 _WCM_DOWNLOAD_ICON_FIELDS = {"<a", "a", "border", "href", "needdownload", "oldsrc", "src", "target"}
 _WCM_DOWNLOAD_ICON_PATH = re.compile(
     r"/_upload/article/(?P<kind>files|images)/(?P<directory>[a-f0-9]{2}/[a-f0-9]{2}/[a-f0-9]{28})/"
@@ -611,6 +615,45 @@ def _wcm_linked_caption(caption: str, oldsrc: str, image: Tag, anchor: Tag) -> s
     return caption
 
 
+def _repair_wcm_migrated_photo_link(
+    anchor: Tag, image: Tag, tail: NavigableString, attributes: Mapping[str, str]
+) -> None:
+    """Point a stale bare filename at the same migrated image shown in the link."""
+    if (
+        set(anchor.attrs) != {"href", "target", "oldsrc", "_fcksavedurl"}
+        or anchor["target"] != "_blank"
+        or image.attrs.keys() - {"src", "alt", "border"}
+    ):
+        return
+    src = str(image.get("src") or "")
+    upload = _WCM_MIGRATED_PHOTO.fullmatch(src)
+    saved = attributes.get("_fcksavedurl", "")
+    if (
+        upload is None
+        or anchor["href"] != upload[1]
+        or anchor["oldsrc"] != src
+        or attributes.get("oldsrc") != src
+        or anchor["_fcksavedurl"] != saved
+        or not _WCM_YOUTH_PHOTO.fullmatch(saved)
+        or anchor.find_parent("a") is not None
+    ):
+        return
+
+    # The only remaining content may be a layout break after the editor tail.
+    children = [
+        child
+        for child in anchor.contents
+        if type(child) is not NavigableString or str(child).strip()
+    ]
+    if len(children) not in (2, 3) or children[0] is not image or children[1] is not tail:
+        return
+    if len(children) == 3:
+        last = children[2]
+        if not isinstance(last, Tag) or last.name != "br" or last.attrs:
+            return
+    anchor["href"] = src
+
+
 def _strip_wcm_image_attribute_residue(soup: BeautifulSoup) -> None:
     """Drop WCM/FCKeditor attribute tails beside a verified article image."""
     for node in list(soup.find_all(string=True)):
@@ -644,6 +687,8 @@ def _strip_wcm_image_attribute_residue(soup: BeautifulSoup) -> None:
             )
         ):
             if anchor and "oldsrc" in attributes:
+                if not caption.strip():
+                    _repair_wcm_migrated_photo_link(anchor, image, node, attributes)
                 caption = _wcm_linked_caption(caption, attributes["oldsrc"], image, anchor)
             if caption:
                 node.replace_with(caption)
