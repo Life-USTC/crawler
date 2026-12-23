@@ -84,6 +84,24 @@ def test_source_report_exposes_freshness_failures_and_delivery_denominator(
            object_manifest_json,status,attempts,source_json,created_at,updated_at)
            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (
+            "acked-event-z",
+            f"news:{article.url}",
+            "revision-z",
+            "{}",
+            "payload-hash-z",
+            "[]",
+            "acked",
+            1,
+            "{}",
+            "2026-12-22T01:59:50+08:00",
+            "2026-12-22T02:00:07+08:00",
+        ),
+    )
+    store._core.execute(
+        """INSERT INTO sync_outbox(event_id,entity_key,revision_hash,payload_json,payload_sha256,
+           object_manifest_json,status,attempts,source_json,created_at,updated_at)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (
             "pending-event",
             f"news:{article.url}",
             "revision-2",
@@ -128,14 +146,14 @@ def test_source_report_exposes_freshness_failures_and_delivery_denominator(
     assert news["latest_article_seen_at"]
     assert news["retained_failure_urls"] == 1
     assert news["retained_failure_attempts"] == 1
-    assert news["sync_event_denominator"] == news["sync_outbox_events"] == 3
+    assert news["sync_event_denominator"] == news["sync_outbox_events"] == 4
     assert news["sync_denominator_basis"] == "sync_outbox_events"
-    assert news["sync_acked_events"] == 1
+    assert news["sync_acked_events"] == 2
     assert news["sync_pending_events"] == 1
     assert news["sync_failed_events"] == 1
     assert news["oldest_pending_event_created_at"] == "2026-12-22T02:01:00+08:00"
     assert news["latest_sync_failure_at"] == "2026-12-22T02:03:00+08:00"
-    assert news["last_acked_event_lag_seconds"] == 7
+    assert news["last_acked_event_lag_seconds"] == 17
     assert report["discover"]["discovery_only"] is True
     assert report["discover"]["sync_event_denominator"] == 0
     assert report["discover"]["latest_article_url"] is None
