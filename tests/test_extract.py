@@ -1,6 +1,9 @@
+import json
 import unittest
 from datetime import date
+from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import quote, urlencode
 
 from bs4 import BeautifulSoup
@@ -16,6 +19,7 @@ from ustc_crawler.extract import (
     zhc_rolling_listing_items,
 )
 from ustc_crawler.markdown import image_source_urls, local_image_url
+from ustc_crawler.sync.models import build_publication
 
 SUZHOU_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_article.html"
 SUZHOU_ENGLISH_FIXTURE = Path(__file__).parent / "fixtures" / "suzhou_english_article.html"
@@ -425,6 +429,72 @@ class ExtractTests(unittest.TestCase):
                 )
                 assert page.article is not None
                 self.assertEqual(page.article.summary, expected)
+
+    def test_djyszw_textless_vsb_skips_the_verified_fallback_description(self) -> None:
+        fallback = "不相关的培训会议内容"
+        source = "supplemental-djyszw"
+        url = "https://djyszw.ustc.edu.cn/info/1041/101.htm"
+        target = "/info/1041/102.htm"
+        image = "/images/event.jpg"
+        vsb = "_newscontent_fromname"
+
+        with patch(
+            "ustc_crawler.extract._DJYSZW_FALLBACK_DESCRIPTION_SHA256",
+            sha256(fallback.encode()).hexdigest(),
+        ):
+            for owner, form, description, other_meta, explicit, text, expected in (
+                (source, vsb, fallback, "", "", "", ""),
+                (
+                    source,
+                    vsb,
+                    fallback,
+                    '<meta name="description" content="活动照片">',
+                    "",
+                    "",
+                    "活动照片",
+                ),
+                (
+                    source,
+                    vsb,
+                    fallback,
+                    '<meta property="og:description" content="活动照片">',
+                    "",
+                    "",
+                    "活动照片",
+                ),
+                (source, vsb, fallback, "", "独立的文章摘要", "", "独立的文章摘要"),
+                (source, vsb, fallback, "", fallback, "", fallback),
+                (source, vsb, fallback + "。", "", "", "", fallback + "。"),
+                (source, vsb, fallback, "", "", "有正文的训练通知。", fallback),
+                (source, "other", fallback, "", "", "", fallback),
+                ("news", vsb, fallback, "", "", "", fallback),
+            ):
+                with self.subTest(owner=owner, form=form, summary=expected, text=text):
+                    metadata = (
+                        '<script type="application/ld+json">'
+                        + json.dumps({"@type": "NewsArticle", "description": explicit})
+                        + "</script>"
+                        if explicit
+                        else ""
+                    )
+                    html = f"""
+                    <html><head><meta name="description" content="{description}">
+                    {other_meta}{metadata}</head><body><h1>主题活动照片</h1>
+                    <form name="{form}"><div class="v_news_content">
+                    <p><a href="{target}"><img src="{image}"></a></p>{text}
+                    </div></form></body></html>
+                    """
+                    page = extract_page(url, html, source_id=owner)
+                    assert page.article is not None
+                    self.assertEqual(page.article.title, "主题活动照片")
+                    self.assertEqual(page.article.summary, expected)
+                    self.assertEqual(page.article.body_text, text)
+                    self.assertEqual(
+                        [i.url for i in page.article.images], [f"https://djyszw.ustc.edu.cn{image}"]
+                    )
+                    self.assertIn(f"https://djyszw.ustc.edu.cn{target}", page.article.body_markdown)
+                    publication = build_publication(page.article, observed_at="2026-12-23")
+                    self.assertEqual(publication.summary, expected or None)
 
     def test_university_meta_title_drops_site_suffix(self) -> None:
         html = """

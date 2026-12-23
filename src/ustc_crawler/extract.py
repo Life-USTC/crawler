@@ -6,6 +6,7 @@ import re
 import unicodedata
 import warnings
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlsplit
 
@@ -216,6 +217,12 @@ SITE_DESCRIPTION_LABELS = {
     "unit-www-nsrl-ustc-edu-cn": ("国家同步辐射实验室",),
     "welcome": ("USTC", "中国科大迎新管理"),
 }
+# A VSB template supplies one unrelated article as the fallback description
+# on textless DJYSZW posts. Match the verified text without storing it here.
+_DJYSZW_FALLBACK_DESCRIPTION_SHA256 = (
+    "41f0dbbeb7fbed30f2cea3dcceb2584d346fc0605d45461539fcf1f0a1b9f6df"
+)
+
 REMOVE_TAGS = {"script", "style", "noscript", "template", "svg", "canvas", "iframe"}
 CONTENT_SELECTORS = (
     "#Content",
@@ -716,9 +723,20 @@ def _first_meta(soup: BeautifulSoup, *names: str) -> str:
     return ""
 
 
-def _article_summary(soup: BeautifulSoup, source_id: str, description: Any) -> str:
-    summary = _text(description) or _first_meta(soup, "description", "og:description")
+def _article_summary(
+    soup: BeautifulSoup, source_id: str, description: Any, *, textless: bool
+) -> str:
+    explicit = _text(description)
+    summary = explicit or _first_meta(soup, "description", "og:description")
     labels = SITE_DESCRIPTION_LABELS.get(source_id, ())
+    if (
+        source_id == "supplemental-djyszw"
+        and textless
+        and not explicit
+        and sha256(summary.encode()).hexdigest() == _DJYSZW_FALLBACK_DESCRIPTION_SHA256
+        and soup.select_one('form[name="_newscontent_fromname"] .v_news_content')
+    ):
+        labels += (summary,)
     if summary not in labels:
         return summary
 
@@ -2039,7 +2057,9 @@ def extract_page(
         keywords_meta = _first_meta(soup, "keywords")
         if author and len(author) >= 4 and keywords_meta and author in keywords_meta:
             author = ""
-    summary = _article_summary(soup, source_id, article_ld.get("description"))
+    summary = _article_summary(
+        soup, source_id, article_ld.get("description"), textless=not body_text
+    )
     images = [] if empty_nsrl_read is not None else _image_refs(root, url)
     known_images = {image.url for image in images}
     for target in image_source_urls(body_html, base_url=url):
