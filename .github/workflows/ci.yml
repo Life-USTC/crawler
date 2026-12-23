@@ -47,7 +47,7 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.13"
-      - run: uv sync --locked
+      - run: uv sync --locked --extra image-compression
       - run: uv run ruff check src tests scripts alembic
       - run: uv run ruff format --check src tests scripts alembic
       - run: uv run pytest -q
