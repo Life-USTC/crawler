@@ -1,6 +1,25 @@
 """Identify supported raster formats independently of upstream labels."""
 
 import mmap
+import zlib
+
+
+def unwrap_origin_image(body: bytes | mmap.mmap, limit: int) -> bytes | mmap.mmap:
+    """Some origins send gzip bytes without Content-Encoding, even for identity requests."""
+    if body[:2] != b"\x1f\x8b":
+        return body
+    # Bound the allocation independently of the large-image streaming limit.
+    limit = min(limit, 10 * 1024**2)
+    if limit <= 0 or len(body) > limit:
+        return b""
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        raw = decoder.decompress(body, limit + 1)
+    except zlib.error:
+        return b""
+    if not decoder.eof or decoder.unused_data or len(raw) > limit:
+        return b""
+    return raw
 
 
 def jpeg_end(body: bytes | mmap.mmap) -> int | None:

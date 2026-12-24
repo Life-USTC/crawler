@@ -27,7 +27,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from ..archive_paths import archive_path
 from ..http import USER_AGENT, _bounded_content_length
-from ..raster import detect_raster_type
+from ..raster import detect_raster_type, unwrap_origin_image
 from . import image_encoding, image_references
 from .image_archive import HASH, RASTER_TYPES, LocalImage, _origin_retry_at
 
@@ -661,7 +661,8 @@ def prepare_spool(crawler, root, url, host, spool, *, max_bytes=None):
         tmp.unlink(missing_ok=True)
 
 
-def _put_image(bucket, digest, body, *, compress, approved_photo_sha256):
+def _put_image(bucket, digest, body, *, compress, approved_photo_sha256, limit):
+    body = unwrap_origin_image(body, limit)
     mime = raster_type(body)
     if compress:
         encoded = image_encoding.encode_for_archive(
@@ -674,7 +675,7 @@ def _put_image(bucket, digest, body, *, compress, approved_photo_sha256):
     return bucket.put(digest, body, mime)
 
 
-def put_spool(bucket, spool, digest, *, compress=False, approved_photo_sha256=None):
+def put_spool(bucket, spool, digest, *, compress=False, approved_photo_sha256=None, max_bytes=None):
     # A file mapping supports the JPEG frame scan and S3's seekable reader
     # without a second copy of the complete image in the Python heap.
     if spool.is_symlink() or not spool.is_file():
@@ -683,9 +684,14 @@ def put_spool(bucket, spool, digest, *, compress=False, approved_photo_sha256=No
         size = os.fstat(file.fileno()).st_size
         if not size:
             raise OriginError("invalid_image")
-        if size > MAX_BYTES:
+        limit = MAX_BYTES if max_bytes is None else min(max_bytes, MAX_BYTES)
+        if size > limit:
             raise OriginError("too_large")
-        options = {"compress": compress, "approved_photo_sha256": approved_photo_sha256}
+        options = {
+            "compress": compress,
+            "approved_photo_sha256": approved_photo_sha256,
+            "limit": limit,
+        }
         if size <= 1024 * 1024:
             return _put_image(bucket, digest, file.read(size), **options)
         with mmap.mmap(file.fileno(), size, access=mmap.ACCESS_READ) as mapped:
@@ -734,6 +740,7 @@ def archive_one(
                     digest,
                     compress=compress,
                     approved_photo_sha256=approved_photo_sha256,
+                    max_bytes=max_origin_bytes,
                 )
             except OriginError:
                 spool.unlink(missing_ok=True)
