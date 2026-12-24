@@ -27,6 +27,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from ..archive_paths import archive_path
 from ..http import USER_AGENT, _bounded_content_length
+from ..raster import detect_raster_type
 from . import image_encoding, image_references
 from .image_archive import HASH, RASTER_TYPES, LocalImage, _origin_retry_at
 
@@ -460,37 +461,8 @@ class OriginError(Exception):
 
 
 def raster_type(body: bytes | mmap.mmap) -> str:
-    if body[:3] == b"\xff\xd8\xff":
-        if image_encoding.jpeg_end(body) is None:
-            raise OriginError("invalid_image")
-        return "image/jpeg"
-    signatures = {
-        b"\x89PNG\r\n\x1a\n": "png",
-        b"GIF87a": "gif",
-        b"GIF89a": "gif",
-        b"BM": "bmp",
-        b"II*\0": "tiff",
-        b"MM\0*": "tiff",
-        b"II+\0\x08\0\0\0": "tiff",
-        b"MM\0+\0\x08\0\0": "tiff",
-    }
-    for prefix, name in signatures.items():
-        if body[: len(prefix)] == prefix:
-            return "image/" + name
-    if body[:4] == b"RIFF" and body[8:14] == b"WEBPVP":
-        return "image/webp"
-    if body[4:8] == b"ftyp":
-        end = int.from_bytes(body[:4], "big")
-        offset = 8
-        if end == 1:
-            end = int.from_bytes(body[8:16], "big")
-            offset = 16
-        if offset + 8 <= end <= len(body) and any(
-            body[i : i + 4] in (b"avif", b"avis")
-            for i in range(offset, end - 3, 4)
-            if i != offset + 4
-        ):
-            return "image/avif"
+    if detected := detect_raster_type(body):
+        return detected
     raise OriginError("invalid_image")
 
 
