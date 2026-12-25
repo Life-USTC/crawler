@@ -17,7 +17,7 @@ def test_image_archive_dry_run_and_resume(tmp_path, monkeypatch):
     digest = hashlib.sha256(url.encode()).hexdigest()
     next_hash = "f" * 64
     image = tmp_path / "photo.png"
-    body = b"original image"
+    body = b"GIF89a" + b"original image"
     image.write_bytes(body)
     db = tmp_path / "crawler.sqlite"
     with closing(sqlite3.connect(db)) as connection:
@@ -40,6 +40,7 @@ def test_image_archive_dry_run_and_resume(tmp_path, monkeypatch):
         calls.append((request.method, request.url.path))
         if request.method == "PUT":
             assert request.headers["X-Content-SHA256"] == hashlib.sha256(body).hexdigest()
+            assert request.headers["Content-Type"] == "image/gif"
             assert request.content == body
             return httpx.Response(200, json={"status": "archived"})
         if request.url.params.get("after") == digest:

@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 from .http import Fetcher
 from .models import ImageRef
+from .raster import detect_raster_type, unwrap_origin_image
 from .store import Store, article_bundle_path
 
 
@@ -135,12 +136,17 @@ async def _run(options: MediaOptions) -> dict[str, int]:
                 return
             async with semaphore:
                 response = await fetcher.fetch(url, max_bytes=options.max_image_bytes)
+            detected = None
+            body = response.body
             if response.status == 200 and response.body:
+                body = await asyncio.to_thread(unwrap_origin_image, body, options.max_image_bytes)
+                detected = await asyncio.to_thread(detect_raster_type, body)
+            if detected:
                 await asyncio.to_thread(
                     store.save_media,
                     refs[0],
-                    response.body,
-                    response.content_type,
+                    body,
+                    detected,
                     refs[0].article_url,
                     existing["source_page_url"] if existing else "",
                 )
@@ -153,7 +159,7 @@ async def _run(options: MediaOptions) -> dict[str, int]:
             if response.error:
                 error = response.error
             elif response.status == 200:
-                error = "empty body"
+                error = "invalid_image" if response.body else "empty body"
             else:
                 error = f"http {response.status}"
             for ref in refs:

@@ -37,7 +37,3 @@ def load_config(
     directory = raw.get("directory", {}) or {}
     directory_url = normalize_url(str(directory.get("url", "https://www.ustc.edu.cn/yxjs.htm")))
     return sources, directory_url
-
-
-def source_map(sources: list[SourceConfig]) -> dict[str, SourceConfig]:
-    return {source.id: source for source in sources}

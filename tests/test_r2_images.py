@@ -1,4 +1,5 @@
 import base64
+import gzip
 import hashlib
 import json
 import sqlite3
@@ -101,6 +102,25 @@ def test_retry_upload_keeps_bytes_and_skips_origin(tmp_path, monkeypatch):
         download.assert_called_once()
         assert not (tmp_path / "r2-spool" / DIGEST).exists()
         assert db.execute("SELECT status FROM result").fetchone() == ("archived",)
+
+
+def test_single_bounded_gzip_image_before_upload(tmp_path):
+    path = tmp_path / "origin"
+    bucket = Mock()
+    image = PNG + bytes(2000)
+    compressed = gzip.compress(image)
+    path.write_bytes(compressed)
+    images.put_spool(bucket, path, DIGEST)
+    bucket.put.assert_called_once_with(DIGEST, image, "image/png")
+    bucket.reset_mock()
+    for body in (compressed[:-1], compressed + compressed, gzip.compress(b"<html>")):
+        path.write_bytes(body)
+        with pytest.raises(images.OriginError, match="invalid_image"):
+            images.put_spool(bucket, path, DIGEST)
+    path.write_bytes(compressed)
+    with pytest.raises(images.OriginError, match="invalid_image"):
+        images.put_spool(bucket, path, DIGEST, max_bytes=1000)
+    bucket.put.assert_not_called()
 
 
 def test_html_is_not_an_image():

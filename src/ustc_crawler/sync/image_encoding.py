@@ -7,6 +7,8 @@ import struct
 import warnings
 from dataclasses import dataclass
 
+from ..raster import jpeg_end
+
 WEBP = "image/webp"
 MAX_INPUT_BYTES = 32 * 1024**2
 MAX_STORED_BYTES = 8 * 1024**2
@@ -45,49 +47,6 @@ def require_webp() -> None:
         raise ValueError("Install the image-compression extra to enable WebP encoding") from exc
     if not features.check("webp"):
         raise ValueError("Pillow must be built with WebP support")
-
-
-def jpeg_end(body: bytes | mmap.mmap) -> int | None:
-    """Return the end offset of the main JPEG frame."""
-    if body[:2] != b"\xff\xd8":
-        return None
-    size = len(body)
-    pos = 2
-    in_scan = saw_frame = saw_scan = False
-    while pos < size:
-        if in_scan:
-            pos = body.find(b"\xff", pos)
-            if pos < 0:
-                return None
-        if body[pos] != 0xFF:
-            return None
-        while pos < size and body[pos] == 0xFF:
-            pos += 1
-        if pos == size:
-            return None
-        marker = body[pos]
-        pos += 1
-        # Byte stuffing and restart markers are part of the entropy scan.
-        if in_scan and (marker == 0 or 0xD0 <= marker <= 0xD7):
-            continue
-        if marker == 0xD9:
-            return pos if saw_scan else None
-        if marker < 0xC0 or 0xD0 <= marker <= 0xD8 or pos + 2 > size:
-            return None
-        length = (body[pos] << 8) | body[pos + 1]
-        if length < 2 or pos + length > size:
-            return None
-        if marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
-            if length < 11 or length != 8 + 3 * body[pos + 7]:
-                return None
-            saw_frame = True
-        in_scan = marker == 0xDA
-        if in_scan:
-            if not saw_frame or length < 8 or length != 6 + 2 * body[pos + 2]:
-                return None
-            saw_scan = True
-        pos += length
-    return None
 
 
 def _eligible_png(body: bytes | mmap.mmap, *, photo: bool) -> bool:
