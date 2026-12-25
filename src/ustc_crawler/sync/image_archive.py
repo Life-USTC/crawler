@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import mmap
 import re
 import sqlite3
 import time
@@ -23,6 +24,7 @@ import httpx
 
 from ..archive_paths import archive_path
 from ..models import sanitize_text
+from ..raster import detect_raster_type
 from .client import _server_base
 
 ARCHIVE_PATH = "/api/ingestion/publications/images"
@@ -474,11 +476,17 @@ def archive_images(
                         return
                 try:
                     if body is not None and local is not None:
+                        with mmap.mmap(body.fileno(), 0, access=mmap.ACCESS_READ) as image:
+                            detected = detect_raster_type(image)
+                        if detected is None:
+                            remember(digest, "invalid_image", host)
+                            counts["invalid_image"] += 1
+                            return
                         response = http.put(
                             f"{ARCHIVE_PATH}/{digest}",
                             content=body,
                             headers={
-                                "Content-Type": local.content_type,
+                                "Content-Type": detected,
                                 "Content-Length": str(local.size),
                                 "X-Content-SHA256": local.sha256,
                             },
