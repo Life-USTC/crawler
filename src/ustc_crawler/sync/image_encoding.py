@@ -7,6 +7,8 @@ import struct
 import warnings
 from dataclasses import dataclass
 
+from ..raster import jpeg_end
+
 WEBP = "image/webp"
 MAX_INPUT_BYTES = 32 * 1024**2
 MAX_STORED_BYTES = 8 * 1024**2
@@ -21,6 +23,13 @@ PHOTO_POLICY = "webp-photo-2560-q85-v1"
 # The policy retains ICC profiles. PNG chunks that describe other color spaces,
 # non-square pixels, additional frames or unfamiliar rendering data are skipped.
 _PNG_CHUNKS = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"iCCP", b"pHYs"}
+# Full-width RGB samples and the PNG specification's sRGB fallback values.
+_APPROVED_PNG_COLOR = {
+    b"sBIT": b"\x08\x08\x08",
+    b"sRGB": b"\x00",
+    b"gAMA": struct.pack(">I", 45455),
+    b"cHRM": struct.pack(">8I", 31270, 32900, 64000, 33000, 30000, 60000, 15000, 6000),
+}
 _FORMAT = {"image/jpeg": "JPEG", "image/png": "PNG"}
 
 
@@ -48,6 +57,8 @@ def _eligible_png(body: bytes | mmap.mmap, *, photo: bool) -> bool:
         b"\x08",
     ):
         return False
+    approved_rgb = photo and body[24:26] == b"\x08\x02"
+    seen = set()
     offset = 8
     for _ in range(8192):
         if offset + 12 > len(body):
@@ -57,12 +68,34 @@ def _eligible_png(body: bytes | mmap.mmap, *, photo: bool) -> bool:
         if end > len(body):
             return False
         if kind == b"IEND":
-            return length == 0 and end == len(body)
-        if kind == b"pHYs":
-            if length != 9 or body[offset + 8 : offset + 12] != body[offset + 12 : offset + 16]:
+            if length != 0 or end != len(body):
                 return False
-        elif kind not in _PNG_CHUNKS and not (photo and kind in {b"eXIf", b"sRGB"}):
+            # WebP is sRGB by default. Only recognize gamma and chromaticities
+            # that are redundant with an explicit, unambiguous PNG sRGB tag.
+            if b"sRGB" in seen:
+                return b"iCCP" not in seen
+            return b"gAMA" not in seen and b"cHRM" not in seen
+        if kind == b"pHYs":
+            if length != 9 or b"pHYs" in seen or b"IDAT" in seen:
+                return False
+            x, y, unit = struct.unpack_from(">IIB", body, offset + 8)
+            if x != y or x == 0 or unit not in (0, 1):
+                return False
+        elif kind == b"iCCP" and (kind in seen or b"PLTE" in seen or b"IDAT" in seen):
             return False
+        elif kind in _APPROVED_PNG_COLOR:
+            if (
+                not approved_rgb
+                or kind in seen
+                or b"PLTE" in seen
+                or b"IDAT" in seen
+                or length != len(_APPROVED_PNG_COLOR[kind])
+                or body[offset + 8 : end - 4] != _APPROVED_PNG_COLOR[kind]
+            ):
+                return False
+        elif kind not in _PNG_CHUNKS and not (photo and kind == b"eXIf"):
+            return False
+        seen.add(kind)
         offset = end
     return False
 
@@ -82,7 +115,7 @@ def encode_for_archive(
         return None
     if mime == "image/png" and not _eligible_png(body, photo=photo):
         return None
-    if mime == "image/jpeg" and body[-2:] != b"\xff\xd9":
+    if mime == "image/jpeg" and jpeg_end(body) != len(body):
         return None
 
     from PIL import Image, ImageChops, ImageOps

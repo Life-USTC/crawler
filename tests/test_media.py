@@ -252,6 +252,18 @@ class MediaRunTests(unittest.TestCase):
         self.assertEqual(save_args[3], "https://a.test/article/1")
         self.assertEqual(save_args[4], "")
 
+    def test_verified_type_replaces_incorrect_origin_header(self) -> None:
+        body = b"\x89PNG\r\n\x1a\n" + b"payload"
+        _FakeFetcher.response = _response(200, body=body)
+        self._run()
+        self.assertEqual(_FakeStore.instances[0].save_calls[0][1:3], (body, "image/png"))
+
+    def test_error_page_is_not_saved_as_a_jpeg(self) -> None:
+        _FakeFetcher.response = _response(200, body=b"<html>missing</html>")
+        self._run()
+        saved = _FakeStore.instances[0].save_calls[0]
+        self.assertEqual((saved[1], saved[5]), (b"", "invalid_image"))
+
     def test_http_200_empty_body_reports_empty_body(self) -> None:
         _FakeFetcher.response = _response(200, body=b"")
         self._run()
@@ -259,14 +271,14 @@ class MediaRunTests(unittest.TestCase):
         self.assertEqual(save_args[5], "empty body")
 
     def test_blocking_store_writes_run_off_the_event_loop(self) -> None:
-        _FakeFetcher.response = _response(200, body=b"bytes")
+        _FakeFetcher.response = _response(200, body=b"GIF89a")
         self._run()
         store = _FakeStore.instances[0]
         self.assertTrue(store.save_calls)
         self.assertNotIn(threading.get_ident(), store.threads)
 
     def test_job_priority_is_computed_once_per_url(self) -> None:
-        _FakeFetcher.response = _response(200, body=b"bytes")
+        _FakeFetcher.response = _response(200, body=b"GIF89a")
         calls = 0
         original = media_module._job_priority
 
@@ -292,6 +304,6 @@ class MediaRunTests(unittest.TestCase):
         self.assertTrue(_FakeFetcher.instances[0].closed)
 
     def test_fetcher_connection_limit_matches_concurrency(self) -> None:
-        _FakeFetcher.response = _response(200, body=b"bytes")
+        _FakeFetcher.response = _response(200, body=b"GIF89a")
         self._run(concurrency=8)
         self.assertEqual(_FakeFetcher.init_kwargs["max_connections"], 8)
