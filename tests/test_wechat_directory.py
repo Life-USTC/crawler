@@ -5,6 +5,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import replace
+from functools import partial
 
 import httpx
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from ustc_crawler.store import Store
 from ustc_crawler.sync.client import IngestionSyncClient, SyncOptions
 from ustc_crawler.sync.outbox import IngestionOutbox
+from ustc_crawler.wechat import publish
 from ustc_crawler.wechat.archive import open_archive, register, save_post
 from ustc_crawler.wechat.publish import descriptor, enqueue, reconcile
 from ustc_crawler.wechat.records import Account, Post
@@ -114,7 +116,11 @@ def test_only_live_batches_register_sources_and_replay_exactly(directory, tmp_pa
     assert directory_updates(tmp_path, store.db_path) == (descriptor(new),)
 
 
-def test_api_budget_does_not_displace_or_fail_the_publication(directory, tmp_path):
+def test_api_budget_does_not_displace_or_fail_the_publication(directory, tmp_path, monkeypatch):
+    # Whole-second observations omit the four bytes of fractional seconds.
+    monkeypatch.setattr(
+        publish, "build_publication", partial(publish.build_publication, observed_at=STAMP)
+    )
     db, store = directory
     add_post(db, store, 1)
     first = claim(store, "a")
@@ -126,6 +132,7 @@ def test_api_budget_does_not_displace_or_fail_the_publication(directory, tmp_pat
         max_payload_bytes=len(first.payload_bytes()),
     )
     assert len(next_batch.items) == 1 and next_batch.sources == [descriptor(CLUB)]
+    assert len(next_batch.payload_bytes()) == len(first.payload_bytes())
     assert directory_updates(tmp_path, store.db_path) == (descriptor(EMPTY),)
     with closing(sqlite3.connect(store.db_path)) as conn, conn:
         conn.execute("update sync_batches set status='failed'")

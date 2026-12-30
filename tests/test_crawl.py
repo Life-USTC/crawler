@@ -253,7 +253,7 @@ class VerifiedProtocolListingTwinTests(unittest.IsolatedAsyncioTestCase):
                 final_url=url,
                 status=200,
                 content_type="text/html",
-                fetched_at="2026-12-22T12:00:00+08:00",
+                fetched_at=datetime.now(UTC).isoformat(),
                 title="当前栏目",
                 canonical_url=url,
                 html=body,
